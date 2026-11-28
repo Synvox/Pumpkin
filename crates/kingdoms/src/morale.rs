@@ -243,24 +243,28 @@ mod tests {
             x: 0.0,
             z: 0.0,
             faction: crate::faction::Faction::Pillager,
+            routed: false,
         });
         buckets.insert(crate::lod::BucketEntry {
             entity_id: 2,
             x: 1.0,
             z: 0.0,
             faction: crate::faction::Faction::Pillager,
+            routed: false,
         });
         buckets.insert(crate::lod::BucketEntry {
             entity_id: 3,
             x: 2.0,
             z: 0.0,
             faction: alder.clone(),
+            routed: false,
         });
         buckets.insert(crate::lod::BucketEntry {
             entity_id: 4,
             x: 100.0,
             z: 0.0,
             faction: alder,
+            routed: false,
         });
         assert_eq!(local_counts_buckets(&buckets, 0.0, 0.0, 8.0, true), (2, 1));
     }

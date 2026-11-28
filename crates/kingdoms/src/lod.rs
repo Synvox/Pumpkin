@@ -119,6 +119,9 @@ pub struct BucketEntry {
     pub x: f64,
     pub z: f64,
     pub faction: Faction,
+    /// Routed bodies are still counted for morale; melee skips them so a
+    /// column can push past a falling-back line.
+    pub routed: bool,
 }
 
 impl BucketEntry {
@@ -183,6 +186,9 @@ impl SpatialBuckets {
                     continue;
                 };
                 for entry in list {
+                    if entry.routed {
+                        continue;
+                    }
                     if !crate::faction::is_hostile(faction, &entry.faction) {
                         continue;
                     }
@@ -270,7 +276,30 @@ mod tests {
             x,
             z,
             faction,
+            routed: false,
         }
+    }
+
+    #[test]
+    fn nearest_hostile_skips_routed_bodies() {
+        let alder = Faction::Kingdom(KingdomId::new("alder"));
+        let mut buckets = SpatialBuckets::new();
+        buckets.insert(BucketEntry {
+            entity_id: 1,
+            x: 2.0,
+            z: 0.0,
+            faction: Faction::Pillager,
+            routed: true,
+        });
+        buckets.insert(BucketEntry {
+            entity_id: 2,
+            x: 8.0,
+            z: 0.0,
+            faction: Faction::Pillager,
+            routed: false,
+        });
+        let found = buckets.nearest_hostile(0.0, 0.0, &alder, 32.0).unwrap();
+        assert_eq!(found.entity_id, 2);
     }
 
     #[test]

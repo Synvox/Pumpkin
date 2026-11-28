@@ -223,6 +223,7 @@ impl SiegeSim {
                 x: e.x,
                 z: e.z,
                 faction: e.faction.clone(),
+                routed: false,
             });
         }
         // Path cache: one waypoint per 4-block cell toward the threatened gate.
@@ -1046,18 +1047,21 @@ mod tests {
             x: 0.0,
             z: 0.0,
             faction: alder.clone(),
+            routed: false,
         });
         buckets.insert(crate::lod::BucketEntry {
             entity_id: 2,
             x: 3.0,
             z: 0.0,
             faction: alder.clone(),
+            routed: false,
         });
         buckets.insert(crate::lod::BucketEntry {
             entity_id: 3,
             x: 5.0,
             z: 0.0,
             faction: Faction::Pillager,
+            routed: false,
         });
         let hit = buckets.nearest_hostile(0.0, 0.0, &alder, 32.0).unwrap();
         assert_eq!(hit.entity_id, 3);

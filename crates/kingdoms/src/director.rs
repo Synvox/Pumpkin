@@ -1565,6 +1565,10 @@ impl Director {
                     }
                     Faction::Kingdom(_) => {
                         war.defenders_killed += 1;
+                        if let Some(raid) = &mut war.raid {
+                            raid.living.retain(|id| *id != entity_id);
+                            raid.temps.retain(|id| *id != entity_id);
+                        }
                         event = Some(("defender", war.info_id.clone(), war.defenders_killed));
                     }
                     Faction::Neutral => {}
@@ -3098,11 +3102,13 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 continue;
             }
             let pos = entity.get_entity().pos.load();
+            let tags = combat_tags(entity.get_entity());
             buckets.insert(crate::lod::BucketEntry {
                 entity_id: entity.get_entity().entity_id,
                 x: pos.x,
                 z: pos.z,
                 faction: faction.clone(),
+                routed: tags.routed,
             });
             snapshots.push((entity.clone(), faction));
         }
@@ -3271,6 +3277,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 let missing_ids: Vec<i32> = war.raid.as_ref().map_or_else(Vec::new, |raid| {
                     raid.living
                         .iter()
+                        .chain(raid.temps.iter())
                         .copied()
                         .filter(|id| !snap_ids.contains(id) && war.wired.contains_key(id))
                         .collect()
@@ -3627,6 +3634,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         y: keep_dest.y,
         z: (keep_dest.z + inner_gate_dest.z) / 2,
     };
+    let packed_siege = army::army_size() >= army::LARGE_ARMY;
     let planted_sappers = {
         let dir = lock();
         dir.towns
@@ -3689,7 +3697,6 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
     let mut defenders_near = 0u32;
     let mut in_courtyard_n = 0u32;
     let mut cull: Vec<(i32, GhostSoldier)> = Vec::new();
-    let mut peel: Vec<i32> = Vec::new();
     let flag_xz = (keep_dest.x, keep_dest.z);
     let mut curtain_cross: Option<(i32, f64, f64, f64)> = None;
     let mut archer_walk: Option<(i32, f64, f64, f64)> = None;
@@ -3761,17 +3768,6 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 in_courtyard_n += 1;
             }
         }
-        // Packed extras sit on the gate for the first minute of vis, then
-        // despawn (no ghost) once the gate is open so raiders can walk the
-        // keep. Ghost extras would refill live_cap and pause the plate.
-        let peel_extra = army::army_size() >= army::LARGE_ARMY
-            && (breached || capturing)
-            && has_tag(base, TAG_TEMP)
-            && peel.len() < DESPAWNS_PER_TICK;
-        if peel_extra {
-            peel.push(base.entity_id);
-            continue;
-        }
         if !amortizing
             && !is_builder
             && !routed
@@ -3805,7 +3801,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         // Default size keeps master's Guard/Spearman sleep at 64. Packed sieges
         // (army >= 100) only sleep true civilians so a joined client still sees
         // soldiers fight inside 128.
-        let idle_sleep = if army::army_size() >= army::LARGE_ARMY {
+        let idle_sleep = if packed_siege {
             matches!(role, Some(VillagerRole::Civilian))
         } else {
             matches!(
@@ -3838,7 +3834,9 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             let dest = if routed {
                 match faction {
                     Faction::Pillager => camp_dest,
-                    _ => keep_dest,
+                    _ => {
+                        extra_fallback_dest(keep_dest, packed_siege && tags.temp, true, bailey_dest)
+                    }
                 }
             } else {
                 match faction {
@@ -3876,6 +3874,12 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                     ),
                 }
             };
+            let dest = extra_fallback_dest(
+                dest,
+                packed_siege && tags.temp,
+                breached || capturing || routed,
+                bailey_dest,
+            );
             let rush_plate = dest_is_plate(dest, keep_dest);
             if routed || rush_plate || far_tier.should_tick(base.entity_id, tick) {
                 let dist = (pos.x - f64::from(dest.x)).hypot(pos.z - f64::from(dest.z));
@@ -3953,7 +3957,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         let dest = if routed {
             match faction {
                 Faction::Pillager => camp_dest,
-                _ => keep_dest,
+                _ => extra_fallback_dest(keep_dest, packed_siege && tags.temp, true, bailey_dest),
             }
         } else if !breached
             && (job == MarchJob::Ram
@@ -4125,11 +4129,17 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         let dest = if routed {
             match faction {
                 Faction::Pillager => camp_dest,
-                _ => keep_dest,
+                _ => extra_fallback_dest(keep_dest, packed_siege && tags.temp, true, bailey_dest),
             }
         } else {
             dest
         };
+        let dest = extra_fallback_dest(
+            dest,
+            packed_siege && tags.temp,
+            breached || capturing || routed,
+            bailey_dest,
+        );
         let dest_v = dest.vec();
         let dist = (pos.x - dest_v.x).hypot(pos.z - dest_v.z);
         let period = slide_period(dist, in_combat);
@@ -4417,7 +4427,6 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         }
     }
     apply_cull(town_id, &cull);
-    apply_peel(town_id, &peel);
     apply_morale(
         world,
         town_id,
@@ -4426,6 +4435,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         &buckets,
         captain_down,
         breached,
+        capturing,
     );
     tick_desertion(town_id, tick, &snapshots);
     {
@@ -9128,6 +9138,7 @@ fn apply_morale(
     buckets: &SpatialBuckets,
     captain_down: Option<bool>,
     breached: bool,
+    capturing: bool,
 ) {
     let (flag_shock, def_killed, raid_killed, keep, kingdom_name, hold_until) = {
         let dir = lock();
@@ -9144,6 +9155,7 @@ fn apply_morale(
         )
     };
     let held = tick < hold_until;
+    let packed_siege = army::army_size() >= army::LARGE_ARMY;
     let players = world_player_xz(world);
     let def_alive = snapshots
         .iter()
@@ -9180,6 +9192,21 @@ fn apply_morale(
         let leader = tags.captain || tags.bearer;
         // Ram crew stay on the engine; they do not break and run.
         if tags.job == MarchJob::Ram {
+            continue;
+        }
+        let packed_extra = packed_siege && tags.temp && !is_pillager && (breached || capturing);
+        // Packed extras fall back through morale once the gate is open.
+        // They run to the bailey; they do not vanish.
+        if packed_extra {
+            if !leader && !tags.routed && routed_n < ROUT_TAGS_PER_TICK as u32 {
+                let _ = base.add_scoreboard_tag(TAG_ROUTED);
+                routed_n += 1;
+                if rout_side.is_empty() {
+                    rout_side = morale_side_name(faction, &kingdom_name);
+                    cue_x = pos.x;
+                    cue_z = pos.z;
+                }
+            }
             continue;
         }
         // Once the gate is down the assault commits to the keep. A captain
@@ -9240,6 +9267,10 @@ fn apply_morale(
                 }
                 let o = other.get_entity();
                 if !has_tag(o, TAG_ROUTED) {
+                    continue;
+                }
+                // Extras already falling back after a breach stay routed.
+                if packed_siege && (breached || capturing) && has_tag(o, TAG_TEMP) {
                     continue;
                 }
                 let op = o.pos.load();
@@ -9719,6 +9750,17 @@ fn ensure_border_towns(world: &Arc<World>) {
     }
 }
 
+/// Packed extras leave the gate through morale: inner bailey, not the plate.
+/// Default-size fights never take this path (`falling_back` is false there).
+fn extra_fallback_dest(
+    dest: PostTarget,
+    extra: bool,
+    falling_back: bool,
+    bailey: PostTarget,
+) -> PostTarget {
+    if extra && falling_back { bailey } else { dest }
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "mirrors the director tick flags (alarm/combat/breach/capture)"
@@ -10178,20 +10220,6 @@ fn apply_cull(town_id: &str, cull: &[(i32, GhostSoldier)]) {
             raid.ghosts.extend(cull.iter().map(|(_, g)| g.clone()));
         }
         war.pending_despawn.extend(ids);
-    }
-}
-
-fn apply_peel(town_id: &str, ids: &[i32]) {
-    if ids.is_empty() {
-        return;
-    }
-    let mut dir = lock();
-    if let Some(war) = dir.towns.get_mut(town_id) {
-        if let Some(raid) = &mut war.raid {
-            raid.living.retain(|id| !ids.contains(id));
-            raid.temps.retain(|id| !ids.contains(id));
-        }
-        war.pending_despawn.extend(ids.iter().copied());
     }
 }
 
@@ -12237,6 +12265,13 @@ mod tests {
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
         assert_eq!(resolve_stand_y(0, None, 63), 64);
+        let keep = PostTarget { x: 0, y: 80, z: 0 };
+        let bailey = PostTarget { x: 12, y: 80, z: 8 };
+        let gate = PostTarget { x: 40, y: 80, z: 0 };
+        assert_eq!(extra_fallback_dest(gate, true, true, bailey), bailey);
+        assert_eq!(extra_fallback_dest(keep, true, true, bailey), bailey);
+        assert_eq!(extra_fallback_dest(gate, false, true, bailey), gate);
+        assert_eq!(extra_fallback_dest(gate, true, false, bailey), gate);
     }
 
     #[test]

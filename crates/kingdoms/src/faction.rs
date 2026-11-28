@@ -250,6 +250,7 @@ pub struct CombatTags {
     pub bearer: bool,
     pub routed: bool,
     pub raider: bool,
+    pub temp: bool,
     pub job: crate::siege::MarchJob,
     pub role: Option<crate::roles::VillagerRole>,
 }
@@ -283,6 +284,7 @@ pub fn combat_tags(entity: &pumpkin_core::entity::Entity) -> CombatTags {
         bearer: tags.iter().any(|t| t == TAG_BEARER),
         routed: tags.iter().any(|t| t == TAG_ROUTED),
         raider: tags.iter().any(|t| t == TAG_RAIDER),
+        temp: tags.iter().any(|t| t == TAG_TEMP),
         job: crate::siege::MarchJob::from_tags(tags.iter()),
         role,
     }
