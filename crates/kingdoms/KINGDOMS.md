@@ -221,7 +221,9 @@ For an external AI director (e.g. on Sails). Enable with env; bind is localhost 
 | `KINGDOMS_HTTP_WEBHOOK_SECRET` | HMAC-SHA256 key (defaults to the bearer token) |
 | `KINGDOMS_WAR_CLOCK` | `0`/`false` disables the 24/7 loop (default on) |
 | `KINGDOMS_WAR_CLOCK_TICKS` | ticks between auto-raids (default `2400`) |
-| `KINGDOMS_BODY_BUDGET` | live (materialised) soldiers the war clock respects (default `240`) |
+| `KINGDOMS_ARMY_SIZE` | war-clock / `/kingdom join` raider count (default `24`). Alias `KINGDOMS_WAR_CLOCK_SIZE`. `/kingdom army 200` overlays this for 200 vs 200. |
+| `KINGDOMS_ARMY_DEFENDERS` | extra defenders for an N vs N fight (default `0`). Alias `KINGDOMS_WAR_CLOCK_DEFENDERS`. |
+| `KINGDOMS_BODY_BUDGET` | live (materialised) soldiers the war clock respects (default `240`, raised to `2*army+80` when the army is larger) |
 | `KINGDOMS_PROFILE=1` | log director/front/body/ticket/RSS every 100 ticks |
 
 Bodies over 16 KiB return 413. More than 20 requests/second return 429. A successful bearer auth pauses the war clock for 30 s.
@@ -472,24 +474,37 @@ Civilians work at a workstation by day (ticks 2000–11000) and go home to a bed
 
 ### Scale / LOD
 
-On each director tick: spatial buckets (16 blocks) for target acquisition. Idle garrisons still `set_no_ai` stagger; a live raid does not, because skipping AI also skipped walking. Path-search cap 48/tick applies only to **squad leaders** refreshing live `navigator.set_progress`. Everyone else steers on a shared flow field (one BFS per gate/keep, 4-block cells, O(1) lookup). Followers keep cohesion with their leader; within ~16 blocks and LOS they walk straight at the target.
+On each director tick: spatial buckets (16 blocks) for target acquisition and morale neighbour counts. Idle garrisons still `set_no_ai` stagger; a live raid does not, because skipping AI also skipped walking. Path-search cap 48/tick applies only to **squad leaders** refreshing live `navigator.set_progress`. Everyone else steers on a shared flow field (one BFS per gate/keep, 4-block cells, O(1) lookup, per-tick path cache). Followers keep cohesion with their leader; within ~16 blocks and LOS they walk straight at the target. Nearby soldier moves go out as one `CBundleDelimiter` frame so a 200 vs 200 client does not see hundreds of lone `CUpdateEntityPos` packets.
+
+Soldiers inside 128 blocks of a watching player keep full-fidelity think (`PLAYER_SIM_RANGE`). LOD (idle/far periods) only applies outside that client view.
 
 Fronts with no player within 160 blocks of keep, gate, or camp stay **abstract**: virtual raider/defender counts, a 400-tick march, then Lanchester combat on a 20-tick timer. Entities and force-load tickets appear only when a player approaches (and the live body budget has room). `GET /war` reports `live` so the map can tell a materialised fight from a statistical one.
 
 `ThrottledMeleeGoal` (kingdoms, not Pumpkin) path-refreshes on that same cadence instead of vanilla melee's ~4 tick interval.
 
-Headless numbers (flow-field steering on a planned town, **not** a full server tick with physics/pathfinder). Release build (`CARGO_PROFILE_RELEASE_LTO=off`), seed `20261025`, 800 ticks. JSON: `/opt/cursor/artifacts/siege-bench.json`.
+Headless numbers (flow-field steering on a planned town, **not** a full server tick with physics/pathfinder). Release build (`CARGO_PROFILE_RELEASE_LTO=off`), seed `20261025`, 800 ticks. JSON: `/opt/cursor/artifacts/round25-siege-bench.json`.
 
 | N vs N | ms/tick | worst ms | melee engaged | peak melee | path capped |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 50 | 0.026 | 0.066 | 78 | 47 | 0/3102 |
-| 100 | 0.057 | 0.139 | 156 | 93 | 0/6198 |
-| 200 | 0.129 | 0.358 | 314 | 172 | 0/12506 |
-| 400 | 0.319 | 0.916 | 586 | 249 | 5665/24514 |
+| 50 | 0.025 | 0.071 | 86 | 38 | 0/3322 |
+| 100 | 0.091 | 4.217 | 158 | 99 | 0/6950 |
+| 200 | 0.166 | 2.544 | 310 | 183 | 0/14917 |
+| 400 | 0.759 | 5.281 | 602 | 326 | 6534/29271 |
 
 200 vs 200 stays under ~10 ms/tick of sim AI, with most combatants reaching melee. Path budget is only spent on squad-leader refreshes; 400 vs 400 starts to clip those.
 
-Live 200 vs 200 was 38–68 ms MSPT when vanilla `MeleeAttackGoal` / `RangedCrossbowAttackGoal` and `LivingEntity::push_entities` still ran. The director now tags raid soldiers `NoAI` and slides them on the flow field; batched target acquisition and throttled melee/bow replace the vanilla goals. The one upstream hook is skipping `push_entities` for NoAI mobs (documented next to the call in `living.rs`). Target: sustained ≤40 ms MSPT at 200 vs 200, ideally ≤25.
+Live 200 vs 200 was 38–68 ms MSPT when vanilla `MeleeAttackGoal` / `RangedCrossbowAttackGoal` and `LivingEntity::push_entities` still ran. The director now tags raid soldiers `NoAI` and slides them on the flow field; batched target acquisition and throttled melee/bow replace the vanilla goals. The one upstream hook is skipping `push_entities` for NoAI mobs (documented next to the call in `living.rs`).
+
+Round 25 live soaks (release-opt, `CARGO_PROFILE_RELEASE_LTO=off`, seed `20261025`, joined `kingdoms-raid-bot`, 3 × 720 s). Chart: `/opt/cursor/artifacts/round25-tick-chart.png`. Tables: `round25-metrics.md`, `round25-metrics.json`.
+
+| config | mean p50 | mean p95 | max worst | capital falls |
+| --- | ---: | ---: | ---: | ---: |
+| master default (24) | 41.3 | 57.2 | 83.2 | 3/3 |
+| branch default (24) | 41.6 | 58.5 | 84.0 | 2/3 |
+| master 200 vs 200 | 42.4 | 59.2 | 75.8 | 3/3 |
+| branch 200 vs 200 | 46.2 | 64.1 | 81.8 | 0/3 |
+
+Default-size p50/p95 stay within 10% of master. 200 vs 200 p95 is **not** under 50 ms (leftover cost is vanilla entity/chunk sim of ~400 packed soldiers). `/kingdom army 200` (or `KINGDOMS_ARMY_SIZE=200`) fields that fight; `--visibility-200` on the raid-bot counted 349–408 unique soldiers in the first 60 s at the Alder front with captain/bearer kits, a natural rout, a rally, and visible melee.
 
 ```bash
 CARGO_PROFILE_RELEASE_LTO=off cargo run --release -p pumpkin-kingdoms --bin kingdoms-siege-bench -- --n 200 --ticks 800 --out-dir /opt/cursor/artifacts
@@ -717,6 +732,7 @@ Plots: `/opt/cursor/artifacts/soak-r15-variance.json`, `soak-r13-branch{1,2,3}-s
 | `/locatetown` | nearest planned town |
 | `/kingdom info` | town, kingdom, owner, battle counts, gate breach |
 | `/kingdom join <kingdom>` | `alder` or `raven`. Rank kit, name tag, friendly fire off. Teleports to the live front so you see the fighting. Respawn is still the keep courtyard. |
+| `/kingdom army [size] [defenders]` | show or set the war-clock / join-front size. `/kingdom army 200` is 200 vs 200 (live budget grows to fit). Env: `KINGDOMS_ARMY_SIZE` (alias `KINGDOMS_WAR_CLOCK_SIZE`), `KINGDOMS_ARMY_DEFENDERS`. |
 | `/kingdom fronts` | active battles (side, owner, live, counts) |
 | `/kingdom deploy [town]` | teleport to the threatened gate (live surface Y, not the keep roof); abstract fronts materialise on a staggered warmup |
 | `/kingdom goto [front\|town]` | same as deploy: open a live front if needed and send you there |

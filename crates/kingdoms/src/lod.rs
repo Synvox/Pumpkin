@@ -2,7 +2,8 @@
 //!
 //! Far / idle combatants skip most ticks. Path searches are capped per tick.
 //! Target acquisition uses 16-block spatial buckets instead of scanning the
-//! whole town.
+//! whole town. Full-fidelity AI stays on for anyone inside client view
+//! ([`PLAYER_SIM_RANGE`]); LOD only applies outside that.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,8 +20,9 @@ pub const ACQUIRE_RANGE: f64 = 28.0;
 pub const ALARM_RANGE: f64 = 48.0;
 /// Idle civilians / guards farther than this from every player sleep.
 pub const CIVILIAN_SLEEP_RANGE: f64 = 64.0;
-/// Outside this, combatants skip targeting, pathing, and collision.
-pub const PLAYER_SIM_RANGE: f64 = 64.0;
+/// Client view for a typical 8-chunk tracking cylinder. Soldiers inside this
+/// keep full-fidelity think; LOD only applies farther out.
+pub const PLAYER_SIM_RANGE: f64 = 128.0;
 /// Outside this, raid bodies despawn to a sliding ghost (back to LOD).
 /// Kept above [`crate::abstract_combat::PLAYER_LIVE_RANGE`] so a player at a
 /// town gate still sees the camp line as live bodies, not ghosts.
@@ -136,6 +138,13 @@ impl SpatialBuckets {
         }
     }
 
+    /// Drop entries but keep bucket allocations for the next fill.
+    pub fn clear(&mut self) {
+        for list in self.cells.values_mut() {
+            list.clear();
+        }
+    }
+
     pub fn insert(&mut self, entry: BucketEntry) {
         let key = bucket_key(entry.x, entry.z);
         self.cells.entry(key).or_default().push(entry);
@@ -177,6 +186,49 @@ impl SpatialBuckets {
             }
         }
         best.map(|(e, _)| e)
+    }
+
+    /// Friends and foes of `side_is_pillager` inside `range` (morale crush).
+    #[must_use]
+    pub fn count_sides(&self, x: f64, z: f64, range: f64, side_is_pillager: bool) -> (u32, u32) {
+        let range_sq = range * range;
+        let cx = (x.floor() as i32).div_euclid(BUCKET);
+        let cz = (z.floor() as i32).div_euclid(BUCKET);
+        let reach = ((range / f64::from(BUCKET)).ceil() as i32).max(1);
+        let mut friends = 0u32;
+        let mut foes = 0u32;
+        for dx in -reach..=reach {
+            for dz in -reach..=reach {
+                let Some(list) = self.cells.get(&(cx + dx, cz + dz)) else {
+                    continue;
+                };
+                for entry in list {
+                    let ddx = entry.x - x;
+                    let ddz = entry.z - z;
+                    if ddx * ddx + ddz * ddz > range_sq {
+                        continue;
+                    }
+                    match &entry.faction {
+                        Faction::Neutral => {}
+                        Faction::Pillager => {
+                            if side_is_pillager {
+                                friends += 1;
+                            } else {
+                                foes += 1;
+                            }
+                        }
+                        Faction::Kingdom(_) => {
+                            if side_is_pillager {
+                                foes += 1;
+                            } else {
+                                friends += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (friends, foes)
     }
 
     /// Any hostile within `range` (for alarm).
@@ -221,6 +273,25 @@ mod tests {
     }
 
     #[test]
+    fn count_sides_matches_a_linear_scan() {
+        let alder = Faction::Kingdom(KingdomId::new("alder"));
+        let mut buckets = SpatialBuckets::new();
+        buckets.insert(entry(1, 0.0, 0.0, Faction::Pillager));
+        buckets.insert(entry(2, 4.0, 0.0, Faction::Pillager));
+        buckets.insert(entry(3, 8.0, 0.0, alder.clone()));
+        buckets.insert(entry(4, 80.0, 0.0, alder));
+        let (friends, foes) = buckets.count_sides(0.0, 0.0, 16.0, true);
+        assert_eq!(friends, 2);
+        assert_eq!(foes, 1);
+        buckets.clear();
+        assert!(
+            buckets
+                .nearest_hostile(0.0, 0.0, &Faction::Pillager, 32.0)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn path_budget_caps_and_resets() {
         let budget = PathBudget::new(2);
         assert!(budget.try_acquire());
@@ -239,7 +310,7 @@ mod tests {
         assert!(!LodTier::Alert.should_tick(2, 3));
         assert_eq!(LodTier::Far.period(), 40);
         assert_eq!(CIVILIAN_SLEEP_RANGE, 64.0);
-        assert!((PLAYER_SIM_RANGE - 64.0).abs() < f64::EPSILON);
+        assert!((PLAYER_SIM_RANGE - 128.0).abs() < f64::EPSILON);
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
     }
 

@@ -20,7 +20,8 @@ const LOCATE_DESC: &str = "Reports the nearest planned kingdoms town.";
 const LOCATE_PERM: &str = "kingdoms:command.locatetown";
 
 const KINGDOM_NAME: &str = "kingdom";
-const KINGDOM_DESC: &str = "Kingdom info, join, fronts, deploy, goto, rally, rank, and stats.";
+const KINGDOM_DESC: &str =
+    "Kingdom info, join, army, fronts, deploy, goto, rally, rank, and stats.";
 const KINGDOM_PERM: &str = "kingdoms:command.kingdom";
 
 const RAID_NAME: &str = "raid";
@@ -129,6 +130,38 @@ impl CommandExecutor for KingdomInfoExecutor {
         context.source.send_feedback(
             TextComponent::text(lines.join(" | ")).color_named(NamedColor::Gold),
             false,
+        );
+        Ok(1)
+    }
+}
+
+struct KingdomArmyExecutor {
+    has_size: bool,
+    has_defenders: bool,
+}
+
+impl CommandExecutor for KingdomArmyExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !self.has_size {
+            context.source.send_feedback(
+                TextComponent::text(director::format_army()).color_named(NamedColor::Gold),
+                false,
+            );
+            return Ok(1);
+        }
+        let size = IntegerArgumentType::get(context, "size")? as u16;
+        let defenders = if self.has_defenders {
+            Some(IntegerArgumentType::get(context, "defenders")? as u16)
+        } else {
+            None
+        };
+        let line = director::set_army_size(size, defenders);
+        context.source.send_feedback(
+            TextComponent::text(format!(
+                "{line}. /kingdom join or /raid start here uses this size."
+            ))
+            .color_named(NamedColor::Green),
+            true,
         );
         Ok(1)
     }
@@ -563,6 +596,28 @@ pub fn register(dispatcher: &mut CommandDispatcher, permissions: &PermissionMana
             .then(literal("join").then(
                 argument("kingdom", StringArgumentType::SingleWord).executes(KingdomJoinExecutor),
             ))
+            .then(
+                literal("army")
+                    .executes(KingdomArmyExecutor {
+                        has_size: false,
+                        has_defenders: false,
+                    })
+                    .then(
+                        argument("size", IntegerArgumentType::new(1, 400))
+                            .executes(KingdomArmyExecutor {
+                                has_size: true,
+                                has_defenders: false,
+                            })
+                            .then(
+                                argument("defenders", IntegerArgumentType::new(0, 400)).executes(
+                                    KingdomArmyExecutor {
+                                        has_size: true,
+                                        has_defenders: true,
+                                    },
+                                ),
+                            ),
+                    ),
+            )
             .then(literal("fronts").executes(KingdomFrontsExecutor))
             .then(
                 literal("deploy")

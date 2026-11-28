@@ -36,6 +36,7 @@ use pumpkin_data::dimension::Dimension;
 use tracing::info;
 
 pub mod abstract_combat;
+pub mod army;
 pub mod blast;
 pub mod bounty;
 pub mod buildings;
@@ -61,6 +62,7 @@ pub mod interior;
 pub mod lod;
 pub mod marker;
 pub mod morale;
+pub mod packets;
 pub mod palette;
 pub mod plan;
 pub mod populate;

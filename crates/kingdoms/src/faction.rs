@@ -27,6 +27,7 @@ pub const TAG_JOB_SAPPER: &str = "kingdoms:job:sapper";
 pub const TAG_MILITIA: &str = "kingdoms:militia";
 pub const TAG_ARMED: &str = "kingdoms:armed";
 pub const TAG_ROLE: &str = "kingdoms:role";
+pub const TAG_ROLE_PREFIX: &str = "kingdoms:role:";
 pub const TAG_TOWN: &str = "kingdoms:town";
 pub const TAG_KINGDOM: &str = "kingdoms:kingdom";
 pub const TAG_WIRED: &str = "kingdoms:wired";
@@ -240,6 +241,19 @@ pub fn faction_from_tags(entity: &pumpkin_core::entity::Entity) -> Option<Factio
     None
 }
 
+/// One lock of the scoreboard tags. The director tick used to lock per
+/// `has_tag` / `job_of` / `role_from_tags` call, which at 400 bodies was
+/// thousands of mutexes per tick.
+#[derive(Clone, Copy, Debug)]
+pub struct CombatTags {
+    pub captain: bool,
+    pub bearer: bool,
+    pub routed: bool,
+    pub raider: bool,
+    pub job: crate::siege::MarchJob,
+    pub role: Option<crate::roles::VillagerRole>,
+}
+
 /// True when `entity` carries `tag`.
 #[must_use]
 pub fn has_tag(entity: &pumpkin_core::entity::Entity, tag: &str) -> bool {
@@ -248,6 +262,30 @@ pub fn has_tag(entity: &pumpkin_core::entity::Entity, tag: &str) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(tag)
+}
+
+/// Read every combat tag we need for one soldier this tick.
+#[must_use]
+pub fn combat_tags(entity: &pumpkin_core::entity::Entity) -> CombatTags {
+    let tags = entity
+        .scoreboard_tags
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut role = None;
+    for tag in tags.iter() {
+        if let Some(rest) = tag.strip_prefix(TAG_ROLE_PREFIX) {
+            role = crate::roles::VillagerRole::parse(rest);
+            break;
+        }
+    }
+    CombatTags {
+        captain: tags.iter().any(|t| t == TAG_CAPTAIN),
+        bearer: tags.iter().any(|t| t == TAG_BEARER),
+        routed: tags.iter().any(|t| t == TAG_ROUTED),
+        raider: tags.iter().any(|t| t == TAG_RAIDER),
+        job: crate::siege::MarchJob::from_tags(tags.iter()),
+        role,
+    }
 }
 
 /// True when this entity carries any kingdoms gameplay tag.
