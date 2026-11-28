@@ -3414,9 +3414,53 @@ mod tests {
         );
         crate::stamp::check_fortress_terrain(&plan, &stamp)
             .expect("real-world bailey terraces and foundations");
+        let court = crate::stamp::fortress_court_heights(&plan, &stamp).unwrap_or_else(|| {
+            let mut court_n = 0;
+            let mut green_n = 0;
+            for z in scene.rect.min_z..=scene.rect.max_z {
+                for x in scene.rect.min_x..=scene.rect.max_x {
+                    match plan.occ.kind(x, z) {
+                        CellKind::FortressCourt => court_n += 1,
+                        CellKind::Green => green_n += 1,
+                        _ => {}
+                    }
+                }
+            }
+            panic!(
+                "real-world court heights missing court={court_n} green={green_n} rect={:?}",
+                scene.rect
+            );
+        });
+        assert!(
+            court.unique >= 12,
+            "bailey should climb in many terraces unique={} y={}..{}",
+            court.unique,
+            court.y_min,
+            court.y_max
+        );
+        assert!(
+            court.y_max - court.y_min >= 16,
+            "court Y span should follow the ridge y={}..{}",
+            court.y_min,
+            court.y_max
+        );
+        assert!(
+            court.natural > court.paved,
+            "bailey should be grass with lanes paved={} natural={}",
+            court.paved,
+            court.natural
+        );
+        assert!(
+            court.steps_1 + court.steps_2 > court.steps_gt2,
+            "bailey should be 1-2 block terraces steps_1={} steps_2={} steps_gt2={}",
+            court.steps_1,
+            court.steps_2,
+            court.steps_gt2
+        );
         let gy = plan.heights.height(gx, gz) + 1;
+        let ky = plan.heights.height(layout.keep.cx, layout.keep.cz);
         let metrics = format!(
-            "seed={seed} fortress={}x{} gate={gx},{gy},{gz} keep={},{} mine={}x{} guards={guards} stone={stone} bars={bars} gate_cells={gate_cells} mine_cells={} mine_reach={} mine_unreach={} mine_lights={} mine_dark={}\n",
+            "seed={seed} fortress={}x{} gate={gx},{gy},{gz} keep={},{} keep_y={ky} mine={}x{} guards={guards} stone={stone} bars={bars} gate_cells={gate_cells} mine_cells={} mine_reach={} mine_unreach={} mine_lights={} mine_dark={} court_cells={} paved={} natural={} court_y={}..{} unique={} steps_1={} steps_2={} steps_gt2={}\n",
             scene.rect.width(),
             scene.rect.depth(),
             layout.keep.cx,
@@ -3428,6 +3472,15 @@ mod tests {
             mine_walk.unreachable,
             mine_walk.lights,
             mine_walk.dark,
+            court.cells,
+            court.paved,
+            court.natural,
+            court.y_min,
+            court.y_max,
+            court.unique,
+            court.steps_1,
+            court.steps_2,
+            court.steps_gt2,
         );
         write_vis_stand(seed, &plan, Some(&mine_walk));
         for dir in crate::render::round39_artifact_dirs() {

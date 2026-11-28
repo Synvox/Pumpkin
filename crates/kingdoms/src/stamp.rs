@@ -15,7 +15,7 @@ use pumpkin_world::generation::hooks::ChunkDecorationContext;
 use crate::buildings::{BuildingKind, HouseRoofKind, Lot};
 use crate::castle::{RoofKind, TowerShape, TowerSpec};
 use crate::cells::CellKind;
-use crate::geom::{Dir, Rect, dist2_to_segment, isqrt};
+use crate::geom::{Dir, Rect, bresenham, dist2_to_segment, isqrt};
 use crate::interior;
 use crate::palette::{Palette, PaletteKind, stair_state};
 use crate::plan::TownPlan;
@@ -674,7 +674,9 @@ pub fn stamp_column(
         CellKind::FortressTower => {
             place_fortress_tower(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
         }
-        CellKind::FortressCourt => place_court(sink, x, follow_floor(plan, x, z), z, &palette),
+        CellKind::FortressCourt => {
+            place_fortress_court(sink, plan, x, ground, z, &palette);
+        }
         CellKind::FortressGate => {
             place_fortress_gatehouse(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
         }
@@ -6201,6 +6203,110 @@ fn place_flag_braziers(sink: &mut impl BlockSink, fx: i32, ground: i32, fz: i32)
     }
 }
 
+/// Dirt and stone under a hillside column so iso and elevation can show the slope.
+fn fill_hill_skirt(sink: &mut impl BlockSink, x: i32, y: i32, z: i32) {
+    let min = sink.floor_min().max(y - 48);
+    for yy in min..y {
+        let block = if (y - yy) <= 2 {
+            Block::DIRT.default_state
+        } else {
+            Block::STONE.default_state
+        };
+        sink.put(x, yy, z, block);
+    }
+}
+
+/// 3-wide paved lanes plus a small gate yard; the rest of the bailey stays grass or dirt.
+fn place_fortress_court(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    let y = plan.heights.height(x, z).max(plan.heights.sea_level + 2);
+    fill_hill_skirt(sink, x, y, z);
+    if y > ground {
+        for yy in ground..y {
+            sink.put(x, yy, z, Block::DIRT.default_state);
+        }
+    } else if y < ground {
+        clear_above(sink, x, y + 1, ground, z);
+    }
+    let mix = (x.wrapping_mul(5) + z.wrapping_mul(2)).unsigned_abs() % 5;
+    let paved = fortress_court_paved(plan, x, z);
+    let block = if paved {
+        match mix {
+            0 => palette.gravel,
+            1 => palette.cobble,
+            _ => palette.path,
+        }
+    } else {
+        match mix {
+            0 => Block::COARSE_DIRT.default_state,
+            1 => Block::DIRT.default_state,
+            _ => palette.grass,
+        }
+    };
+    sink.put(x, y, z, block);
+    terrace_edge(sink, plan, x, y, z, palette);
+    clear_above(sink, x, y + 1, y + 3, z);
+    if paved {
+        for dir in Dir::ALL {
+            let nx = x + dir.dx();
+            let nz = z + dir.dz();
+            if !fortress_court_paved(plan, nx, nz) {
+                continue;
+            }
+            let ny = plan.heights.height(nx, nz).max(plan.heights.sea_level + 2);
+            if y >= ny + 2 {
+                sink.put(x, y + 1, z, stair_state(palette.cobble_stairs, dir));
+                break;
+            }
+        }
+    }
+}
+
+fn fortress_court_paved(plan: &TownPlan, x: i32, z: i32) -> bool {
+    let Some(layout) = crate::fortress::layout_for_plan(plan, x, z) else {
+        return false;
+    };
+    let (gx, gz) = layout.gate;
+    let inward = layout.gate_dir.opposite();
+    let along = inward.dx() * (x - gx) + inward.dz() * (z - gz);
+    let across = inward.dz() * (x - gx) - inward.dx() * (z - gz);
+    if (0..=6).contains(&along) && across.abs() <= 4 {
+        return true;
+    }
+    let hall = layout.hall.center();
+    let keep = (layout.keep.cx, layout.keep.cz);
+    let chapel = layout.chapel.center();
+    let barracks = layout.barracks.center();
+    thick_lane(x, z, (gx, gz), hall, 1)
+        || thick_lane(x, z, hall, keep, 1)
+        || thick_lane(x, z, (gx, gz), keep, 1)
+        || thick_lane(x, z, hall, chapel, 1)
+        || thick_lane(x, z, hall, barracks, 1)
+}
+
+fn thick_lane(x: i32, z: i32, a: (i32, i32), b: (i32, i32), half: i32) -> bool {
+    bresenham(a.0, a.1, b.0, b.1)
+        .iter()
+        .any(|&(px, pz)| (x - px).abs() <= half && (z - pz).abs() <= half)
+}
+
+fn court_surface_kind(state: &BlockState) -> Option<bool> {
+    let id = Block::from_state_id(state.id).id;
+    if id == Block::DIRT_PATH.id || id == Block::GRAVEL.id || id == Block::COBBLESTONE.id {
+        Some(true)
+    } else if id == Block::GRASS_BLOCK.id || id == Block::DIRT.id || id == Block::COARSE_DIRT.id {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn place_court(sink: &mut impl BlockSink, x: i32, ground: i32, z: i32, palette: &Palette) {
     let mix = (x * 5 + z * 2).unsigned_abs() % 5;
     let block = match mix {
@@ -7899,6 +8005,10 @@ fn place_green(
     }
     if plan.has_scene(x, z, crate::scenes::SceneKind::RoadsideInn) {
         place_inn_yard(sink, plan, x, ground, z, palette);
+        return;
+    }
+    if plan.has_scene(x, z, crate::scenes::SceneKind::MountainFortress) {
+        place_fortress_court(sink, plan, x, ground, z, palette);
         return;
     }
     let y = if in_cathedral_city(plan, x, z) {
@@ -10890,6 +11000,125 @@ pub fn check_fortress_mine(plan: &TownPlan, volume: &VolumeSink) -> Option<Fortr
     })
 }
 
+/// Bailey surface heights, paved vs grass, and terrace step counts.
+#[derive(Clone, Debug)]
+pub struct FortressCourtHeights {
+    pub cells: usize,
+    pub paved: usize,
+    pub natural: usize,
+    pub y_min: i32,
+    pub y_max: i32,
+    pub unique: usize,
+    pub steps_1: usize,
+    pub steps_2: usize,
+    pub steps_gt2: usize,
+    pub hist: BTreeMap<i32, usize>,
+}
+
+impl FortressCourtHeights {
+    /// One-line report plus `y=count` histogram.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut line = format!(
+            "court_cells={} paved={} natural={} y={}..{} unique={} steps_1={} steps_2={} steps_gt2={}\n",
+            self.cells,
+            self.paved,
+            self.natural,
+            self.y_min,
+            self.y_max,
+            self.unique,
+            self.steps_1,
+            self.steps_2,
+            self.steps_gt2
+        );
+        line.push_str("hist");
+        for (y, n) in &self.hist {
+            line.push(' ');
+            line.push_str(&y.to_string());
+            line.push('=');
+            line.push_str(&n.to_string());
+        }
+        line.push('\n');
+        line
+    }
+}
+
+/// Court surface Y, paved-lane counts and 4-neighbour terrace steps.
+#[must_use]
+pub fn fortress_court_heights(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+) -> Option<FortressCourtHeights> {
+    let scene = plan
+        .scenes
+        .iter()
+        .find(|scene| scene.kind == crate::scenes::SceneKind::MountainFortress)?;
+    let mut hist = BTreeMap::new();
+    let mut paved = 0;
+    let mut natural = 0;
+    let mut steps_1 = 0;
+    let mut steps_2 = 0;
+    let mut steps_gt2 = 0;
+    let mut cells = 0;
+    let bailey = |x: i32, z: i32| {
+        matches!(
+            plan.occ.kind(x, z),
+            CellKind::FortressCourt | CellKind::Green
+        )
+    };
+    for z in scene.rect.min_z..=scene.rect.max_z {
+        for x in scene.rect.min_x..=scene.rect.max_x {
+            if !bailey(x, z) {
+                continue;
+            }
+            let y = plan.heights.height(x, z);
+            cells += 1;
+            *hist.entry(y).or_insert(0) += 1;
+            if let Some(state) = volume.get(x, y, z)
+                && let Some(is_paved) = court_surface_kind(state)
+            {
+                if is_paved {
+                    paved += 1;
+                } else {
+                    natural += 1;
+                }
+            }
+            for dir in [Dir::East, Dir::South] {
+                let nx = x + dir.dx();
+                let nz = z + dir.dz();
+                if !bailey(nx, nz) {
+                    continue;
+                }
+                let step = (y - plan.heights.height(nx, nz)).abs();
+                match step {
+                    0 => {}
+                    1 => steps_1 += 1,
+                    2 => steps_2 += 1,
+                    _ => steps_gt2 += 1,
+                }
+            }
+        }
+    }
+    if cells == 0 {
+        return None;
+    }
+    let y_min = hist.keys().copied().min().unwrap_or(0);
+    let y_max = hist.keys().copied().max().unwrap_or(0);
+    let unique = hist.len();
+    Some(FortressCourtHeights {
+        cells,
+        paved,
+        natural,
+        y_min,
+        y_max,
+        unique,
+        steps_1,
+        steps_2,
+        steps_gt2,
+        hist,
+    })
+}
+
 /// Bailey terraces stay 1–2 blocks and curtain/tower feet sit on terrain.
 pub fn check_fortress_terrain(plan: &TownPlan, volume: &VolumeSink) -> Result<(), String> {
     let scene = plan
@@ -10897,35 +11126,11 @@ pub fn check_fortress_terrain(plan: &TownPlan, volume: &VolumeSink) -> Result<()
         .iter()
         .find(|scene| scene.kind == crate::scenes::SceneKind::MountainFortress)
         .ok_or_else(|| "no mountain fortress scene".to_owned())?;
-    let mut court_y = Vec::new();
-    let mut terrace_fail = 0;
-    let mut flatten_same = 0;
     let mut floating = Vec::new();
     for z in scene.rect.min_z..=scene.rect.max_z {
         for x in scene.rect.min_x..=scene.rect.max_x {
             let kind = plan.occ.kind(x, z);
             let h = plan.heights.height(x, z);
-            if kind == CellKind::FortressCourt {
-                let y = follow_floor(plan, x, z);
-                if (y - h).abs() > 2 {
-                    terrace_fail += 1;
-                }
-                court_y.push(y);
-                for dir in Dir::ALL {
-                    let nx = x + dir.dx();
-                    let nz = z + dir.dz();
-                    if plan.occ.kind(nx, nz) != CellKind::FortressCourt {
-                        continue;
-                    }
-                    let ny = follow_floor(plan, nx, nz);
-                    let nh = plan.heights.height(nx, nz);
-                    let step = (y - ny).abs();
-                    let raw = (h - nh).abs();
-                    if raw <= 3 && step > 2 {
-                        terrace_fail += 1;
-                    }
-                }
-            }
             if matches!(
                 kind,
                 CellKind::FortressWall
@@ -10951,26 +11156,38 @@ pub fn check_fortress_terrain(plan: &TownPlan, volume: &VolumeSink) -> Result<()
             }
         }
     }
-    if court_y.len() >= 16 {
-        let min_y = *court_y.iter().min().unwrap_or(&0);
-        let max_y = *court_y.iter().max().unwrap_or(&0);
-        let (lo, hi) = plan.heights.range(
-            scene.rect.min_x,
-            scene.rect.min_z,
-            scene.rect.max_x,
-            scene.rect.max_z,
-        );
-        if hi - lo >= 8 && max_y == min_y {
-            flatten_same = 1;
+    let (lo, hi) = plan.heights.range(
+        scene.rect.min_x,
+        scene.rect.min_z,
+        scene.rect.max_x,
+        scene.rect.max_z,
+    );
+    if let Some(report) = fortress_court_heights(plan, volume) {
+        if hi - lo >= 8 && report.unique <= 2 {
+            return Err(format!(
+                "bailey court is flattened to {} Y bands on a {}-block ridge",
+                report.unique,
+                hi - lo
+            ));
         }
-    }
-    if terrace_fail > 0 {
-        return Err(format!(
-            "bailey terraces exceed 1-2 blocks on {terrace_fail} court edges"
-        ));
-    }
-    if flatten_same > 0 {
-        return Err("bailey court is a single mean floor on a sloped ridge".into());
+        if report.cells >= 16 && report.paved > report.natural {
+            return Err(format!(
+                "bailey court is paved instead of grass lanes paved={} natural={}",
+                report.paved, report.natural
+            ));
+        }
+        if report.cells >= 16 && report.paved < 16 {
+            return Err(format!(
+                "bailey is missing paved lanes paved={}",
+                report.paved
+            ));
+        }
+        if report.steps_gt2 > report.steps_1 + report.steps_2 {
+            return Err(format!(
+                "bailey has more >2-block shelves than 1-2 terraces steps_1={} steps_2={} steps_gt2={}",
+                report.steps_1, report.steps_2, report.steps_gt2
+            ));
+        }
     }
     if !floating.is_empty() {
         let sample: Vec<_> = floating

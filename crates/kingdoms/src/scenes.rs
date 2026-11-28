@@ -18219,6 +18219,19 @@ mod tests {
         );
         crate::stamp::check_fortress_terrain(&plan, &volume)
             .expect("bailey terraces and wall foundations");
+        let court =
+            crate::stamp::fortress_court_heights(&plan, &volume).expect("synthetic court heights");
+        assert!(
+            court.natural > court.paved,
+            "bailey should be grass with lanes, not a paved deck paved={} natural={}",
+            court.paved,
+            court.natural
+        );
+        assert!(
+            court.paved >= 16,
+            "3-wide lanes and gate yard should exist paved={}",
+            court.paved
+        );
         let mine_line = format!(
             "synthetic_mine_cells={} reach={} unreach={} lights={} dark={}\n",
             mine_walk.cells,
@@ -18256,8 +18269,9 @@ mod tests {
             );
         }
         for dir in crate::render::round39_artifact_dirs() {
-            crate::render::write_round39_renders(&plan, &volume, &dir, "round39")
+            crate::render::write_round39_renders(&plan, &volume, &dir, "round39-synth")
                 .expect("round39 synthetic renders");
+            let _ = std::fs::write(dir.join("round39-synth-court-heights.txt"), court.render());
         }
         let (lo, hi) = plan.heights.range(
             fortress.rect.min_x,
