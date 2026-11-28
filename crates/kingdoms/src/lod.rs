@@ -20,9 +20,22 @@ pub const ACQUIRE_RANGE: f64 = 28.0;
 pub const ALARM_RANGE: f64 = 48.0;
 /// Idle civilians / guards farther than this from every player sleep.
 pub const CIVILIAN_SLEEP_RANGE: f64 = 64.0;
-/// Client view for a typical 8-chunk tracking cylinder. Soldiers inside this
-/// keep full-fidelity think; LOD only applies farther out.
+/// Packed-siege client view (8-chunk tracking cylinder).
+///
+/// Soldiers inside this keep full-fidelity think; LOD only applies farther
+/// out. Used when [`crate::army::LARGE_ARMY`] is in the field. Default-size
+/// fights keep master's 64-block range ([`CIVILIAN_SLEEP_RANGE`]).
 pub const PLAYER_SIM_RANGE: f64 = 128.0;
+
+/// Sim range for the configured army. Default (24) matches master.
+#[must_use]
+pub fn sim_range() -> f64 {
+    if crate::army::army_size() >= crate::army::LARGE_ARMY {
+        PLAYER_SIM_RANGE
+    } else {
+        CIVILIAN_SLEEP_RANGE
+    }
+}
 /// Outside this, raid bodies despawn to a sliding ghost (back to LOD).
 /// Kept above [`crate::abstract_combat::PLAYER_LIVE_RANGE`] so a player at a
 /// town gate still sees the camp line as live bodies, not ghosts.

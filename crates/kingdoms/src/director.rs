@@ -59,7 +59,7 @@ use crate::goals::{
 use crate::info::{GateInfo, GateKind, TownInfo};
 use crate::lod::{
     ACQUIRE_RANGE, ALARM_RANGE, CIVILIAN_SLEEP_RANGE, DEFAULT_PATH_CAP, LodTier, PLAYER_CULL_RANGE,
-    PLAYER_SIM_RANGE, PathBudget, SpatialBuckets,
+    PLAYER_SIM_RANGE, PathBudget, SpatialBuckets, sim_range,
 };
 use crate::raid::{
     RaidSide, RaidSpec, WAVE_ADVANCE_REMAINING, WAVE_SPACING_TICKS, WaveMember, compose_wave_for,
@@ -751,6 +751,8 @@ struct ActiveRaid {
     ghosts: Vec<GhostSoldier>,
     /// Skip local 2:1 / loss routs until this tick so a rally can stick.
     morale_hold_until: u32,
+    /// Remaining replacement raiders after the planned waves. 0 at default size.
+    reserve_raiders: u16,
 }
 
 impl Director {
@@ -1090,6 +1092,7 @@ impl Director {
                 virt_march: 0,
                 ghosts: Vec::new(),
                 morale_hold_until: 0,
+                reserve_raiders: army::siege_reserve(spec.raiders),
             });
             war.approach = approach;
             war.gate_state = GateState::Open;
@@ -1544,7 +1547,7 @@ impl Director {
                             // without a cull, so a one-bot capital raid ended
                             // as "repelled". Combat deaths near the keep stay
                             // dead.
-                            if dist > PLAYER_SIM_RANGE {
+                            if dist > sim_range() {
                                 raid.ghosts.push(GhostSoldier {
                                     faction: wired.faction.clone(),
                                     x: wired.x,
@@ -2029,6 +2032,7 @@ fn apply_saved_town(war: &mut TownWar, saved: siege::SavedTown, now: u32) {
             virt_march: raid.virt_march,
             ghosts,
             morale_hold_until: 0,
+            reserve_raiders: army::siege_reserve(spec.raiders),
         });
     } else {
         tracing::info!(
@@ -2837,7 +2841,18 @@ fn maybe_soak_sample(world: &World, tick: u32, mspt: f64, director_ms: f64, town
     if path.is_empty() {
         return;
     }
-    let entities = world.entities.load().len();
+    let loaded = world.entities.load();
+    let entities = loaded.len();
+    let mut items = 0u32;
+    let mut arrows = 0u32;
+    for entity in loaded.iter() {
+        let ty = entity.get_entity().entity_type;
+        if ty == &EntityType::ITEM {
+            items += 1;
+        } else if ty == &EntityType::ARROW {
+            arrows += 1;
+        }
+    }
     let dir = lock();
     let tickets: usize = dir.towns.values().map(|w| w.ticketed.len()).sum();
     let raids = dir.towns.values().filter(|w| w.raid.is_some()).count();
@@ -2880,7 +2895,7 @@ fn maybe_soak_sample(world: &World, tick: u32, mspt: f64, director_ms: f64, town
     let queued_total = REPAIR_QUEUED_TOTAL.load(Ordering::Relaxed);
     let placed_total = REPAIR_PLACED_TOTAL.load(Ordering::Relaxed);
     let line = format!(
-        "{tick},{mspt:.2},{director_ms:.2},{entities},{tickets},{rss_kb},{raids},{bodies},{live_fronts},{abstract_fronts},{live_bodies},{towns_us},{repair_queued},{repair_placed},{queued_total},{placed_total},{},{ladders},{toppled},{ram_hits},{gate_breaks},{gate_repairs},{ram_gate_hp}\n",
+        "{tick},{mspt:.2},{director_ms:.2},{entities},{tickets},{rss_kb},{raids},{bodies},{live_fronts},{abstract_fronts},{live_bodies},{towns_us},{repair_queued},{repair_placed},{queued_total},{placed_total},{},{ladders},{toppled},{ram_hits},{gate_breaks},{gate_repairs},{ram_gate_hp},{items},{arrows}\n",
         u8::from(capital_lost)
     );
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -3269,7 +3284,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                     raid.temps.retain(|id| !missing_ids.contains(id));
                     for wired in missing {
                         let dist = (wired.x - f64::from(keep.x)).hypot(wired.z - f64::from(keep.z));
-                        if dist > PLAYER_SIM_RANGE && matches!(wired.faction, Faction::Pillager) {
+                        if dist > sim_range() && matches!(wired.faction, Faction::Pillager) {
                             raid.ghosts.push(GhostSoldier {
                                 faction: wired.faction,
                                 x: wired.x,
@@ -3324,13 +3339,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                         .filter(|(_, faction)| matches!(faction, Faction::Pillager))
                         .count();
                     let present = snapshot_raiders + raid.ghosts.len();
-                    if raid.pending_members.is_empty()
-                        && raid.pending_retake == 0
-                        && present < usize::from(raid.spec.raiders) / 2
-                    {
-                        let need = raid.spec.raiders.saturating_sub(present as u16).max(40);
-                        raid.pending_members = compose_wave_for(need, 0, raid.approach);
-                    }
+                    soak_refill_raiders(raid, present);
                 } else if raid.materialized
                     && raid.wave >= raid.spec.waves
                     && raid.living.is_empty()
@@ -3772,16 +3781,24 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             continue;
         }
         let offscreen = !player_near_list(&player_xz, pos.x, pos.z, CIVILIAN_SLEEP_RANGE);
-        let far_from_player = !player_near_list(&player_xz, pos.x, pos.z, PLAYER_SIM_RANGE);
-        // Guards and raid soldiers stay full-fidelity inside client view
-        // (PLAYER_SIM_RANGE). Only true civilians sleep at 64.
-        let idle_civilian = matches!(role, Some(VillagerRole::Civilian));
-        if (far_from_player || (offscreen && idle_civilian)) && !is_builder {
+        let far_from_player = !player_near_list(&player_xz, pos.x, pos.z, sim_range());
+        // Default size keeps master's Guard/Spearman sleep at 64. Packed sieges
+        // (army >= 100) only sleep true civilians so a joined client still sees
+        // soldiers fight inside 128.
+        let idle_sleep = if army::army_size() >= army::LARGE_ARMY {
+            matches!(role, Some(VillagerRole::Civilian))
+        } else {
+            matches!(
+                role,
+                Some(VillagerRole::Civilian | VillagerRole::Guard | VillagerRole::Spearman)
+            ) || (matches!(faction, Faction::Kingdom(_)) && role.is_none())
+        };
+        if (far_from_player || (offscreen && idle_sleep)) && !is_builder {
             base.no_physics.store(true, Ordering::Relaxed);
         } else {
             base.no_physics.store(false, Ordering::Relaxed);
         }
-        if offscreen && idle_civilian && !is_builder && !alarm && !routed {
+        if offscreen && idle_sleep && !is_builder && !alarm && !routed {
             mob.get_mob_entity().set_no_ai(true);
             mob.get_mob_entity().set_director_driven(true);
             n_sleep += 1;
@@ -11179,6 +11196,35 @@ fn occupier_from_flag(
     }
 }
 
+/// Refill a live soak front from a finite reserve at 200 vs 200, or the
+/// original unbounded `.max(40)` top-up at default size.
+fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
+    if !raid.pending_members.is_empty() || raid.pending_retake > 0 {
+        return;
+    }
+    if present >= usize::from(raid.spec.raiders) / 2 {
+        return;
+    }
+    if raid.spec.raiders >= army::LARGE_ARMY {
+        if raid.reserve_raiders == 0 {
+            return;
+        }
+        let need = raid
+            .spec
+            .raiders
+            .saturating_sub(present as u16)
+            .min(raid.reserve_raiders);
+        if need == 0 {
+            return;
+        }
+        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+        raid.reserve_raiders = raid.reserve_raiders.saturating_sub(need);
+    } else {
+        let need = raid.spec.raiders.saturating_sub(present as u16).max(40);
+        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+    }
+}
+
 fn soaking() -> bool {
     std::env::var("KINGDOMS_SOAK_LOG").is_ok_and(|s| !s.is_empty())
 }
@@ -12084,6 +12130,12 @@ mod tests {
         assert!((STUCK_STORM_RANGE - 24.0).abs() < f64::EPSILON);
         assert!((PLAYER_SIM_RANGE - 128.0).abs() < f64::EPSILON);
         assert_eq!(army::DEFAULT_ARMY, 24);
+        assert_eq!(army::LARGE_ARMY, 100);
+        assert_eq!(army::siege_reserve(24), 0);
+        assert_eq!(army::siege_reserve(200), 200);
+        let packed = RaidSpec::new(200).with_extra_defenders(200);
+        assert_eq!(packed.waves, 1);
+        assert_eq!(army::siege_reserve(packed.raiders), packed.raiders);
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);

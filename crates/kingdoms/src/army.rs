@@ -14,6 +14,10 @@ pub const MIN_ARMY: u16 = 1;
 pub const MAX_ARMY: u16 = 400;
 /// Default war-clock raid size when nothing else is set.
 pub const DEFAULT_ARMY: u16 = 24;
+/// Packed-siege threshold (spawn rates, 128-block sim, finite restock).
+///
+/// Smaller fights keep master's default rates and 64-block sim range.
+pub const LARGE_ARMY: u16 = 100;
 /// Extra live slots on top of `2 * army` so a garrison still fits.
 pub const BUDGET_SLACK: usize = 80;
 
@@ -114,13 +118,20 @@ pub fn spawn_world_cap() -> u32 {
 /// Spawn batch for an explicit army size (tests and [`live_budget_for`]).
 #[must_use]
 pub const fn spawn_batch_for(size: u16) -> u32 {
-    if size >= 100 { 8 } else { 3 }
+    if size >= LARGE_ARMY { 8 } else { 3 }
 }
 
 /// World spawn cap for an explicit army size.
 #[must_use]
 pub const fn spawn_world_cap_for(size: u16) -> u32 {
-    if size >= 100 { 16 } else { 12 }
+    if size >= LARGE_ARMY { 16 } else { 12 }
+}
+
+/// Replacement raiders a large siege may still field after the planned waves.
+/// Default-size raids leave this at 0 and keep the existing soak refill.
+#[must_use]
+pub const fn siege_reserve(raiders: u16) -> u16 {
+    if raiders >= LARGE_ARMY { raiders } else { 0 }
 }
 
 fn env_u16(key: &str) -> Option<u16> {
@@ -151,6 +162,8 @@ mod tests {
         assert_eq!(spawn_world_cap_for(24), 12);
         assert_eq!(spawn_batch_for(200), 8);
         assert_eq!(spawn_world_cap_for(200), 16);
+        assert_eq!(siege_reserve(24), 0);
+        assert_eq!(siege_reserve(200), 200);
     }
 
     #[test]

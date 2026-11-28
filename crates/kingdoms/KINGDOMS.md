@@ -476,7 +476,9 @@ Civilians work at a workstation by day (ticks 2000–11000) and go home to a bed
 
 On each director tick: spatial buckets (16 blocks) for target acquisition and morale neighbour counts. Idle garrisons still `set_no_ai` stagger; a live raid does not, because skipping AI also skipped walking. Path-search cap 48/tick applies only to **squad leaders** refreshing live `navigator.set_progress`. Everyone else steers on a shared flow field (one BFS per gate/keep, 4-block cells, O(1) lookup, per-tick path cache). Followers keep cohesion with their leader; within ~16 blocks and LOS they walk straight at the target. Nearby soldier moves go out as one `CBundleDelimiter` frame so a 200 vs 200 client does not see hundreds of lone `CUpdateEntityPos` packets.
 
-Soldiers inside 128 blocks of a watching player keep full-fidelity think (`PLAYER_SIM_RANGE`). LOD (idle/far periods) only applies outside that client view.
+Soldiers inside 128 blocks of a watching player keep full-fidelity think (`PLAYER_SIM_RANGE`) when the army is 100+. Default-size fights keep master's 64-block sim range so a 24-man raid still behaves the same. LOD only applies outside that range.
+
+A 200 vs 200 siege fields one packed wave plus a finite raider reserve equal to the army size. Extra defenders are a one-shot pool (`extra_left`). Dead soldiers are not restocked forever, so the capital can fall and the repair loop can run. Default soaks still use the original `.max(40)` top-up.
 
 Fronts with no player within 160 blocks of keep, gate, or camp stay **abstract**: virtual raider/defender counts, a 400-tick march, then Lanchester combat on a 20-tick timer. Entities and force-load tickets appear only when a player approaches (and the live body budget has room). `GET /war` reports `live` so the map can tell a materialised fight from a statistical one.
 
