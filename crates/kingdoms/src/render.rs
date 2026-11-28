@@ -7,13 +7,13 @@ use pumpkin_data::{Block, BlockState};
 use crate::buildings::{BuildingKind, Lot};
 use crate::castle::RoofKind;
 use crate::cells::CellKind;
-use crate::geom::{Dir, Rect};
+use crate::geom::{Dir, Rect, bresenham, isqrt};
 use crate::interior::keep_storey_label;
 use crate::palette::PaletteKind;
 use crate::plan::TownPlan;
 use crate::scenes::SceneKind;
 use crate::siege::FLAG_MAST_FENCES;
-use crate::stamp::{BlockSink, VolumeSink, fill_volume, ridge_floor};
+use crate::stamp::{BlockSink, VolumeSink, fill_volume, fortress_court_heights, ridge_floor};
 
 /// Aerial 512×512 plus a ground-level-ish oblique of the same crop.
 pub fn write_region_renders(
@@ -418,6 +418,210 @@ pub fn write_round38_renders(
             &street,
         )?;
         save(&out_dir.join(format!("{stem}-town-street.png")), &street)?;
+    }
+    Ok(())
+}
+
+/// Round 39 review set: mountain fortress, switchback, gate, hall and mine.
+/// Directories that receive round-39 PNGs (repo `artifacts/` plus the cloud store).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn round39_artifact_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/opt/cursor/artifacts"),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("artifacts"),
+    ];
+    dirs.retain(|dir| {
+        let _ = std::fs::create_dir_all(dir);
+        dir.is_dir()
+    });
+    dirs
+}
+
+pub fn write_round39_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let Some(scene) = plan
+        .scenes
+        .iter()
+        .find(|scene| scene.kind == SceneKind::MountainFortress)
+    else {
+        return Ok(());
+    };
+    let Some(layout) =
+        crate::fortress::layout_for_plan(plan, scene.rect.center().0, scene.rect.center().1)
+    else {
+        return Ok(());
+    };
+    let rect = scene.rect.inflate(8);
+    let title = "Mountain fortress · ridge curtain, keep, towers, mine";
+    save(
+        &out_dir.join(format!("{stem}-fortress-aerial.png")),
+        &render_topdown_rect(plan, volume, rect),
+    )?;
+    save(
+        &out_dir.join(format!("{stem}-fortress-iso.png")),
+        &render_iso_view(
+            volume,
+            rect.min_x,
+            rect.min_z,
+            rect.max_x,
+            rect.max_z,
+            0,
+            1,
+            |x, _, z| rect.contains(x, z),
+            Some(title),
+            false,
+            0,
+        ),
+    )?;
+    save(
+        &out_dir.join(format!("{stem}-fortress-iso-sw.png")),
+        &render_iso_view(
+            volume,
+            rect.min_x,
+            rect.min_z,
+            rect.max_x,
+            rect.max_z,
+            0,
+            1,
+            |x, _, z| rect.contains(x, z),
+            Some(title),
+            false,
+            1,
+        ),
+    )?;
+    save(
+        &out_dir.join(format!("{stem}-fortress-hillside.png")),
+        &render_iso_on_terrain(
+            plan,
+            volume,
+            rect.min_x,
+            rect.min_z,
+            rect.max_x,
+            rect.max_z,
+            Some("Mountain fortress · true surface, no Y slice"),
+            0,
+        ),
+    )?;
+    save(
+        &out_dir.join(format!("{stem}-fortress-hillside-sw.png")),
+        &render_iso_on_terrain(
+            plan,
+            volume,
+            rect.min_x,
+            rect.min_z,
+            rect.max_x,
+            rect.max_z,
+            Some("Mountain fortress · true surface from the switchback"),
+            1,
+        ),
+    )?;
+    let (gx, gz) = layout.gate;
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-fortress-gate-eye"),
+        gx,
+        gz,
+        "Fortress gate · barbican and portcullis from the approach",
+    )?;
+    let mid_x = (gx + layout.yard.center().0) / 2;
+    let mid_z = (gz + layout.yard.center().1) / 2;
+    let mut road = (mid_x, mid_z);
+    for z in scene.rect.min_z - 40..=scene.rect.max_z + 40 {
+        for x in scene.rect.min_x - 40..=scene.rect.max_x + 40 {
+            if plan.occ.kind(x, z).is_road_surface()
+                && ((x - gx).abs() + (z - gz).abs()) > 8
+                && ((x - gx).abs() + (z - gz).abs()) < 48
+            {
+                road = (x, z);
+            }
+        }
+    }
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-fortress-switchback-eye"),
+        road.0,
+        road.1,
+        "Switchback · 3-wide climb to the mountain fortress",
+    )?;
+    let hall_floor = ridge_floor(plan, layout.hall);
+    save(
+        &out_dir.join(format!("{stem}-fortress-hall-cutaway.png")),
+        &render_room(
+            volume,
+            layout.hall,
+            hall_floor,
+            hall_floor + 10,
+            "Fortress · furnished great hall",
+        ),
+    )?;
+    let (ax, az) = layout.adit.center();
+    let tunnel_floor = layout.tunnel_y.min(plan.heights.height(ax, az) - 1);
+    let mine_rect = layout.adit.inflate(10);
+    save(
+        &out_dir.join(format!("{stem}-mine-tunnel-cutaway.png")),
+        &render_room(
+            volume,
+            mine_rect,
+            tunnel_floor - 1,
+            tunnel_floor + 5,
+            "Fortress mine · timbered tunnel, rails and ore",
+        ),
+    )?;
+    let keep = (layout.keep.cx, layout.keep.cz);
+    let gate_h = plan.heights.height(gx, gz);
+    let keep_h = plan.heights.height(keep.0, keep.1);
+    save(
+        &out_dir.join(format!("{stem}-fortress-elevation-gate-keep.png")),
+        &render_ridge_profile(
+            plan,
+            volume,
+            (gx, gz),
+            keep,
+            &format!(
+                "Gate-to-keep elevation · gate y={gate_h} keep y={keep_h} rise={}",
+                keep_h - gate_h
+            ),
+        ),
+    )?;
+    let mid = ((gx + keep.0) / 2, (gz + keep.1) / 2);
+    let (across_a, across_b) = profile_across((gx, gz), keep, mid, 56);
+    save(
+        &out_dir.join(format!("{stem}-fortress-elevation-across.png")),
+        &render_ridge_profile(
+            plan,
+            volume,
+            across_a,
+            across_b,
+            &format!("Across-ridge elevation · through {mid:?}"),
+        ),
+    )?;
+    if let Some(report) = fortress_court_heights(plan, volume) {
+        std::fs::write(
+            out_dir.join(format!("{stem}-court-heights.txt")),
+            report.render(),
+        )?;
+        save(
+            &out_dir.join(format!("{stem}-court-histogram.png")),
+            &render_height_histogram(
+                &report.hist,
+                &format!(
+                    "Court Y histogram · unique={} y={}..{} paved={} natural={}",
+                    report.unique, report.y_min, report.y_max, report.paved, report.natural
+                ),
+            ),
+        )?;
     }
     Ok(())
 }
@@ -2475,7 +2679,16 @@ fn block_rgb(state: &BlockState) -> [u8; 3] {
     if id == Block::GRASS_BLOCK.id {
         return [86, 158, 61];
     }
-    if id == Block::DIRT.id || id == Block::DIRT_PATH.id {
+    if id == Block::DIRT_PATH.id {
+        return [148, 118, 72];
+    }
+    if id == Block::COARSE_DIRT.id {
+        return [110, 80, 55];
+    }
+    if id == Block::GRAVEL.id {
+        return [132, 127, 126];
+    }
+    if id == Block::DIRT.id {
         return [134, 96, 67];
     }
     if id == Block::COBBLESTONE.id || id == Block::MOSSY_COBBLESTONE.id {
@@ -3064,6 +3277,263 @@ fn render_iso_view(
     if let Some(title) = title {
         blit_label(&mut image, title);
     }
+    image
+}
+
+fn render_iso_on_terrain(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    min_x: i32,
+    min_z: i32,
+    max_x: i32,
+    max_z: i32,
+    title: Option<&str>,
+    rot: u8,
+) -> RgbImage {
+    render_iso_true_height(plan, volume, min_x, min_z, max_x, max_z, title, rot)
+}
+
+/// Iso from the true lowest terrain Y in the crop. No per-column skin and no Y normalisation.
+fn render_iso_true_height(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    min_x: i32,
+    min_z: i32,
+    max_x: i32,
+    max_z: i32,
+    title: Option<&str>,
+    rot: u8,
+) -> RgbImage {
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for z in min_z..=max_z {
+        for x in min_x..=max_x {
+            let h = plan.heights.height(x, z);
+            min_y = min_y.min(h);
+            max_y = max_y.max(h);
+            if let Some((top, _)) = volume.top(x, z) {
+                max_y = max_y.max(top);
+            }
+        }
+    }
+    if min_y == i32::MAX {
+        return ImageBuffer::from_pixel(8, 8, Rgb([168u8, 198, 230]));
+    }
+    min_y -= 1;
+    max_y += 1;
+    let span_x = max_x - min_x + 1;
+    let span_z = max_z - min_z + 1;
+    let span_y = max_y - min_y + 1;
+    let (span_lx, span_lz) = if rot % 2 == 1 {
+        (span_z, span_x)
+    } else {
+        (span_x, span_z)
+    };
+    let span = (span_lx + span_lz).max(1);
+    let tile = ((1600 - 8) / span).clamp(8, 20);
+    let tw = tile;
+    let th = (tile / 2).max(1);
+    let label_h = if title.is_some() { 28 } else { 0 };
+    let width = ((span_lx + span_lz) * tw + 8) as u32;
+    let height = ((span_lx + span_lz) * th + span_y * tile + 8 + label_h) as u32;
+    let origin_x = span_lz * tw + 4;
+    let origin_y = span_y * tile + 4 + label_h;
+    let mut image = ImageBuffer::from_pixel(width.max(1), height.max(1), Rgb([168u8, 198, 230]));
+    let dirt = Block::DIRT.default_state;
+    let sample = |x: i32, y: i32, z: i32| -> Option<&BlockState> {
+        if !(min_x..=max_x).contains(&x) || !(min_z..=max_z).contains(&z) {
+            return None;
+        }
+        if let Some(state) = volume.get(x, y, z).filter(|s| !s.is_air()) {
+            return Some(state);
+        }
+        (y < plan.heights.height(x, z)).then_some(dirt)
+    };
+    let mut paint = |x: i32, z: i32| {
+        let top = volume
+            .top(x, z)
+            .map_or_else(|| plan.heights.height(x, z), |(y, _)| y);
+        for y in min_y..=top {
+            let Some(state) = sample(x, y, z) else {
+                continue;
+            };
+            let above = sample(x, y + 1, z);
+            let side = Dir::ALL
+                .iter()
+                .any(|dir| sample(x + dir.dx(), y, z + dir.dz()).is_none());
+            if above.is_some() && !side {
+                continue;
+            }
+            let rgb = block_rgb(state);
+            let (lx, lz) = iso_local(rot, x, z, min_x, min_z, max_x, max_z);
+            let ly = y - min_y;
+            let sx = origin_x + (lx - lz) * tw;
+            let sy = origin_y + (lx + lz) * th - ly * tile;
+            draw_cube(&mut image, sx, sy, tw, th, tile, rgb, 1.0);
+        }
+    };
+    match rot % 4 {
+        0 => {
+            for z in min_z..=max_z {
+                for x in min_x..=max_x {
+                    paint(x, z);
+                }
+            }
+        }
+        1 => {
+            for z in min_z..=max_z {
+                for x in (min_x..=max_x).rev() {
+                    paint(x, z);
+                }
+            }
+        }
+        2 => {
+            for z in (min_z..=max_z).rev() {
+                for x in (min_x..=max_x).rev() {
+                    paint(x, z);
+                }
+            }
+        }
+        _ => {
+            for z in (min_z..=max_z).rev() {
+                for x in min_x..=max_x {
+                    paint(x, z);
+                }
+            }
+        }
+    }
+    if let Some(title) = title {
+        blit_label(&mut image, title);
+    }
+    image
+}
+
+fn profile_across(
+    gate: (i32, i32),
+    keep: (i32, i32),
+    mid: (i32, i32),
+    half: i32,
+) -> ((i32, i32), (i32, i32)) {
+    let dx = keep.0 - gate.0;
+    let dz = keep.1 - gate.1;
+    let len = isqrt(dx, dz).max(1);
+    let ux = -dz;
+    let uz = dx;
+    (
+        (mid.0 + ux * half / len, mid.1 + uz * half / len),
+        (mid.0 - ux * half / len, mid.1 - uz * half / len),
+    )
+}
+
+fn render_ridge_profile(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    a: (i32, i32),
+    b: (i32, i32),
+    title: &str,
+) -> RgbImage {
+    let points = bresenham(a.0, a.1, b.0, b.1);
+    let dirt = Block::DIRT.default_state;
+    let stone = Block::STONE.default_state;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for &(x, z) in &points {
+        let h = plan.heights.height(x, z);
+        min_y = min_y.min(h);
+        max_y = max_y.max(h);
+        if let Some((top, _)) = volume.top(x, z) {
+            max_y = max_y.max(top);
+        }
+    }
+    if points.is_empty() || min_y == i32::MAX {
+        return ImageBuffer::from_pixel(8, 8, Rgb([168u8, 198, 230]));
+    }
+    min_y -= 4;
+    max_y += 4;
+    let along = points.len() as i32;
+    let span_y = (max_y - min_y + 1).max(1);
+    let scale = ((1100 / along.max(1)).clamp(4, 10)) as u32;
+    let label_h = 28u32;
+    let axis_w = 36u32;
+    let width = along as u32 * scale + 8 + axis_w;
+    let height = span_y as u32 * scale + 8 + label_h;
+    let mut image = ImageBuffer::from_pixel(width, height, Rgb([168u8, 198, 230]));
+    for (i, &(x, z)) in points.iter().enumerate() {
+        let h = plan.heights.height(x, z);
+        for y in min_y..=max_y {
+            let state = volume.get(x, y, z).filter(|s| !s.is_air()).or_else(|| {
+                if y < h - 2 {
+                    Some(stone)
+                } else if y < h {
+                    Some(dirt)
+                } else {
+                    None
+                }
+            });
+            let Some(state) = state else {
+                continue;
+            };
+            let rgb = if y == h {
+                [48, 32, 24]
+            } else {
+                block_rgb(state)
+            };
+            let px = axis_w + (i as u32) * scale + 4;
+            let py = ((max_y - y) as u32) * scale + 4 + label_h;
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    image.put_pixel(px + sx, py + sy, Rgb(rgb));
+                }
+            }
+        }
+    }
+    blit_label(&mut image, title);
+    let mut y = min_y;
+    while y <= max_y {
+        let py = (max_y - y) * scale as i32 + 4 + label_h as i32;
+        blit_text(&mut image, 4, py, &format!("{y}"), Rgb([40, 40, 48]));
+        y += 8;
+    }
+    image
+}
+
+fn render_height_histogram(hist: &std::collections::BTreeMap<i32, usize>, title: &str) -> RgbImage {
+    if hist.is_empty() {
+        return ImageBuffer::from_pixel(8, 8, Rgb([168u8, 198, 230]));
+    }
+    let y_min = *hist.keys().next().unwrap_or(&0);
+    let y_max = *hist.keys().next_back().unwrap_or(&0);
+    let peak = hist.values().copied().max().unwrap_or(1).max(1);
+    let bars = (y_max - y_min + 1).max(1) as u32;
+    let bar_w = 14u32;
+    let chart_h = 220u32;
+    let label_h = 28u32;
+    let axis_h = 20u32;
+    let width = bars * bar_w + 48;
+    let height = chart_h + label_h + axis_h + 16;
+    let mut image = ImageBuffer::from_pixel(width, height, Rgb([236u8, 232, 220]));
+    for (i, y) in (y_min..=y_max).enumerate() {
+        let n = hist.get(&y).copied().unwrap_or(0) as u32;
+        let h = ((n * (chart_h - 8)) / peak as u32).max(u32::from(n > 0));
+        let px = 40 + i as u32 * bar_w;
+        let py = label_h + 8 + (chart_h - 8 - h);
+        let color = Rgb([86u8, 138, 72]);
+        for sy in 0..h {
+            for sx in 1..bar_w.saturating_sub(1) {
+                image.put_pixel(px + sx, py + sy, color);
+            }
+        }
+        if y % 4 == 0 || y == y_min || y == y_max {
+            blit_text(
+                &mut image,
+                px as i32,
+                (label_h + chart_h + 4) as i32,
+                &format!("{y}"),
+                Rgb([40, 40, 48]),
+            );
+        }
+    }
+    blit_label(&mut image, title);
     image
 }
 

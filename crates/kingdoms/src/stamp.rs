@@ -1,19 +1,21 @@
 //! Per-column stamping. Each chunk writes only its own columns.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use pumpkin_data::Block;
 use pumpkin_data::BlockState;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::biome::Biome;
-use pumpkin_data::block_properties::WheatLikeProperties;
+use pumpkin_data::block_properties::{
+    HorizontalFacing, LanternLikeProperties, WallTorchLikeProperties, WheatLikeProperties,
+};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::generation::hooks::ChunkDecorationContext;
 
 use crate::buildings::{BuildingKind, HouseRoofKind, Lot};
 use crate::castle::{RoofKind, TowerShape, TowerSpec};
 use crate::cells::CellKind;
-use crate::geom::{Dir, Rect, dist2_to_segment, isqrt};
+use crate::geom::{Dir, Rect, bresenham, dist2_to_segment, isqrt};
 use crate::interior;
 use crate::palette::{Palette, PaletteKind, stair_state};
 use crate::plan::TownPlan;
@@ -654,22 +656,93 @@ pub fn stamp_column(
         }
         CellKind::Lychgate => place_lychgate(sink, plan, x, ground, z, &palette),
         CellKind::FortressWall => {
-            place_curtain(sink, plan, x, floor, ground, z, &palette, 8, true);
+            place_curtain(
+                sink,
+                plan,
+                x,
+                follow_floor(plan, x, z),
+                ground,
+                z,
+                &palette,
+                10,
+                true,
+            );
         }
         CellKind::FortressKeep => {
-            let rect = blob_of(plan, x, z, CellKind::FortressKeep);
-            let mut keep_floor = ridge_floor(plan, rect);
-            if plan.has_scene(x, z, crate::scenes::SceneKind::Manor) {
-                keep_floor += 5;
-            }
-            place_gabled(sink, rect, x, keep_floor, ground, z, &palette, 10, true);
-            let (roof_y, _) = gable_roof_y(rect, x, z, keep_floor + 10, 1);
-            interior::furnish_hall(sink, rect, x, keep_floor, z, roof_y, &palette);
+            place_fortress_keep(sink, plan, x, floor, ground, z, &palette);
         }
         CellKind::FortressTower => {
-            place_fortress_tower(sink, plan, x, floor, ground, z, &palette);
+            place_fortress_tower(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
         }
-        CellKind::FortressCourt => place_court(sink, x, ground, z, &palette),
+        CellKind::FortressCourt => {
+            place_fortress_court(sink, plan, x, ground, z, &palette);
+        }
+        CellKind::FortressGate => {
+            place_fortress_gatehouse(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
+        }
+        CellKind::FortressHall => {
+            place_fortress_room(
+                sink,
+                plan,
+                x,
+                ground,
+                z,
+                &palette,
+                CellKind::FortressHall,
+                10,
+            );
+        }
+        CellKind::FortressChapel => {
+            place_fortress_room(
+                sink,
+                plan,
+                x,
+                ground,
+                z,
+                &palette,
+                CellKind::FortressChapel,
+                8,
+            );
+        }
+        CellKind::FortressKitchen => {
+            place_fortress_room(
+                sink,
+                plan,
+                x,
+                ground,
+                z,
+                &palette,
+                CellKind::FortressKitchen,
+                6,
+            );
+        }
+        CellKind::FortressBarracks => {
+            place_fortress_room(
+                sink,
+                plan,
+                x,
+                ground,
+                z,
+                &palette,
+                CellKind::FortressBarracks,
+                7,
+            );
+        }
+        CellKind::FortressArmoury => {
+            place_fortress_room(
+                sink,
+                plan,
+                x,
+                ground,
+                z,
+                &palette,
+                CellKind::FortressArmoury,
+                7,
+            );
+        }
+        CellKind::FortressBarbican => {
+            place_fortress_barbican(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
+        }
         CellKind::CathedralNave
         | CellKind::CathedralTransept
         | CellKind::CathedralChoir
@@ -737,6 +810,7 @@ pub fn stamp_column(
         CellKind::Sawpit => place_sawpit(sink, plan, x, ground, z, &palette),
     }
     apply_column_damage(sink, plan, x, z, kind, floor, ground, &palette);
+    carve_fortress_mine(sink, plan, x, ground, z, &palette);
     // Harbour cranes used to punch mill walls. Restamp the mill envelope on
     // any lot cell that occupancy overwrote, except the wheel itself and
     // harbour hulls that later claimed the same water.
@@ -854,6 +928,40 @@ fn contour_terrace(y: i32) -> i32 {
 
 fn follow_floor(plan: &TownPlan, x: i32, z: i32) -> i32 {
     contour_terrace(plan.heights.height(x, z).max(plan.heights.sea_level + 2))
+}
+
+fn wall_torch_state(dir: Dir) -> &'static BlockState {
+    let facing = match dir {
+        Dir::North => HorizontalFacing::North,
+        Dir::South => HorizontalFacing::South,
+        Dir::East => HorizontalFacing::East,
+        Dir::West => HorizontalFacing::West,
+    };
+    let props = WallTorchLikeProperties { facing };
+    BlockState::from_id(props.to_state_id(&Block::WALL_TORCH))
+}
+
+fn hanging_lantern_state() -> &'static BlockState {
+    let mut props = LanternLikeProperties::default(&Block::LANTERN);
+    props.hanging = true;
+    props.waterlogged = false;
+    BlockState::from_id(props.to_state_id(&Block::LANTERN))
+}
+
+fn is_light_source(state: &BlockState) -> bool {
+    let id = Block::from_state_id(state.id).id;
+    id == Block::TORCH.id
+        || id == Block::WALL_TORCH.id
+        || id == Block::LANTERN.id
+        || id == Block::SOUL_LANTERN.id
+}
+
+fn mine_passable(state: Option<&BlockState>) -> bool {
+    match state {
+        None => false,
+        Some(state) if state.is_air() => true,
+        Some(state) => !state.is_full_cube(),
+    }
 }
 
 fn city_surface_y(
@@ -2822,6 +2930,213 @@ fn place_lychgate(
     sink.put(x, ground + 5, z, palette.roof_slab);
 }
 
+fn place_fortress_keep(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    _floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    if let Some(layout) = crate::fortress::layout_for_plan(plan, x, z)
+        && layout.keep.contains(x, z)
+    {
+        place_shaped_tower(sink, plan, layout.keep, x, ground, z, palette);
+        return;
+    }
+    let rect = blob_of(plan, x, z, CellKind::FortressKeep);
+    let mut keep_floor = ridge_floor(plan, rect);
+    if plan.has_scene(x, z, crate::scenes::SceneKind::Manor) {
+        keep_floor += 5;
+    }
+    place_gabled(sink, rect, x, keep_floor, ground, z, palette, 10, true);
+    let (roof_y, _) = gable_roof_y(rect, x, z, keep_floor + 10, 1);
+    interior::furnish_hall(sink, rect, x, keep_floor, z, roof_y, palette);
+}
+
+fn place_fortress_room(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+    kind: CellKind,
+    wall_h: i32,
+) {
+    let rect = blob_of(plan, x, z, kind);
+    let floor = ridge_floor(plan, rect);
+    place_gabled(sink, rect, x, floor, ground, z, palette, wall_h, true);
+    let (roof_y, _) = gable_roof_y(rect, x, z, floor + wall_h, 1);
+    match kind {
+        CellKind::FortressHall => {
+            interior::furnish_hall(sink, rect, x, floor, z, roof_y, palette);
+        }
+        CellKind::FortressChapel => {
+            interior::furnish_chapel(sink, rect, x, floor, z, roof_y, palette, true);
+        }
+        CellKind::FortressKitchen => {
+            interior::furnish_kitchen(sink, rect, x, floor, z, roof_y, palette);
+        }
+        CellKind::FortressBarracks => {
+            interior::furnish_barracks(sink, rect, x, floor, z, roof_y, palette);
+        }
+        CellKind::FortressArmoury => {
+            interior::furnish_armoury(sink, rect, x, floor, z, roof_y, palette);
+        }
+        _ => {}
+    }
+}
+
+fn place_fortress_gatehouse(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    foundation(sink, x, floor, ground, z, palette);
+    let Some(layout) = crate::fortress::layout_for_plan(plan, x, z) else {
+        place_curtain(sink, plan, x, floor, ground, z, palette, 12, true);
+        return;
+    };
+    let (cx, cz) = layout.gate;
+    let passage = match layout.gate_dir {
+        Dir::North | Dir::South => (x - cx).abs() <= 1,
+        Dir::East | Dir::West => (z - cz).abs() <= 1,
+    };
+    if passage {
+        sink.put(x, floor, z, palette.path);
+        clear_above(sink, x, floor + 1, floor + 4, z);
+        sink.put(x, floor + 1, z, Block::IRON_BARS.default_state);
+        sink.put(x, floor + 2, z, Block::IRON_BARS.default_state);
+        sink.put(x, floor + 3, z, Block::IRON_BARS.default_state);
+        sink.put(x, floor + 4, z, Block::IRON_BARS.default_state);
+        sink.put(x, floor + 5, z, palette.masonry(2));
+        sink.put(x, floor + 6, z, palette.planks);
+        interior::furnish_winch(sink, x, floor, z, x == cx && z == cz);
+        sink.put(x, floor + 11, z, palette.planks);
+        sink.put(x, floor + 12, z, palette.masonry(2));
+        sink.put(x, floor + 13, z, palette.brick_wall);
+        return;
+    }
+    for y in floor..=floor + 12 {
+        sink.put(x, y, z, palette.masonry(((x + y) as u8) & 15));
+    }
+    if ((x + z) & 1) == 0 {
+        sink.put(x, floor + 13, z, palette.masonry(1));
+        sink.put(x, floor + 14, z, palette.brick_wall);
+    }
+}
+
+fn place_fortress_barbican(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    if let Some(layout) = crate::fortress::layout_for_plan(plan, x, z) {
+        let spec = TowerSpec {
+            cx: layout.barbican.center().0,
+            cz: layout.barbican.center().1,
+            radius: 4,
+            height: 12,
+            shape: TowerShape::DShape {
+                flat: layout.gate_dir.opposite(),
+            },
+            roof: RoofKind::Crenellated,
+            inner: false,
+        };
+        if spec.contains(x, z) {
+            place_shaped_tower(sink, plan, spec, x, ground, z, palette);
+            return;
+        }
+    }
+    foundation(sink, x, floor, ground, z, palette);
+    for y in floor..=floor + 8 {
+        sink.put(x, y, z, palette.masonry(3));
+    }
+    if ((x + z) & 1) == 0 {
+        sink.put(x, floor + 9, z, palette.brick_wall);
+    }
+}
+
+fn carve_fortress_mine(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    _ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    let Some(layout) = crate::fortress::layout_for_plan(plan, x, z) else {
+        return;
+    };
+    if !layout.tunnel_at(x, z) {
+        return;
+    }
+    let floor = layout.tunnel_y.max(sink.floor_min() + 4);
+    let roof = floor + 3;
+    sink.put(x, floor, z, palette.cobble);
+    clear_above(sink, x, floor + 1, roof, z);
+    sink.put(x, roof, z, palette.andesite);
+    let inward = layout.gate_dir.opposite();
+    let (ax, az) = layout.adit.center();
+    let along = inward.dx() * (x - ax) + inward.dz() * (z - az);
+    let across = inward.dz() * (x - ax) - inward.dx() * (z - az);
+    let doorway = Dir::ALL.iter().any(|dir| {
+        let nx = x + dir.dx();
+        let nz = z + dir.dz();
+        if !layout.tunnel_at(nx, nz) {
+            return false;
+        }
+        let nacross = inward.dz() * (nx - ax) - inward.dx() * (nz - az);
+        nacross.abs() > 1
+    });
+    let post = along >= 0 && across.abs() == 1 && !doorway;
+    let wall_dir = Dir::ALL
+        .iter()
+        .copied()
+        .find(|dir| !layout.tunnel_at(x + dir.dx(), z + dir.dz()));
+    if post {
+        sink.put(x, floor + 1, z, Block::OAK_LOG.default_state);
+        sink.put(x, floor + 2, z, Block::OAK_LOG.default_state);
+        let ore = match (x + z).rem_euclid(7) {
+            0 => Block::IRON_ORE.default_state,
+            1 => Block::COPPER_ORE.default_state,
+            2 => Block::COAL_ORE.default_state,
+            3 => Block::DEEPSLATE_IRON_ORE.default_state,
+            _ => palette.andesite,
+        };
+        if (x + z).rem_euclid(2) == 0 {
+            sink.put(x, floor + 1, z, ore);
+        }
+    } else {
+        sink.put(x, floor + 1, z, Block::RAIL.default_state);
+        let lantern_here = (x + z).rem_euclid(6) == 0;
+        if lantern_here {
+            sink.put(x, floor + 2, z, hanging_lantern_state());
+        } else if (x + z).rem_euclid(4) == 0
+            && let Some(dir) = wall_dir.or_else(|| {
+                Dir::ALL.iter().copied().find(|dir| {
+                    layout.tunnel_at(x + dir.dx(), z + dir.dz())
+                        && Dir::ALL.iter().any(|side| {
+                            !layout.tunnel_at(x + dir.dx() + side.dx(), z + dir.dz() + side.dz())
+                        })
+                })
+            })
+        {
+            sink.put(x, floor + 2, z, wall_torch_state(dir));
+        }
+    }
+}
+
 fn place_fortress_tower(
     sink: &mut impl BlockSink,
     plan: &TownPlan,
@@ -2831,6 +3146,12 @@ fn place_fortress_tower(
     z: i32,
     palette: &Palette,
 ) {
+    if let Some(layout) = crate::fortress::layout_for_plan(plan, x, z)
+        && let Some(crate::fortress::FortressFeature::Tower(spec)) = layout.feature_at(x, z)
+    {
+        place_shaped_tower(sink, plan, spec, x, ground, z, palette);
+        return;
+    }
     foundation(sink, x, floor, ground, z, palette);
     let rect = blob_of(plan, x, z, CellKind::FortressTower);
     let top = floor + 14;
@@ -5813,7 +6134,8 @@ fn clear_hill_above_roof(
 }
 
 fn place_flag_plinth(sink: &mut impl BlockSink, plan: &TownPlan, x: i32, ground: i32, z: i32) {
-    let (fx, fz) = plan.castle.flag;
+    let (fx, fz) =
+        crate::fortress::layout_for_plan(plan, x, z).map_or(plan.castle.flag, |layout| layout.flag);
     sink.put(x, ground, z, Block::STONE_BRICKS.default_state);
     clear_above(sink, x, ground + 1, ground + 12, z);
     if x == fx && z == fz {
@@ -5838,7 +6160,10 @@ fn place_flag_plinth(sink: &mut impl BlockSink, plan: &TownPlan, x: i32, ground:
 }
 
 fn flag_panel_axes(plan: &TownPlan, fx: i32, fz: i32) -> (i32, i32, i32, i32) {
-    let (kx, kz) = plan.castle.keep.center();
+    let (kx, kz) = crate::fortress::layout_for_plan(plan, fx, fz).map_or_else(
+        || plan.castle.keep.center(),
+        |layout| (layout.keep.cx, layout.keep.cz),
+    );
     let dx = (fx - kx).signum();
     let dz = (fz - kz).signum();
     if dx.abs() >= dz.abs() {
@@ -5875,6 +6200,110 @@ fn place_flag_braziers(sink: &mut impl BlockSink, fx: i32, ground: i32, fz: i32)
         sink.put(x, ground, z, Block::STONE_BRICKS.default_state);
         sink.put(x, ground + 1, z, Block::CAMPFIRE.default_state);
         clear_above(sink, x, ground + 2, ground + 4, z);
+    }
+}
+
+/// Dirt and stone under a hillside column so iso and elevation can show the slope.
+fn fill_hill_skirt(sink: &mut impl BlockSink, x: i32, y: i32, z: i32) {
+    let min = sink.floor_min().max(y - 48);
+    for yy in min..y {
+        let block = if (y - yy) <= 2 {
+            Block::DIRT.default_state
+        } else {
+            Block::STONE.default_state
+        };
+        sink.put(x, yy, z, block);
+    }
+}
+
+/// 3-wide paved lanes plus a small gate yard; the rest of the bailey stays grass or dirt.
+fn place_fortress_court(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    let y = plan.heights.height(x, z).max(plan.heights.sea_level + 2);
+    fill_hill_skirt(sink, x, y, z);
+    if y > ground {
+        for yy in ground..y {
+            sink.put(x, yy, z, Block::DIRT.default_state);
+        }
+    } else if y < ground {
+        clear_above(sink, x, y + 1, ground, z);
+    }
+    let mix = (x.wrapping_mul(5) + z.wrapping_mul(2)).unsigned_abs() % 5;
+    let paved = fortress_court_paved(plan, x, z);
+    let block = if paved {
+        match mix {
+            0 => palette.gravel,
+            1 => palette.cobble,
+            _ => palette.path,
+        }
+    } else {
+        match mix {
+            0 => Block::COARSE_DIRT.default_state,
+            1 => Block::DIRT.default_state,
+            _ => palette.grass,
+        }
+    };
+    sink.put(x, y, z, block);
+    terrace_edge(sink, plan, x, y, z, palette);
+    clear_above(sink, x, y + 1, y + 3, z);
+    if paved {
+        for dir in Dir::ALL {
+            let nx = x + dir.dx();
+            let nz = z + dir.dz();
+            if !fortress_court_paved(plan, nx, nz) {
+                continue;
+            }
+            let ny = plan.heights.height(nx, nz).max(plan.heights.sea_level + 2);
+            if y >= ny + 2 {
+                sink.put(x, y + 1, z, stair_state(palette.cobble_stairs, dir));
+                break;
+            }
+        }
+    }
+}
+
+fn fortress_court_paved(plan: &TownPlan, x: i32, z: i32) -> bool {
+    let Some(layout) = crate::fortress::layout_for_plan(plan, x, z) else {
+        return false;
+    };
+    let (gx, gz) = layout.gate;
+    let inward = layout.gate_dir.opposite();
+    let along = inward.dx() * (x - gx) + inward.dz() * (z - gz);
+    let across = inward.dz() * (x - gx) - inward.dx() * (z - gz);
+    if (0..=6).contains(&along) && across.abs() <= 4 {
+        return true;
+    }
+    let hall = layout.hall.center();
+    let keep = (layout.keep.cx, layout.keep.cz);
+    let chapel = layout.chapel.center();
+    let barracks = layout.barracks.center();
+    thick_lane(x, z, (gx, gz), hall, 1)
+        || thick_lane(x, z, hall, keep, 1)
+        || thick_lane(x, z, (gx, gz), keep, 1)
+        || thick_lane(x, z, hall, chapel, 1)
+        || thick_lane(x, z, hall, barracks, 1)
+}
+
+fn thick_lane(x: i32, z: i32, a: (i32, i32), b: (i32, i32), half: i32) -> bool {
+    bresenham(a.0, a.1, b.0, b.1)
+        .iter()
+        .any(|&(px, pz)| (x - px).abs() <= half && (z - pz).abs() <= half)
+}
+
+fn court_surface_kind(state: &BlockState) -> Option<bool> {
+    let id = Block::from_state_id(state.id).id;
+    if id == Block::DIRT_PATH.id || id == Block::GRAVEL.id || id == Block::COBBLESTONE.id {
+        Some(true)
+    } else if id == Block::GRASS_BLOCK.id || id == Block::DIRT.id || id == Block::COARSE_DIRT.id {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -7578,6 +8007,10 @@ fn place_green(
         place_inn_yard(sink, plan, x, ground, z, palette);
         return;
     }
+    if plan.has_scene(x, z, crate::scenes::SceneKind::MountainFortress) {
+        place_fortress_court(sink, plan, x, ground, z, palette);
+        return;
+    }
     let y = if in_cathedral_city(plan, x, z) {
         follow_floor(plan, x, z)
     } else {
@@ -8918,11 +9351,50 @@ fn place_crane(
         place_quarry_crane(sink, plan, x, ground, z, palette);
         return;
     }
+    if crate::fortress::layout_for_plan(plan, x, z)
+        .is_some_and(|layout| layout.crane.contains(x, z))
+    {
+        place_mine_windlass(sink, plan, x, ground, z, palette);
+        return;
+    }
     if plan.has_scene(x, z, crate::scenes::SceneKind::Shipyard) {
         place_shipyard_crane(sink, plan, x, ground, z, sea, palette);
         return;
     }
     place_harbour_jib_crane(sink, plan, x, ground, z, sea, palette);
+}
+
+fn place_mine_windlass(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    let rect = blob_of(plan, x, z, CellKind::Crane);
+    let (cx, cz) = rect.center();
+    sink.put(x, ground, z, palette.cobble);
+    clear_above(sink, x, ground + 1, ground + 12, z);
+    if x == cx && z == cz {
+        for y in ground + 1..=ground + 8 {
+            sink.put(x, y, z, Block::OAK_LOG.default_state);
+        }
+        sink.put(x, ground + 9, z, Block::OAK_FENCE.default_state);
+        sink.put(x, ground + 10, z, Block::LANTERN.default_state);
+        return;
+    }
+    if (x - cx).abs() + (z - cz).abs() == 1 {
+        sink.put(x, ground + 6, z, Block::OAK_LOG.default_state);
+        sink.put(x, ground + 5, z, Block::OAK_FENCE.default_state);
+        sink.put(x, ground + 4, z, Block::OAK_FENCE.default_state);
+        sink.put(x, ground + 3, z, Block::OAK_TRAPDOOR.default_state);
+        sink.put(x, ground + 2, z, Block::BARREL.default_state);
+        return;
+    }
+    if rect.on_edge(x, z) {
+        sink.put(x, ground + 1, z, Block::OAK_FENCE.default_state);
+    }
 }
 
 fn harbour_crane_boom_dir(plan: &TownPlan, x: i32, z: i32) -> Dir {
@@ -10420,6 +10892,316 @@ pub fn fill_volume(plan: &TownPlan) -> VolumeSink {
         }
     }
     volume
+}
+
+/// Walk and lighting report for a mountain-fortress mine.
+#[derive(Clone, Debug)]
+pub struct FortressMineWalk {
+    pub cells: usize,
+    pub reachable: usize,
+    pub unreachable: usize,
+    pub lights: usize,
+    pub dark: usize,
+}
+
+impl FortressMineWalk {
+    /// Tunnels are connected from the adit and lit.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.cells > 0 && self.unreachable == 0 && self.dark == 0 && self.lights >= 4
+    }
+}
+
+fn mine_column_floor(volume: &VolumeSink, x: i32, z: i32, hint: i32) -> Option<i32> {
+    let floor = volume.get(x, hint, z)?;
+    if floor.is_air() || !floor.is_solid() {
+        return None;
+    }
+    (mine_passable(volume.get(x, hint + 1, z)) && mine_passable(volume.get(x, hint + 2, z)))
+        .then_some(hint)
+}
+
+/// Adit-to-end walk through carved tunnels, plus torch/lantern coverage.
+#[must_use]
+pub fn check_fortress_mine(plan: &TownPlan, volume: &VolumeSink) -> Option<FortressMineWalk> {
+    let scene = plan
+        .scenes
+        .iter()
+        .find(|scene| scene.kind == crate::scenes::SceneKind::MountainFortress)?;
+    let layout =
+        crate::fortress::layout_for_plan(plan, scene.rect.center().0, scene.rect.center().1)?;
+    let hint = layout.tunnel_y;
+    let mut cells: HashSet<(i32, i32)> = HashSet::new();
+    for &(x, z) in &layout.tunnel {
+        cells.insert((x, z));
+    }
+    let mut floor_at = HashMap::new();
+    let mut walkable = HashSet::new();
+    for &(x, z) in &cells {
+        if let Some(y) = mine_column_floor(volume, x, z, hint) {
+            floor_at.insert((x, z), y);
+            walkable.insert((x, z));
+        }
+    }
+    let start = layout.adit.center();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    let start_cell = if walkable.contains(&start) {
+        Some(start)
+    } else {
+        walkable
+            .iter()
+            .copied()
+            .find(|&(x, z)| layout.adit.contains(x, z))
+    };
+    if let Some(cell) = start_cell {
+        seen.insert(cell);
+        queue.push_back(cell);
+    }
+    while let Some((x, z)) = queue.pop_front() {
+        let Some(&y) = floor_at.get(&(x, z)) else {
+            continue;
+        };
+        for dir in Dir::ALL {
+            let n = (x + dir.dx(), z + dir.dz());
+            let Some(&ny) = floor_at.get(&n) else {
+                continue;
+            };
+            if (ny - y).abs() <= 1 && walkable.contains(&n) && seen.insert(n) {
+                queue.push_back(n);
+            }
+        }
+    }
+    let mut lights = Vec::new();
+    for &(x, z) in &cells {
+        for y in hint - 2..=hint + 5 {
+            if let Some(state) = volume.get(x, y, z)
+                && is_light_source(state)
+            {
+                lights.push((x, y, z));
+            }
+        }
+    }
+    let mut dark = 0;
+    for &(x, z) in &walkable {
+        let lit = lights
+            .iter()
+            .any(|&(lx, _, lz)| (x - lx).abs().max((z - lz).abs()) <= 7);
+        if !lit {
+            dark += 1;
+        }
+    }
+    Some(FortressMineWalk {
+        cells: walkable.len(),
+        reachable: seen.len(),
+        unreachable: walkable.len().saturating_sub(seen.len()),
+        lights: lights.len(),
+        dark,
+    })
+}
+
+/// Bailey surface heights, paved vs grass, and terrace step counts.
+#[derive(Clone, Debug)]
+pub struct FortressCourtHeights {
+    pub cells: usize,
+    pub paved: usize,
+    pub natural: usize,
+    pub y_min: i32,
+    pub y_max: i32,
+    pub unique: usize,
+    pub steps_1: usize,
+    pub steps_2: usize,
+    pub steps_gt2: usize,
+    pub hist: BTreeMap<i32, usize>,
+}
+
+impl FortressCourtHeights {
+    /// One-line report plus `y=count` histogram.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut line = format!(
+            "court_cells={} paved={} natural={} y={}..{} unique={} steps_1={} steps_2={} steps_gt2={}\n",
+            self.cells,
+            self.paved,
+            self.natural,
+            self.y_min,
+            self.y_max,
+            self.unique,
+            self.steps_1,
+            self.steps_2,
+            self.steps_gt2
+        );
+        line.push_str("hist");
+        for (y, n) in &self.hist {
+            line.push(' ');
+            line.push_str(&y.to_string());
+            line.push('=');
+            line.push_str(&n.to_string());
+        }
+        line.push('\n');
+        line
+    }
+}
+
+/// Court surface Y, paved-lane counts and 4-neighbour terrace steps.
+#[must_use]
+pub fn fortress_court_heights(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+) -> Option<FortressCourtHeights> {
+    let scene = plan
+        .scenes
+        .iter()
+        .find(|scene| scene.kind == crate::scenes::SceneKind::MountainFortress)?;
+    let mut hist = BTreeMap::new();
+    let mut paved = 0;
+    let mut natural = 0;
+    let mut steps_1 = 0;
+    let mut steps_2 = 0;
+    let mut steps_gt2 = 0;
+    let mut cells = 0;
+    let bailey = |x: i32, z: i32| {
+        matches!(
+            plan.occ.kind(x, z),
+            CellKind::FortressCourt | CellKind::Green
+        )
+    };
+    for z in scene.rect.min_z..=scene.rect.max_z {
+        for x in scene.rect.min_x..=scene.rect.max_x {
+            if !bailey(x, z) {
+                continue;
+            }
+            let y = plan.heights.height(x, z);
+            cells += 1;
+            *hist.entry(y).or_insert(0) += 1;
+            if let Some(state) = volume.get(x, y, z)
+                && let Some(is_paved) = court_surface_kind(state)
+            {
+                if is_paved {
+                    paved += 1;
+                } else {
+                    natural += 1;
+                }
+            }
+            for dir in [Dir::East, Dir::South] {
+                let nx = x + dir.dx();
+                let nz = z + dir.dz();
+                if !bailey(nx, nz) {
+                    continue;
+                }
+                let step = (y - plan.heights.height(nx, nz)).abs();
+                match step {
+                    0 => {}
+                    1 => steps_1 += 1,
+                    2 => steps_2 += 1,
+                    _ => steps_gt2 += 1,
+                }
+            }
+        }
+    }
+    if cells == 0 {
+        return None;
+    }
+    let y_min = hist.keys().copied().min().unwrap_or(0);
+    let y_max = hist.keys().copied().max().unwrap_or(0);
+    let unique = hist.len();
+    Some(FortressCourtHeights {
+        cells,
+        paved,
+        natural,
+        y_min,
+        y_max,
+        unique,
+        steps_1,
+        steps_2,
+        steps_gt2,
+        hist,
+    })
+}
+
+/// Bailey terraces stay 1–2 blocks and curtain/tower feet sit on terrain.
+pub fn check_fortress_terrain(plan: &TownPlan, volume: &VolumeSink) -> Result<(), String> {
+    let scene = plan
+        .scenes
+        .iter()
+        .find(|scene| scene.kind == crate::scenes::SceneKind::MountainFortress)
+        .ok_or_else(|| "no mountain fortress scene".to_owned())?;
+    let mut floating = Vec::new();
+    for z in scene.rect.min_z..=scene.rect.max_z {
+        for x in scene.rect.min_x..=scene.rect.max_x {
+            let kind = plan.occ.kind(x, z);
+            let h = plan.heights.height(x, z);
+            if matches!(
+                kind,
+                CellKind::FortressWall
+                    | CellKind::FortressTower
+                    | CellKind::FortressGate
+                    | CellKind::FortressBarbican
+                    | CellKind::FortressKeep
+            ) {
+                let perimeter = Dir::ALL
+                    .iter()
+                    .any(|dir| plan.occ.kind(x + dir.dx(), z + dir.dz()) != kind);
+                if !perimeter {
+                    continue;
+                }
+                let seated = (h - 2..=h + 1).any(|y| {
+                    volume
+                        .get(x, y, z)
+                        .is_some_and(|state| !state.is_air() && state.is_solid())
+                });
+                if !seated {
+                    floating.push((x, z, kind, h));
+                }
+            }
+        }
+    }
+    let (lo, hi) = plan.heights.range(
+        scene.rect.min_x,
+        scene.rect.min_z,
+        scene.rect.max_x,
+        scene.rect.max_z,
+    );
+    if let Some(report) = fortress_court_heights(plan, volume) {
+        if hi - lo >= 8 && report.unique <= 2 {
+            return Err(format!(
+                "bailey court is flattened to {} Y bands on a {}-block ridge",
+                report.unique,
+                hi - lo
+            ));
+        }
+        if report.cells >= 16 && report.paved > report.natural {
+            return Err(format!(
+                "bailey court is paved instead of grass lanes paved={} natural={}",
+                report.paved, report.natural
+            ));
+        }
+        if report.cells >= 16 && report.paved < 16 {
+            return Err(format!(
+                "bailey is missing paved lanes paved={}",
+                report.paved
+            ));
+        }
+        if report.steps_gt2 > report.steps_1 + report.steps_2 {
+            return Err(format!(
+                "bailey has more >2-block shelves than 1-2 terraces steps_1={} steps_2={} steps_gt2={}",
+                report.steps_1, report.steps_2, report.steps_gt2
+            ));
+        }
+    }
+    if !floating.is_empty() {
+        let sample: Vec<_> = floating
+            .iter()
+            .take(8)
+            .map(|(x, z, kind, h)| format!("{kind:?}@{x},{z} h={h}"))
+            .collect();
+        return Err(format!(
+            "{} wall/tower columns do not sit on terrain: {}",
+            floating.len(),
+            sample.join("; ")
+        ));
+    }
+    Ok(())
 }
 
 /// One intended town block. Repair bots can diff this against the live world.
