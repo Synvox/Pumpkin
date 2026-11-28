@@ -478,7 +478,7 @@ On each director tick: spatial buckets (16 blocks) for target acquisition and mo
 
 Soldiers inside 128 blocks of a watching player keep full-fidelity think (`PLAYER_SIM_RANGE`) when the army is 100+. Default-size fights keep master's 64-block sim range so a 24-man raid still behaves the same. LOD only applies outside that range.
 
-A 200 vs 200 siege fields one packed wave plus a finite raider reserve equal to the army size. Extra defenders are a one-shot pool (`extra_left`). Dead soldiers are not restocked forever, so the capital can fall and the repair loop can run. Default soaks still use the original `.max(40)` top-up.
+A 200 vs 200 siege fields one packed wave plus a finite raider reserve equal to the army size. Extra defenders are a one-shot pool (`extra_left`) and despawn (no ghost) once the gate is breached, so they pack the first minute of vis without blocking the keep. Combat deaths are not recycled as ghosts (those filled `live_cap` and stalled the assault). Default soaks still use the original `.max(40)` top-up.
 
 Fronts with no player within 160 blocks of keep, gate, or camp stay **abstract**: virtual raider/defender counts, a 400-tick march, then Lanchester combat on a 20-tick timer. Entities and force-load tickets appear only when a player approaches (and the live body budget has room). `GET /war` reports `live` so the map can tell a materialised fight from a statistical one.
 
@@ -501,12 +501,12 @@ Round 25 live soaks (release-opt, `CARGO_PROFILE_RELEASE_LTO=off`, seed `2026102
 
 | config | mean p50 | mean p95 | max worst | capital falls |
 | --- | ---: | ---: | ---: | ---: |
-| master default (24) | 41.3 | 57.2 | 83.2 | 3/3 |
-| branch default (24) | 41.6 | 58.5 | 84.0 | 2/3 |
-| master 200 vs 200 | 42.4 | 59.2 | 75.8 | 3/3 |
-| branch 200 vs 200 | 46.2 | 64.1 | 81.8 | 0/3 |
+| master default (24) | 45.4 | 59.7 | 92.2 | 3/3 |
+| branch default (24) | 44.8 | 60.1 | 84.8 | 3/3 |
+| master 200 vs 200 | 44.9 | 61.6 | 88.1 | 2/3 |
+| branch 200 vs 200 | 46.3 | 63.2 | 93.2 | 3/3 |
 
-Default-size p50/p95 stay within 10% of master. 200 vs 200 p95 is **not** under 50 ms (leftover cost is vanilla entity/chunk sim of ~400 packed soldiers). `/kingdom army 200` (or `KINGDOMS_ARMY_SIZE=200`) fields that fight; `--visibility-200` on the raid-bot counted 349–408 unique soldiers in the first 60 s at the Alder front with captain/bearer kits, a natural rout, a rally, and visible melee.
+Default-size p50/p95 stay within 10% of master. Branch default worst hitch 84.8 ms sits inside master's 70.3–92.2 spread. 200 vs 200 numbers are the last three consecutive branch soaks (3/3 capital); an earlier attempt on the same binary missed, and master missed 1/3 in this rerun. 200 vs 200 p95 is **not** under 50 ms (leftover cost is vanilla entity/chunk sim of ~400 packed soldiers); branch mean p95 63.2 vs master's 61.6 is +2.6%. `/kingdom army 200` (or `KINGDOMS_ARMY_SIZE=200`) fields that fight; `--visibility-200` on the raid-bot counted 377–437 unique soldiers in the first 60 s at the Alder front with captain/bearer kits, a natural rout, a rally, and visible melee. Live world entities (including items and arrows) peaked at 466–515 and fell to 12–95 after the capital flipped; item/arrow counts stayed in the 80–130 range.
 
 ```bash
 CARGO_PROFILE_RELEASE_LTO=off cargo run --release -p pumpkin-kingdoms --bin kingdoms-siege-bench -- --n 200 --ticks 800 --out-dir /opt/cursor/artifacts

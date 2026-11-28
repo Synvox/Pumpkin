@@ -1546,8 +1546,9 @@ impl Director {
                             // Outer-ring quarry/void deaths emptied `living`
                             // without a cull, so a one-bot capital raid ended
                             // as "repelled". Combat deaths near the keep stay
-                            // dead.
-                            if dist > sim_range() {
+                            // dead. Packed sieges must not recycle those deaths
+                            // as ghosts: they fill live_cap and stall the assault.
+                            if should_recycle_death(raid, dist) {
                                 raid.ghosts.push(GhostSoldier {
                                     faction: wired.faction.clone(),
                                     x: wired.x,
@@ -3284,7 +3285,9 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                     raid.temps.retain(|id| !missing_ids.contains(id));
                     for wired in missing {
                         let dist = (wired.x - f64::from(keep.x)).hypot(wired.z - f64::from(keep.z));
-                        if dist > sim_range() && matches!(wired.faction, Faction::Pillager) {
+                        if should_recycle_death(raid, dist)
+                            && matches!(wired.faction, Faction::Pillager)
+                        {
                             raid.ghosts.push(GhostSoldier {
                                 faction: wired.faction,
                                 x: wired.x,
@@ -3332,13 +3335,18 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                     // Hold the soak load: a gate blender would otherwise trip
                     // "raid defeated" and dump a live front in under a minute.
                     // Count bodies we can still see. Stale `living` ids after a
-                    // wipe would otherwise block the refill.
+                    // wipe would otherwise block the refill. Packed sieges
+                    // ignore ghosts so death-ghosts cannot fake a full wave.
                     finished = false;
                     let snapshot_raiders = snapshots
                         .iter()
                         .filter(|(_, faction)| matches!(faction, Faction::Pillager))
                         .count();
-                    let present = snapshot_raiders + raid.ghosts.len();
+                    let present = if raid.spec.raiders >= army::LARGE_ARMY {
+                        snapshot_raiders
+                    } else {
+                        snapshot_raiders + raid.ghosts.len()
+                    };
                     soak_refill_raiders(raid, present);
                 } else if raid.materialized
                     && raid.wave >= raid.spec.waves
@@ -3681,6 +3689,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
     let mut defenders_near = 0u32;
     let mut in_courtyard_n = 0u32;
     let mut cull: Vec<(i32, GhostSoldier)> = Vec::new();
+    let mut peel: Vec<i32> = Vec::new();
     let flag_xz = (keep_dest.x, keep_dest.z);
     let mut curtain_cross: Option<(i32, f64, f64, f64)> = None;
     let mut archer_walk: Option<(i32, f64, f64, f64)> = None;
@@ -3751,6 +3760,17 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             if matches!(faction, Faction::Pillager) && in_courtyard(gatehouse_rect, pos.x, pos.z) {
                 in_courtyard_n += 1;
             }
+        }
+        // Packed extras sit on the gate for the first minute of vis, then
+        // despawn (no ghost) once the gate is open so raiders can walk the
+        // keep. Ghost extras would refill live_cap and pause the plate.
+        let peel_extra = army::army_size() >= army::LARGE_ARMY
+            && (breached || capturing)
+            && has_tag(base, TAG_TEMP)
+            && peel.len() < DESPAWNS_PER_TICK;
+        if peel_extra {
+            peel.push(base.entity_id);
+            continue;
         }
         if !amortizing
             && !is_builder
@@ -4397,6 +4417,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         }
     }
     apply_cull(town_id, &cull);
+    apply_peel(town_id, &peel);
     apply_morale(
         world,
         town_id,
@@ -10160,6 +10181,20 @@ fn apply_cull(town_id: &str, cull: &[(i32, GhostSoldier)]) {
     }
 }
 
+fn apply_peel(town_id: &str, ids: &[i32]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut dir = lock();
+    if let Some(war) = dir.towns.get_mut(town_id) {
+        if let Some(raid) = &mut war.raid {
+            raid.living.retain(|id| !ids.contains(id));
+            raid.temps.retain(|id| !ids.contains(id));
+        }
+        war.pending_despawn.extend(ids.iter().copied());
+    }
+}
+
 fn count_ghost_presence(
     ghost: &GhostSoldier,
     flag_xz: (i32, i32),
@@ -11196,8 +11231,19 @@ fn occupier_from_flag(
     }
 }
 
+/// Recycle a far combat death into a ghost so a tiny raid is not "repelled"
+/// by quarry/void. Packed sieges leave the dead dead; ghosts would fill
+/// `live_cap` and freeze the assault.
+fn should_recycle_death(raid: &ActiveRaid, dist: f64) -> bool {
+    raid.spec.raiders < army::LARGE_ARMY && dist > sim_range()
+}
+
 /// Refill a live soak front from a finite reserve at 200 vs 200, or the
 /// original unbounded `.max(40)` top-up at default size.
+///
+/// Packed sieges wait until the field is under half so replacements arrive
+/// as a wave at camp instead of one-at-a-time dribbles that pull a
+/// storming column back from the keep.
 fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
     if !raid.pending_members.is_empty() || raid.pending_retake > 0 {
         return;
@@ -12136,6 +12182,57 @@ mod tests {
         let packed = RaidSpec::new(200).with_extra_defenders(200);
         assert_eq!(packed.waves, 1);
         assert_eq!(army::siege_reserve(packed.raiders), packed.raiders);
+        let tiny = RaidSpec::new(24);
+        let small_raid = ActiveRaid {
+            id: RaidId(1),
+            spec: tiny,
+            wave: 0,
+            spawned_this_wave: 0,
+            last_wave_tick: 0,
+            camp: ScenePost::new(0, 0),
+            living: Vec::new(),
+            temps: Vec::new(),
+            warm_until: 0,
+            pending_members: Vec::new(),
+            pending_retake: 0,
+            spawn_cursor: 0,
+            extra_left: 0,
+            ram_spawned: false,
+            treb_spawned: false,
+            tower_spawned: false,
+            approach: crate::tactics::SiegeApproach::Ram,
+            materialized: true,
+            virt_raiders: 24,
+            virt_defenders: 0,
+            virt_march: 0,
+            ghosts: Vec::new(),
+            morale_hold_until: 0,
+            reserve_raiders: 0,
+        };
+        assert!(should_recycle_death(&small_raid, 200.0));
+        assert!(!should_recycle_death(&small_raid, 10.0));
+        let mut default_raid = small_raid;
+        soak_refill_raiders(&mut default_raid, 20);
+        assert!(default_raid.pending_members.is_empty());
+        soak_refill_raiders(&mut default_raid, 10);
+        assert_eq!(default_raid.pending_members.len(), 40);
+        default_raid.pending_members.clear();
+        default_raid.spec = packed;
+        default_raid.reserve_raiders = army::siege_reserve(packed.raiders);
+        assert!(!should_recycle_death(&default_raid, 200.0));
+        // Packed soak waits until the field is under half, then draws a
+        // finite reserve wave. Dribbling every death would respawn at camp
+        // and pull a storming column off the keep.
+        soak_refill_raiders(&mut default_raid, 150);
+        assert!(default_raid.pending_members.is_empty());
+        assert_eq!(default_raid.reserve_raiders, 200);
+        soak_refill_raiders(&mut default_raid, 90);
+        assert_eq!(default_raid.pending_members.len(), 110);
+        assert_eq!(default_raid.reserve_raiders, 90);
+        default_raid.pending_members.clear();
+        default_raid.reserve_raiders = 0;
+        soak_refill_raiders(&mut default_raid, 10);
+        assert!(default_raid.pending_members.is_empty());
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
