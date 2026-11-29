@@ -223,8 +223,12 @@ impl SiegeSim {
                 x: e.x,
                 z: e.z,
                 faction: e.faction.clone(),
+                routed: false,
             });
         }
+        // Path cache: one waypoint per 4-block cell toward the threatened gate.
+        let mut path_cache = crate::flow::PathCache::default();
+        path_cache.reset(self.threatened);
 
         let mut leaders: HashMap<u32, (f64, f64, i32)> = HashMap::new();
         for e in &self.entities {
@@ -289,7 +293,7 @@ impl SiegeSim {
             } else if close {
                 (dest_x, dest_z)
             } else {
-                let (wx, wz) = self.waypoint_for(dest, e.x, e.z);
+                let (wx, wz) = self.waypoint_for(dest, e.x, e.z, &mut path_cache);
                 // A blocked-cell field can send units the long way around the
                 // wall. This sim has no collision, so never follow a waypoint
                 // that is farther from the objective than a straight line.
@@ -403,11 +407,19 @@ impl SiegeSim {
             .any(|e| e.alive && matches!(e.kind, SimKind::Pillager | SimKind::Vindicator));
     }
 
-    fn waypoint_for(&self, dest: ScenePost, x: f64, z: f64) -> (f64, f64) {
+    fn waypoint_for(
+        &self,
+        dest: ScenePost,
+        x: f64,
+        z: f64,
+        cache: &mut crate::flow::PathCache,
+    ) -> (f64, f64) {
         if dest == self.keep {
-            self.keep_field.waypoint(x, z)
+            cache.reset(self.keep);
+            cache.waypoint(&self.keep_field, x, z)
         } else if dest == self.threatened {
-            self.gate_field.waypoint(x, z)
+            cache.reset(self.threatened);
+            cache.waypoint(&self.gate_field, x, z)
         } else {
             (f64::from(dest.x) + 0.5, f64::from(dest.z) + 0.5)
         }
@@ -999,6 +1011,34 @@ mod tests {
     }
 
     #[test]
+    fn two_hundred_vs_two_hundred_closes_to_melee() {
+        let scene = scene();
+        let mut sim = SiegeSim::from_scene(&scene, 200, 200);
+        assert_eq!(sim.entities.len(), 400);
+        let report = sim.run(400, 100);
+        assert!(
+            report.ms_per_tick < 10.0,
+            "headless 200v200 must stay cheap: ms/tick {}",
+            report.ms_per_tick
+        );
+        assert!(
+            report.melee_engaged >= 80 && report.peak_melee >= 24,
+            "200v200 melee engaged={} peak={} kills={}/{} capped={}/{}",
+            report.melee_engaged,
+            report.peak_melee,
+            report.defender_kills,
+            report.raider_kills,
+            report.path_capped,
+            report.path_attempts
+        );
+        let alive = sim.entities.iter().filter(|e| e.alive).count();
+        assert!(
+            alive >= 40,
+            "a readable fight should still have bodies: {alive}"
+        );
+    }
+
+    #[test]
     fn targeting_picks_enemies_not_allies() {
         let alder = Faction::Kingdom(KingdomId::new("alder"));
         let mut buckets = SpatialBuckets::new();
@@ -1007,18 +1047,21 @@ mod tests {
             x: 0.0,
             z: 0.0,
             faction: alder.clone(),
+            routed: false,
         });
         buckets.insert(crate::lod::BucketEntry {
             entity_id: 2,
             x: 3.0,
             z: 0.0,
             faction: alder.clone(),
+            routed: false,
         });
         buckets.insert(crate::lod::BucketEntry {
             entity_id: 3,
             x: 5.0,
             z: 0.0,
             faction: Faction::Pillager,
+            routed: false,
         });
         let hit = buckets.nearest_hostile(0.0, 0.0, &alder, 32.0).unwrap();
         assert_eq!(hit.entity_id, 3);

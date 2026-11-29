@@ -105,6 +105,7 @@ struct Args {
     prove: bool,
     visibility: bool,
     visibility_fortress: bool,
+    vis_size: u16,
     kingdom: String,
 }
 
@@ -120,6 +121,7 @@ fn parse_args() -> Result<Args, String> {
     let mut prove = false;
     let mut visibility = false;
     let mut visibility_fortress = false;
+    let mut vis_size = 0u16;
     let mut kingdom = "alder".to_owned();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -140,10 +142,19 @@ fn parse_args() -> Result<Args, String> {
             "--prove" => prove = true,
             "--visibility" => visibility = true,
             "--visibility-fortress" => visibility_fortress = true,
+            "--visibility-200" => {
+                visibility = true;
+                vis_size = 200;
+            }
+            "--size" => {
+                vis_size = next("--size")?
+                    .parse()
+                    .map_err(|e| format!("--size: {e}"))?;
+            }
             "--kingdom" => kingdom = next("--kingdom")?,
             "-h" | "--help" => {
                 println!(
-                    "kingdoms-raid-bot --host 127.0.0.1:25565 --x X --y Y --z Z --seconds 180 [--command CMD]... [--fight|--prove|--visibility|--visibility-fortress --kingdom alder]"
+                    "kingdoms-raid-bot --host 127.0.0.1:25565 --x X --y Y --z Z --seconds 180 [--command CMD]... [--fight|--prove|--visibility|--visibility-fortress|--visibility-200 --kingdom alder]"
                 );
                 std::process::exit(0);
             }
@@ -163,6 +174,7 @@ fn parse_args() -> Result<Args, String> {
         prove,
         visibility,
         visibility_fortress,
+        vis_size,
         kingdom,
     })
 }
@@ -1285,13 +1297,23 @@ async fn fortress_visibility_loop(bot: &mut Bot, seconds: u64) -> Result<bool, S
     Ok(ok)
 }
 
-async fn visibility_loop(bot: &mut Bot, kingdom: &str, seconds: u64) -> Result<bool, String> {
+async fn visibility_loop(
+    bot: &mut Bot,
+    kingdom: &str,
+    seconds: u64,
+    vis_size: u16,
+) -> Result<bool, String> {
     let wait = seconds.max(60);
     let spawn = bot.position;
     println!(
-        "VIS-JOIN pos={:.1},{:.1},{:.1}",
+        "VIS-JOIN pos={:.1},{:.1},{:.1} army={vis_size}",
         bot.position.x, bot.position.y, bot.position.z
     );
+    if vis_size >= 40 {
+        bot.chat_command(&format!("kingdom army {vis_size} {vis_size}"))
+            .await?;
+        bot.pump(Duration::from_millis(200)).await?;
+    }
     bot.chat_command(&format!("kingdom join {kingdom}")).await?;
     let front_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < front_deadline {
@@ -1348,8 +1370,10 @@ async fn visibility_loop(bot: &mut Bot, kingdom: &str, seconds: u64) -> Result<b
         && bot.seen_roles.contains("captain")
         && bot.seen_roles.contains("bearer");
     let morale_ok = bot.rout_events >= 1 && bot.rally_events >= 1 && bot.debug_morale == 0;
-    let soldiers_ok = soldiers_60 >= 20;
-    let ok = soldiers_ok && roles_ok && morale_ok;
+    let need = if vis_size >= 200 { 40 } else { 20 };
+    let fighting_ok = vis_size < 200 || (bot.moved_soldiers.len() >= 8 && bot.damage_events >= 1);
+    let soldiers_ok = soldiers_60 >= need;
+    let ok = soldiers_ok && roles_ok && morale_ok && fighting_ok;
     let mut roles: Vec<_> = bot.seen_roles.iter().cloned().collect();
     roles.sort();
     println!("VIS-ROLES n={} list={}", roles.len(), roles.join(","));
@@ -1447,14 +1471,14 @@ async fn main() -> ExitCode {
             eprintln!("move to stand failed: {err}");
             return ExitCode::from(1);
         }
-        match visibility_loop(&mut bot, &args.kingdom, args.seconds).await {
+        match visibility_loop(&mut bot, &args.kingdom, args.seconds, args.vis_size).await {
             Ok(true) => {
                 println!("done");
                 return ExitCode::SUCCESS;
             }
             Ok(false) => {
                 eprintln!(
-                    "visibility check failed: need >=20 soldiers in 60s, captain and bearer kits, a natural rout, a rally, and no debug routs"
+                    "visibility check failed: need soldiers in 60s (20, or 40 at 200v200), captain and bearer kits, a natural rout, a rally, no debug routs, and at 200v200 visible fighting"
                 );
                 return ExitCode::from(1);
             }

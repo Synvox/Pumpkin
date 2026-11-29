@@ -110,8 +110,11 @@ pub fn local_counts(
 ) -> (u32, u32) {
     let mut friends = 0u32;
     let mut foes = 0u32;
+    let range_sq = range * range;
     for (px, pz, is_pillager) in positions {
-        if (px - x).hypot(pz - z) > range {
+        let dx = px - x;
+        let dz = pz - z;
+        if dx * dx + dz * dz > range_sq {
             continue;
         }
         if *is_pillager == side_is_pillager {
@@ -121,6 +124,18 @@ pub fn local_counts(
         }
     }
     (friends, foes)
+}
+
+/// Same crush check, from 16-block spatial buckets (O(k) not O(n)).
+#[must_use]
+pub fn local_counts_buckets(
+    buckets: &crate::lod::SpatialBuckets,
+    x: f64,
+    z: f64,
+    range: f64,
+    side_is_pillager: bool,
+) -> (u32, u32) {
+    buckets.count_sides(x, z, range, side_is_pillager)
 }
 
 /// Apply a lost-town shock.
@@ -221,6 +236,37 @@ mod tests {
         let (friends, foes) = local_counts(&pos, 0.0, 0.0, 8.0, true);
         assert_eq!(friends, 2);
         assert_eq!(foes, 1);
+        let alder = crate::faction::Faction::Kingdom(crate::faction::KingdomId::new("alder"));
+        let mut buckets = crate::lod::SpatialBuckets::new();
+        buckets.insert(crate::lod::BucketEntry {
+            entity_id: 1,
+            x: 0.0,
+            z: 0.0,
+            faction: crate::faction::Faction::Pillager,
+            routed: false,
+        });
+        buckets.insert(crate::lod::BucketEntry {
+            entity_id: 2,
+            x: 1.0,
+            z: 0.0,
+            faction: crate::faction::Faction::Pillager,
+            routed: false,
+        });
+        buckets.insert(crate::lod::BucketEntry {
+            entity_id: 3,
+            x: 2.0,
+            z: 0.0,
+            faction: alder.clone(),
+            routed: false,
+        });
+        buckets.insert(crate::lod::BucketEntry {
+            entity_id: 4,
+            x: 100.0,
+            z: 0.0,
+            faction: alder,
+            routed: false,
+        });
+        assert_eq!(local_counts_buckets(&buckets, 0.0, 0.0, 8.0, true), (2, 1));
     }
 
     #[test]

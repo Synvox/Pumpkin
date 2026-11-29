@@ -2,7 +2,8 @@
 //!
 //! Far / idle combatants skip most ticks. Path searches are capped per tick.
 //! Target acquisition uses 16-block spatial buckets instead of scanning the
-//! whole town.
+//! whole town. Full-fidelity AI stays on for anyone inside client view
+//! ([`PLAYER_SIM_RANGE`]); LOD only applies outside that.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,8 +20,22 @@ pub const ACQUIRE_RANGE: f64 = 28.0;
 pub const ALARM_RANGE: f64 = 48.0;
 /// Idle civilians / guards farther than this from every player sleep.
 pub const CIVILIAN_SLEEP_RANGE: f64 = 64.0;
-/// Outside this, combatants skip targeting, pathing, and collision.
-pub const PLAYER_SIM_RANGE: f64 = 64.0;
+/// Packed-siege client view (8-chunk tracking cylinder).
+///
+/// Soldiers inside this keep full-fidelity think; LOD only applies farther
+/// out. Used when [`crate::army::LARGE_ARMY`] is in the field. Default-size
+/// fights keep master's 64-block range ([`CIVILIAN_SLEEP_RANGE`]).
+pub const PLAYER_SIM_RANGE: f64 = 128.0;
+
+/// Sim range for the configured army. Default (24) matches master.
+#[must_use]
+pub fn sim_range() -> f64 {
+    if crate::army::army_size() >= crate::army::LARGE_ARMY {
+        PLAYER_SIM_RANGE
+    } else {
+        CIVILIAN_SLEEP_RANGE
+    }
+}
 /// Outside this, raid bodies despawn to a sliding ghost (back to LOD).
 /// Kept above [`crate::abstract_combat::PLAYER_LIVE_RANGE`] so a player at a
 /// town gate still sees the camp line as live bodies, not ghosts.
@@ -104,6 +119,9 @@ pub struct BucketEntry {
     pub x: f64,
     pub z: f64,
     pub faction: Faction,
+    /// Routed bodies are still counted for morale; melee skips them so a
+    /// column can push past a falling-back line.
+    pub routed: bool,
 }
 
 impl BucketEntry {
@@ -136,6 +154,13 @@ impl SpatialBuckets {
         }
     }
 
+    /// Drop entries but keep bucket allocations for the next fill.
+    pub fn clear(&mut self) {
+        for list in self.cells.values_mut() {
+            list.clear();
+        }
+    }
+
     pub fn insert(&mut self, entry: BucketEntry) {
         let key = bucket_key(entry.x, entry.z);
         self.cells.entry(key).or_default().push(entry);
@@ -161,6 +186,9 @@ impl SpatialBuckets {
                     continue;
                 };
                 for entry in list {
+                    if entry.routed {
+                        continue;
+                    }
                     if !crate::faction::is_hostile(faction, &entry.faction) {
                         continue;
                     }
@@ -177,6 +205,49 @@ impl SpatialBuckets {
             }
         }
         best.map(|(e, _)| e)
+    }
+
+    /// Friends and foes of `side_is_pillager` inside `range` (morale crush).
+    #[must_use]
+    pub fn count_sides(&self, x: f64, z: f64, range: f64, side_is_pillager: bool) -> (u32, u32) {
+        let range_sq = range * range;
+        let cx = (x.floor() as i32).div_euclid(BUCKET);
+        let cz = (z.floor() as i32).div_euclid(BUCKET);
+        let reach = ((range / f64::from(BUCKET)).ceil() as i32).max(1);
+        let mut friends = 0u32;
+        let mut foes = 0u32;
+        for dx in -reach..=reach {
+            for dz in -reach..=reach {
+                let Some(list) = self.cells.get(&(cx + dx, cz + dz)) else {
+                    continue;
+                };
+                for entry in list {
+                    let ddx = entry.x - x;
+                    let ddz = entry.z - z;
+                    if ddx * ddx + ddz * ddz > range_sq {
+                        continue;
+                    }
+                    match &entry.faction {
+                        Faction::Neutral => {}
+                        Faction::Pillager => {
+                            if side_is_pillager {
+                                friends += 1;
+                            } else {
+                                foes += 1;
+                            }
+                        }
+                        Faction::Kingdom(_) => {
+                            if side_is_pillager {
+                                foes += 1;
+                            } else {
+                                friends += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (friends, foes)
     }
 
     /// Any hostile within `range` (for alarm).
@@ -205,7 +276,30 @@ mod tests {
             x,
             z,
             faction,
+            routed: false,
         }
+    }
+
+    #[test]
+    fn nearest_hostile_skips_routed_bodies() {
+        let alder = Faction::Kingdom(KingdomId::new("alder"));
+        let mut buckets = SpatialBuckets::new();
+        buckets.insert(BucketEntry {
+            entity_id: 1,
+            x: 2.0,
+            z: 0.0,
+            faction: Faction::Pillager,
+            routed: true,
+        });
+        buckets.insert(BucketEntry {
+            entity_id: 2,
+            x: 8.0,
+            z: 0.0,
+            faction: Faction::Pillager,
+            routed: false,
+        });
+        let found = buckets.nearest_hostile(0.0, 0.0, &alder, 32.0).unwrap();
+        assert_eq!(found.entity_id, 2);
     }
 
     #[test]
@@ -218,6 +312,25 @@ mod tests {
         let found = buckets.nearest_hostile(0.0, 0.0, &alder, 32.0).unwrap();
         assert_eq!(found.entity_id, 2);
         assert!(buckets.nearest_hostile(0.0, 0.0, &alder, 4.0).is_none());
+    }
+
+    #[test]
+    fn count_sides_matches_a_linear_scan() {
+        let alder = Faction::Kingdom(KingdomId::new("alder"));
+        let mut buckets = SpatialBuckets::new();
+        buckets.insert(entry(1, 0.0, 0.0, Faction::Pillager));
+        buckets.insert(entry(2, 4.0, 0.0, Faction::Pillager));
+        buckets.insert(entry(3, 8.0, 0.0, alder.clone()));
+        buckets.insert(entry(4, 80.0, 0.0, alder));
+        let (friends, foes) = buckets.count_sides(0.0, 0.0, 16.0, true);
+        assert_eq!(friends, 2);
+        assert_eq!(foes, 1);
+        buckets.clear();
+        assert!(
+            buckets
+                .nearest_hostile(0.0, 0.0, &Faction::Pillager, 32.0)
+                .is_none()
+        );
     }
 
     #[test]
@@ -239,7 +352,7 @@ mod tests {
         assert!(!LodTier::Alert.should_tick(2, 3));
         assert_eq!(LodTier::Far.period(), 40);
         assert_eq!(CIVILIAN_SLEEP_RANGE, 64.0);
-        assert!((PLAYER_SIM_RANGE - 64.0).abs() < f64::EPSILON);
+        assert!((PLAYER_SIM_RANGE - 128.0).abs() < f64::EPSILON);
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
     }
 

@@ -315,6 +315,39 @@ pub fn cache_key(dest: ScenePost) -> (i32, i32) {
     (dest.x, dest.z)
 }
 
+/// Per-tick waypoint cache: soldiers in the same 4-block cell share one lookup.
+#[derive(Clone, Debug, Default)]
+pub struct PathCache {
+    dest: (i32, i32),
+    cells: std::collections::HashMap<(i32, i32), (f64, f64)>,
+}
+
+impl PathCache {
+    /// Drop entries when the destination changes; keep the map allocation.
+    pub fn reset(&mut self, dest: ScenePost) {
+        let key = cache_key(dest);
+        if self.dest != key {
+            self.dest = key;
+            self.cells.clear();
+        }
+    }
+
+    /// O(1) after the first soldier in this coarse cell.
+    #[must_use]
+    pub fn waypoint(&mut self, field: &FlowField, x: f64, z: f64) -> (f64, f64) {
+        let key = (
+            (x.floor() as i32).div_euclid(CELL),
+            (z.floor() as i32).div_euclid(CELL),
+        );
+        if let Some(&wp) = self.cells.get(&key) {
+            return wp;
+        }
+        let wp = field.waypoint(x, z);
+        self.cells.insert(key, wp);
+        wp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +433,19 @@ mod tests {
         assert_eq!(path_period(1, false), LEADER_PATH_PERIOD);
         assert_eq!(path_period(2, false), FOLLOWER_PATH_PERIOD);
         assert_eq!(path_period(2, true), CLOSE_PATH_PERIOD);
+    }
+
+    #[test]
+    fn path_cache_reuses_the_same_cell() {
+        let scene = scene();
+        let keep = scene.keep();
+        let field = FlowField::toward(&scene, keep, &[]);
+        let mut cache = PathCache::default();
+        cache.reset(keep);
+        let a = cache.waypoint(&field, f64::from(keep.x) + 0.2, f64::from(keep.z) + 0.1);
+        let b = cache.waypoint(&field, f64::from(keep.x) + 0.8, f64::from(keep.z) + 0.4);
+        assert_eq!(a, b);
+        assert_eq!(cache.cells.len(), 1);
     }
 
     fn dist(ax: f64, az: f64, bx: f64, bz: f64) -> f64 {

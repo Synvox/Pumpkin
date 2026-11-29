@@ -24,13 +24,10 @@ pub const KEEP_ALARM_RADIUS: i32 = 48;
 pub const WALL_ALARM_PAD: i32 = 6;
 
 /// Process-wide live-body cap. Override with `KINGDOMS_BODY_BUDGET`.
+/// A 200 vs 200 siege also raises the floor so the fight does not stay abstract.
 #[must_use]
 pub fn body_budget() -> usize {
-    std::env::var("KINGDOMS_BODY_BUDGET")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|n: &usize| *n > 0)
-        .unwrap_or(DEFAULT_BODY_BUDGET)
+    crate::army::live_budget()
 }
 
 /// Virtual army for a remote front.
