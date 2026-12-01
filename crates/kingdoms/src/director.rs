@@ -176,8 +176,13 @@ const DROPS_PER_TICK: usize = 8;
 const HEAVY_TOWNS_PER_TICK: u32 = 1;
 /// Raiders within this range of a gate count as storming it.
 const STORMING_RANGE: f64 = 16.0;
-/// This many pillagers at the portcullis count as a breach even without the ram.
+/// Floor for a gate storm. Packed 200 needs [`capture_need`] (10) on the plate.
 const STORMING_COUNT: usize = 8;
+
+#[must_use]
+fn storming_count_for(raiders: u16) -> usize {
+    (capture_need(u32::from(raiders)) as usize).max(STORMING_COUNT)
+}
 /// Stuck columns breach if this many raiders are within [`STUCK_STORM_RANGE`].
 const STUCK_STORM_COUNT: usize = 3;
 const STUCK_STORM_RANGE: f64 = 24.0;
@@ -3347,7 +3352,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                     finished = false;
                     let snapshot_raiders = snapshots
                         .iter()
-                        .filter(|(_, faction)| matches!(faction, Faction::Pillager))
+                        .filter(|(_, faction)| raid_side_matches(raid.spec.side, faction))
                         .count();
                     let present = if raid.spec.raiders >= army::LARGE_ARMY {
                         snapshot_raiders
@@ -4338,18 +4343,20 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             .and_then(|w| w.raid.as_ref())
             .map_or_else(Vec::new, |r| r.ghosts.clone())
     };
-    let (approach, wave_tick, already_breached, last_progress) = {
+    let (approach, wave_tick, already_breached, last_progress, storm_n) = {
         let dir = lock();
-        dir.towns
-            .get(town_id)
-            .map_or((SiegeApproach::Ram, tick, false, tick), |w| {
+        dir.towns.get(town_id).map_or(
+            (SiegeApproach::Ram, tick, false, tick, STORMING_COUNT),
+            |w| {
                 (
                     w.approach,
                     w.raid.as_ref().map_or(tick, |r| r.last_wave_tick),
                     w.gate_breached,
                     w.last_progress_tick,
+                    storming_count_for(w.raid.as_ref().map_or(0, |r| r.spec.raiders)),
                 )
-            })
+            },
+        )
     };
     let hold_storm = matches!(approach, SiegeApproach::Ram | SiegeApproach::Ladder)
         && tick.saturating_sub(wave_tick) < SIEGE_STORM_DELAY
@@ -4357,13 +4364,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
     let mut stormed = if hold_storm {
         None
     } else {
-        packed_storm_gate(
-            &snapshots,
-            &ghosts,
-            &siege_gates,
-            STORMING_RANGE,
-            STORMING_COUNT,
-        )
+        packed_storm_gate(&snapshots, &ghosts, &siege_gates, STORMING_RANGE, storm_n)
     };
     if stormed.is_none() && tick.saturating_sub(last_progress) >= STUCK_TICKS && !hold_storm {
         stormed = packed_storm_gate(
@@ -11272,6 +11273,27 @@ fn should_recycle_death(raid: &ActiveRaid, dist: f64) -> bool {
 /// Packed sieges wait until the field is under half so replacements arrive
 /// as a wave at camp instead of one-at-a-time dribbles that pull a
 /// storming column back from the keep.
+fn raid_side_matches(side: RaidSide, faction: &Faction) -> bool {
+    match side {
+        RaidSide::Pillager => matches!(faction, Faction::Pillager),
+        RaidSide::Alder => faction
+            .kingdom_id()
+            .is_some_and(|id| id.as_str().eq_ignore_ascii_case("alder")),
+        RaidSide::Raven => faction
+            .kingdom_id()
+            .is_some_and(|id| id.as_str().eq_ignore_ascii_case("raven")),
+        RaidSide::Kingdom => faction.is_kingdom(),
+    }
+}
+
+fn soak_queue_need(raid: &mut ActiveRaid, need: u16) {
+    if raid.spec.side.is_kingdom_army() {
+        raid.pending_retake = need;
+    } else {
+        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+    }
+}
+
 fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
     if !raid.pending_members.is_empty() || raid.pending_retake > 0 {
         return;
@@ -11291,11 +11313,11 @@ fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
         if need == 0 {
             return;
         }
-        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+        soak_queue_need(raid, need);
         raid.reserve_raiders = raid.reserve_raiders.saturating_sub(need);
     } else {
         let need = raid.spec.raiders.saturating_sub(present as u16).max(40);
-        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+        soak_queue_need(raid, need);
     }
 }
 
@@ -12261,6 +12283,20 @@ mod tests {
         default_raid.reserve_raiders = 0;
         soak_refill_raiders(&mut default_raid, 10);
         assert!(default_raid.pending_members.is_empty());
+        let mut raven = default_raid;
+        raven.spec = RaidSpec::new(24).with_side(RaidSide::Raven);
+        raven.pending_members.clear();
+        raven.pending_retake = 0;
+        soak_refill_raiders(&mut raven, 10);
+        assert!(raven.pending_members.is_empty());
+        assert_eq!(raven.pending_retake, 40);
+        assert!(raid_side_matches(
+            RaidSide::Raven,
+            &Faction::Kingdom(KingdomId::new("raven"))
+        ));
+        assert!(!raid_side_matches(RaidSide::Raven, &Faction::Pillager));
+        assert_eq!(storming_count_for(24), STORMING_COUNT);
+        assert_eq!(storming_count_for(200), 10);
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
