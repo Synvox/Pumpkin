@@ -430,25 +430,7 @@ async fn soak_loop(
                 "size": args.size,
                 "defenders": args.defenders,
             });
-            let attack_status =
-                post_counted(client, base, "/attacks", auth, &attack, &mut counts, log).await;
-            if attack_status == 404 {
-                let _ = post_counted(
-                    client,
-                    base,
-                    "/raids",
-                    auth,
-                    &json!({
-                        "town": "0,0",
-                        "size": args.size,
-                        "defenders": args.defenders,
-                        "side": "alder",
-                    }),
-                    &mut counts,
-                    log,
-                )
-                .await;
-            }
+            let _ = post_counted(client, base, "/attacks", auth, &attack, &mut counts, log).await;
             let adv_status = post_counted(
                 client,
                 base,
