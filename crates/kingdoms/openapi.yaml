@@ -253,6 +253,7 @@ paths:
       responses:
         "200": { description: Adventure started }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { description: Capital siege in progress, or town is the capital }
         "503": { description: No overworld attached }
   /raids:
     post:

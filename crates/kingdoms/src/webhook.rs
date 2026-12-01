@@ -44,6 +44,7 @@ pub struct WebhookStats {
     pub dropped: u64,
     pub sent: u64,
     pub failed: u64,
+    pub retried: u64,
 }
 
 struct WorkerCfg {
@@ -56,6 +57,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static ENQUEUED: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+static RETRIED: AtomicU64 = AtomicU64::new(0);
 
 fn worker_slot() -> &'static Mutex<Option<WorkerCfg>> {
     WORKER.get_or_init(|| Mutex::new(None))
@@ -156,6 +158,7 @@ pub fn stats() -> WebhookStats {
         dropped: DROPPED.load(Ordering::Relaxed),
         sent: SENT.load(Ordering::Relaxed),
         failed: FAILED.load(Ordering::Relaxed),
+        retried: RETRIED.load(Ordering::Relaxed),
     }
 }
 
@@ -260,6 +263,7 @@ async fn worker(url: String, mut rx: mpsc::Receiver<Job>) {
                 }
             }
             if attempt + 1 < RETRIES {
+                RETRIED.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(delay).await;
                 delay = delay.saturating_mul(2);
             }

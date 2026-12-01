@@ -20,7 +20,7 @@ Observational GETs (`/war`, `/kingdoms`, `/towns`, `/sieges`, `/army`, `/players
 
 | Method | Path | |
 | --- | --- | --- |
-| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes. |
+| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes, webhook counters (`enqueued`/`dropped`/`sent`/`failed`/`retried`). Observational. |
 | GET | `/state` | Battles, players, squads, morale, events, army, webhook counters. Pauses the clock. |
 | GET | `/kingdoms` | `{ kingdoms: [{ id, score, towns, garrison }] }` for alder, raven, pillager. |
 | GET | `/towns` | Towns with `owner`, `occupy_hold` / `occupy_need` (capture progress), `defenders` (garrison). |
@@ -40,7 +40,7 @@ Every field is validated. Unknown kingdom, empty chat, size outside `1..=400`, a
 | POST | `/attacks` | `{ kingdom: "alder"\|"raven", town, size?, defenders? }` | Launch a siege through the existing raid/siege code. 409 if that kingdom already owns the town or a raid is running. 503 if no overworld. |
 | POST | `/army` | `{ size, defenders? }` | Same as `/kingdom army`. Missing `defenders` fields N vs N. |
 | POST | `/chat` | `{ name, message }` | Broadcast `[name] message` as a herald/NPC. `name` 1..=32, `message` 1..=256, no control chars. |
-| POST | `/adventures` | `{ kind: "bandit_raid"\|"road_raid", town, size? }` | Small pillager raid (default 8, max 24) on the town road, using the existing raid spawn. |
+| POST | `/adventures` | `{ kind: "bandit_raid"\|"road_raid", town, size? }` | Small pillager raid (default 8, max 24) on a non-capital town road. 409 if the capital is already under siege, or if the town is the capital, so the default war can still resolve. |
 | POST | `/raids` | `{ town, size?, defenders?, side? }` | Legacy start-raid. Prefer `/attacks`. |
 | POST | `/raids/{id}/stop` | | Stop that raid. |
 | POST | `/heroes` | `{ kingdom, name, title?, line? }` | Name a marshal (does not pause the clock). |
@@ -51,7 +51,7 @@ Every field is validated. Unknown kingdom, empty chat, size outside `1..=400`, a
 
 `POST` JSON to `KINGDOMS_HTTP_WEBHOOK`. Header `X-Kingdoms-Signature: sha256=<hex>` is HMAC-SHA256 of the **raw body** with `KINGDOMS_HTTP_WEBHOOK_SECRET` (or the bearer token). Verify the bytes you received; do not re-encode.
 
-The server never waits on the webhook from the tick: events go on a bounded queue of 256 and a background worker retries 4 times with backoff (50 ms, 100 ms, 200 ms, 400 ms). A full queue drops the newest event and increments `webhook.dropped` on `GET /state`. 4xx other than 429 is not retried. Timeout is 2 s per attempt.
+The server never waits on the webhook from the tick: events go on a bounded queue of 256 and a background worker retries 4 times with backoff (50 ms, 100 ms, 200 ms, 400 ms). A full queue drops the newest event and increments `webhook.dropped` on `GET /war` and `GET /state`. `retried` counts worker re-attempts after 5xx/429. 4xx other than 429 is not retried. Timeout is 2 s per attempt.
 
 Required events for a director loop:
 
@@ -95,4 +95,11 @@ KINGDOMS_HTTP_TOKEN=$TOKEN KINGDOMS_HTTP_WEBHOOK=http://127.0.0.1:8743/ \
 
 cargo run -p pumpkin-kingdoms --bin kingdoms-mock-director -- \
   --base http://127.0.0.1:8742 --token "$TOKEN" --town 0,0 --listen 127.0.0.1:8743
+```
+
+Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks):
+
+```bash
+kingdoms-mock-director --soak-seconds 720 --base http://127.0.0.1:8742 \
+  --token "$TOKEN" --listen 127.0.0.1:8743 --log /tmp/soak.log
 ```

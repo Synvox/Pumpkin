@@ -8,6 +8,8 @@
 //!
 //! KINGDOMS_HTTP_TOKEN=<32+ chars> KINGDOMS_HTTP_WEBHOOK=http://127.0.0.1:8743/
 //! kingdoms-mock-director --base http://127.0.0.1:8742 --token <same> --town 0,0 --listen 127.0.0.1:8743
+//!
+//! kingdoms-mock-director --soak-seconds 720 --listen 127.0.0.1:8743 --log /tmp/soak.json
 //! ```
 
 #![allow(
@@ -18,6 +20,7 @@
     clippy::too_many_lines
 )]
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -25,7 +28,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -50,6 +53,8 @@ struct Args {
     listen: Option<String>,
     secret: String,
     self_test: bool,
+    soak_seconds: u64,
+    army: Option<(u16, u16)>,
     log: Option<PathBuf>,
 }
 
@@ -67,11 +72,18 @@ fn parse_args() -> Result<Args, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "kingdoms-mock-director [--self-test] [--base URL] [--token TOKEN] [--kingdom alder] [--town 0,0] [--size 24] [--defenders 8] [--listen 127.0.0.1:8743] [--secret SECRET] [--log FILE]"
+            "kingdoms-mock-director [--self-test] [--soak-seconds N] [--army N] [--base URL] [--token TOKEN] [--kingdom alder] [--town 0,0] [--size 24] [--defenders 8] [--listen 127.0.0.1:8743] [--secret SECRET] [--log FILE]"
         );
         std::process::exit(0);
     }
     let self_test = args.iter().any(|a| a == "--self-test");
+    let soak_seconds = arg_value(&args, "--soak-seconds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let army = arg_value(&args, "--army").and_then(|s| {
+        let n: u16 = s.parse().ok()?;
+        Some((n, n))
+    });
     let token = arg_value(&args, "--token")
         .map(ToOwned::to_owned)
         .or_else(|| env::var("KINGDOMS_HTTP_TOKEN").ok())
@@ -108,6 +120,8 @@ fn parse_args() -> Result<Args, String> {
         listen: arg_value(&args, "--listen").map(ToOwned::to_owned),
         secret,
         self_test,
+        soak_seconds,
+        army,
         log: arg_value(&args, "--log").map(PathBuf::from),
     })
 }
@@ -116,6 +130,9 @@ struct HookState {
     secret: String,
     ok: AtomicBool,
     body: Mutex<Option<Value>>,
+    received: AtomicU64,
+    rejected: AtomicU64,
+    by_event: Mutex<HashMap<String, u64>>,
 }
 
 async fn receive_hook(
@@ -129,12 +146,21 @@ async fn receive_hook(
         .unwrap_or("");
     if !verify_signature(&state.secret, &body, header) {
         eprintln!("webhook HMAC mismatch header={header}");
+        state.rejected.fetch_add(1, Ordering::Relaxed);
         return (axum::http::StatusCode::UNAUTHORIZED, "bad signature");
     }
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let name = parsed
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
     println!("webhook {parsed}");
     *state.body.lock().await = Some(parsed);
     state.ok.store(true, Ordering::Relaxed);
+    state.received.fetch_add(1, Ordering::Relaxed);
+    let mut map = state.by_event.lock().await;
+    *map.entry(name).or_insert(0) += 1;
     (axum::http::StatusCode::OK, "ok")
 }
 
@@ -219,6 +245,296 @@ fn decide(kingdom: &str, war: &Value, fallback_town: &str) -> (String, String) {
     (target, herald)
 }
 
+fn town_id_is_capital(id: &str) -> bool {
+    let t = id.trim();
+    if t == "0,0" || t == "0:0" {
+        return true;
+    }
+    let mut parts = t.split(':');
+    let _seed = parts.next();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("0"), Some("0"), None)
+    )
+}
+
+fn capital_raid_active(war: &Value) -> bool {
+    war.get("towns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|t| {
+            t.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(town_id_is_capital)
+                && t.get("raid_active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        })
+}
+
+fn soak_adventure_town(war: &Value) -> String {
+    war.get("towns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|t| {
+            let id = t.get("id")?.as_str()?;
+            if town_id_is_capital(id) {
+                return None;
+            }
+            if t.get("raid_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            Some(id.to_owned())
+        })
+        .unwrap_or_else(|| "1,0".to_owned())
+}
+
+#[derive(Default)]
+struct ActionCounts {
+    accepted: u64,
+    rate_limited: u64,
+    conflict: u64,
+    unavailable: u64,
+    other: u64,
+    posted: u64,
+}
+
+impl ActionCounts {
+    const fn record(&mut self, status: u16) {
+        self.posted += 1;
+        match status {
+            200 => self.accepted += 1,
+            429 => self.rate_limited += 1,
+            409 => self.conflict += 1,
+            503 => self.unavailable += 1,
+            _ => self.other += 1,
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "posted": self.posted,
+            "accepted": self.accepted,
+            "rate_limited": self.rate_limited,
+            "conflict": self.conflict,
+            "unavailable": self.unavailable,
+            "other": self.other,
+        })
+    }
+}
+
+struct SoakCounts {
+    attacks: ActionCounts,
+    chat: ActionCounts,
+    adventures: ActionCounts,
+    army: ActionCounts,
+    raids: ActionCounts,
+}
+
+impl SoakCounts {
+    fn new() -> Self {
+        Self {
+            attacks: ActionCounts::default(),
+            chat: ActionCounts::default(),
+            adventures: ActionCounts::default(),
+            army: ActionCounts::default(),
+            raids: ActionCounts::default(),
+        }
+    }
+
+    fn bucket(&mut self, path: &str) -> &mut ActionCounts {
+        if path.starts_with("/attacks") {
+            &mut self.attacks
+        } else if path.starts_with("/chat") {
+            &mut self.chat
+        } else if path.starts_with("/adventures") {
+            &mut self.adventures
+        } else if path.starts_with("/army") {
+            &mut self.army
+        } else {
+            &mut self.raids
+        }
+    }
+}
+
+async fn post_counted(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    auth: &str,
+    body: &Value,
+    counts: &mut SoakCounts,
+    log: &mut Log,
+) -> u16 {
+    match post_json(client, base, path, auth, body).await {
+        Ok((status, text)) => {
+            counts.bucket(path).record(status);
+            log.line(format!("POST {path} {status} {text}"));
+            status
+        }
+        Err(err) => {
+            counts.bucket(path).record(0);
+            log.line(format!("POST {path} failed: {err}"));
+            0
+        }
+    }
+}
+
+async fn soak_loop(
+    client: &reqwest::Client,
+    base: &str,
+    auth: &str,
+    args: &Args,
+    hook: Option<Arc<HookState>>,
+    log: &mut Log,
+) -> Value {
+    let mut counts = SoakCounts::new();
+    if let Some((size, defenders)) = args.army {
+        let _ = post_counted(
+            client,
+            base,
+            "/army",
+            auth,
+            &json!({ "size": size, "defenders": defenders }),
+            &mut counts,
+            log,
+        )
+        .await;
+    }
+    let duration = Duration::from_secs(args.soak_seconds.max(1));
+    let start = tokio::time::Instant::now();
+    let mut next_action = start;
+    let mut last_war = json!({});
+    let mut polls = 0u64;
+    while tokio::time::Instant::now() < start + duration {
+        match get_json(client, base, "/war", auth).await {
+            Ok((status, json)) => {
+                polls += 1;
+                last_war = json;
+                if polls == 1 || polls.is_multiple_of(12) {
+                    log.line(format!(
+                        "GET /war {status} tick={} towns={} webhook={}",
+                        last_war.get("tick").unwrap_or(&Value::Null),
+                        last_war
+                            .get("towns")
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len),
+                        last_war.get("webhook").unwrap_or(&Value::Null)
+                    ));
+                }
+            }
+            Err(err) => log.line(format!("GET /war failed: {err}")),
+        }
+        if tokio::time::Instant::now() >= next_action {
+            let herald = format!("Herald minute {}.", start.elapsed().as_secs() / 60 + 1);
+            let _ = post_counted(
+                client,
+                base,
+                "/chat",
+                auth,
+                &json!({ "name": "Herald", "message": herald }),
+                &mut counts,
+                log,
+            )
+            .await;
+            let attack = json!({
+                "kingdom": "raven",
+                "town": "0,0",
+                "size": args.size,
+                "defenders": args.defenders,
+            });
+            let attack_status =
+                post_counted(client, base, "/attacks", auth, &attack, &mut counts, log).await;
+            if attack_status == 404 {
+                let _ = post_counted(
+                    client,
+                    base,
+                    "/raids",
+                    auth,
+                    &json!({
+                        "town": "0,0",
+                        "size": args.size,
+                        "defenders": args.defenders,
+                        "side": "raven",
+                    }),
+                    &mut counts,
+                    log,
+                )
+                .await;
+            }
+            let adv_town = soak_adventure_town(&last_war);
+            let adv_status = post_counted(
+                client,
+                base,
+                "/adventures",
+                auth,
+                &json!({ "kind": "bandit_raid", "town": adv_town, "size": 8 }),
+                &mut counts,
+                log,
+            )
+            .await;
+            if adv_status == 404 && !capital_raid_active(&last_war) {
+                let _ = post_counted(
+                    client,
+                    base,
+                    "/raids",
+                    auth,
+                    &json!({
+                        "town": adv_town,
+                        "size": 8,
+                        "defenders": 0,
+                        "side": "pillager",
+                    }),
+                    &mut counts,
+                    log,
+                )
+                .await;
+            }
+            next_action += Duration::from_secs(60);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let hook_json = if let Some(state) = hook {
+        let by_event = state.by_event.lock().await.clone();
+        json!({
+            "delivered": state.received.load(Ordering::Relaxed),
+            "rejected": state.rejected.load(Ordering::Relaxed),
+            "by_event": by_event,
+        })
+    } else {
+        json!({ "delivered": 0, "rejected": 0, "by_event": {} })
+    };
+    let webhook = last_war.get("webhook").cloned().unwrap_or(json!({}));
+    json!({
+        "polls": polls,
+        "capital_raid_active": capital_raid_active(&last_war),
+        "webhook_server": webhook,
+        "webhook_received": hook_json,
+        "actions": {
+            "attacks": counts.attacks.json(),
+            "chat": counts.chat.json(),
+            "adventures": counts.adventures.json(),
+            "army": counts.army.json(),
+            "raids": counts.raids.json(),
+            "accepted": counts.attacks.accepted
+                + counts.chat.accepted
+                + counts.adventures.accepted
+                + counts.army.accepted
+                + counts.raids.accepted,
+            "rate_limited": counts.attacks.rate_limited
+                + counts.chat.rate_limited
+                + counts.adventures.rate_limited
+                + counts.army.rate_limited
+                + counts.raids.rate_limited,
+        },
+    })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = match parse_args() {
@@ -261,6 +577,9 @@ async fn main() -> ExitCode {
                 secret: args.secret.clone(),
                 ok: AtomicBool::new(false),
                 body: Mutex::new(None),
+                received: AtomicU64::new(0),
+                rejected: AtomicU64::new(0),
+                by_event: Mutex::new(HashMap::new()),
             });
             let listener = match tokio::net::TcpListener::bind(&listen).await {
                 Ok(l) => l,
@@ -288,6 +607,19 @@ async fn main() -> ExitCode {
             None
         }
     };
+
+    if args.soak_seconds > 0 {
+        let summary = soak_loop(&client, &base, &auth, &args, hook_state, &mut log).await;
+        log.line(format!("soak summary {summary}"));
+        log.flush();
+        if let Some(path) = &args.log {
+            let json_path = path.with_extension("summary.json");
+            if let Ok(text) = serde_json::to_string_pretty(&summary) {
+                let _ = fs::write(json_path, text);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
 
     for path in [
         "/war",

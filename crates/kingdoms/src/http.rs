@@ -816,7 +816,32 @@ async fn post_adventure(
     if !(army::MIN_ARMY..=MAX_ADVENTURE).contains(&size) {
         return bad_request("size must be 1..=24 for an adventure");
     }
+    if capital_siege_active() {
+        return (
+            StatusCode::CONFLICT,
+            "capital siege in progress; adventure deferred",
+        )
+            .into_response();
+    }
+    if town_is_capital(&body.town) {
+        return (StatusCode::CONFLICT, "adventures cannot target the capital").into_response();
+    }
     launch_raid(&body.town, size, 0, RaidSide::Pillager)
+}
+
+fn town_is_capital(town: &str) -> bool {
+    let t = town.trim();
+    if t == "0,0" || t == "0:0" {
+        return true;
+    }
+    director::parse_town_id(t).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0)
+}
+
+fn capital_siege_active() -> bool {
+    director::war_front().towns.iter().any(|t| {
+        t.raid_active
+            && director::parse_town_id(&t.id).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0)
+    })
 }
 
 fn launch_raid(town: &str, size: u16, defenders: u16, side: RaidSide) -> Response {
@@ -989,6 +1014,19 @@ fn war_json() -> Value {
         }).collect::<Vec<_>>(),
         "fronts": front.fronts,
         "heroes": director::all_heroes().iter().map(hero_json).collect::<Vec<_>>(),
+        "webhook": webhook_json(),
+    })
+}
+
+fn webhook_json() -> Value {
+    let s = webhook::stats();
+    json!({
+        "enqueued": s.enqueued,
+        "dropped": s.dropped,
+        "sent": s.sent,
+        "failed": s.failed,
+        "retried": s.retried,
+        "queue_cap": WEBHOOK_QUEUE_CAP,
     })
 }
 
@@ -1145,13 +1183,7 @@ fn director_state() -> Value {
         },
         "troops": { "defenders": defenders, "raiders": raiders },
         "war_clock": !external_director_connected(),
-        "webhook": {
-            "enqueued": webhook::stats().enqueued,
-            "dropped": webhook::stats().dropped,
-            "sent": webhook::stats().sent,
-            "failed": webhook::stats().failed,
-            "queue_cap": WEBHOOK_QUEUE_CAP,
-        },
+        "webhook": webhook_json(),
         "army": army_json(),
     })
 }
@@ -1445,6 +1477,9 @@ mod tests {
         assert!(v.get("clock").is_some());
         assert!(v.get("towns").is_some());
         assert!(v.get("heroes").is_some());
+        assert!(v.get("webhook").is_some());
+        assert!(v["webhook"].get("dropped").is_some());
+        assert!(v["webhook"].get("retried").is_some());
     }
 
     #[test]
@@ -1536,6 +1571,8 @@ mod tests {
         assert!(war_json.get("towns").is_some());
         assert!(war_json.get("clock").is_some());
         assert!(war_json.get("heroes").is_some());
+        assert_eq!(war_json["webhook"]["dropped"], 0);
+        assert_eq!(war_json["webhook"]["retried"], 0);
 
         let (status, state_json) =
             response_json(get_state(State(state.clone()), bearer_headers(&token)).await).await;
@@ -1716,9 +1753,9 @@ mod tests {
         );
 
         let adventure = post_adventure(
-            State(state),
+            State(state.clone()),
             bearer_headers(&token),
-            Bytes::from_static(br#"{"kind":"bandit_raid","town":"0,0","size":8}"#),
+            Bytes::from_static(br#"{"kind":"bandit_raid","town":"1,0","size":8}"#),
         )
         .await;
         assert!(
@@ -1728,6 +1765,22 @@ mod tests {
             "POST /adventures should fail closed without a live world, got {}",
             adventure.status()
         );
+
+        let capital_adv = post_adventure(
+            State(state),
+            bearer_headers(&token),
+            Bytes::from_static(br#"{"kind":"bandit_raid","town":"0,0","size":8}"#),
+        )
+        .await;
+        assert_eq!(
+            capital_adv.status(),
+            StatusCode::CONFLICT,
+            "adventures must not target the capital"
+        );
+        assert!(town_is_capital("0,0"));
+        assert!(town_is_capital("20261025:0:0"));
+        assert!(!town_is_capital("1,0"));
+        assert!(!town_is_capital("20261025:1:0"));
     }
 
     #[tokio::test]
