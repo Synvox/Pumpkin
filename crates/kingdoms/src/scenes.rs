@@ -988,30 +988,34 @@ fn place_bandit_war_camp(
         yard.max_z - 4,
     );
     paint_staked_palisade(occ, camp);
+    for z in camp.min_z..=camp.max_z {
+        for x in camp.min_x..=camp.max_x {
+            if camp.on_edge(x, z) && occ.kind(x, z) == CellKind::Green {
+                occ.set(x, z, CellKind::Palisade, true);
+            }
+        }
+    }
     paint_palisade_gate(occ, camp, gate_dir);
     let (cx, cz) = camp.center();
-    let fire_a = Rect::new(cx - 2, cz - 2, cx + 2, cz + 2);
-    occ.fill(fire_a, CellKind::CampCourt, true);
-    let fire_b = match gate_dir {
-        Dir::North | Dir::South => Rect::new(cx + 6, cz - 1, cx + 8, cz + 1),
-        Dir::East | Dir::West => Rect::new(cx - 1, cz + 6, cx + 1, cz + 8),
-    };
-    if camp.contains(fire_b.min_x, fire_b.min_z) && camp.contains(fire_b.max_x, fire_b.max_z) {
-        occ.fill(fire_b, CellKind::CampCourt, true);
-    }
-    let platform = war_camp_platform(grid, camp, fire_a);
+    let fire = Rect::new(cx - 2, cz - 2, cx + 2, cz + 2);
+    occ.fill(fire, CellKind::CampCourt, true);
+    let platform = war_camp_platform(grid, camp, fire);
     if camp.contains(platform.min_x, platform.min_z)
         && camp.contains(platform.max_x, platform.max_z)
-        && !platform.intersects(fire_a)
+        && !platform.intersects(fire)
     {
         occ.fill(platform, CellKind::WatchPost, true);
     }
-    let tents = war_camp_tents(camp, gate_dir, fire_a, platform);
+    paint_lookout_firing_step(occ, camp, platform);
+    let tents = war_camp_tents(camp, gate_dir, fire, platform);
     for (i, tent) in tents.iter().enumerate() {
         if !camp.contains(tent.min_x, tent.min_z) || !camp.contains(tent.max_x, tent.max_z) {
             continue;
         }
-        if tent.intersects(fire_a) || tent.intersects(platform) {
+        if tent.intersects(fire) || tent.intersects(platform) {
+            continue;
+        }
+        if !rect_all_kind(occ, *tent, CellKind::Green) {
             continue;
         }
         occ.fill(
@@ -1026,28 +1030,43 @@ fn place_bandit_war_camp(
     }
     let (gx, gz) = palisade_gate_center(camp, gate_dir);
     let wagon = match gate_dir {
-        Dir::North => Rect::new(gx - 1, gz + 3, gx + 1, gz + 4),
-        Dir::South => Rect::new(gx - 1, gz - 4, gx + 1, gz - 3),
-        Dir::East => Rect::new(gx - 4, gz - 1, gx - 3, gz + 1),
-        Dir::West => Rect::new(gx + 3, gz - 1, gx + 4, gz + 1),
+        Dir::North => Rect::new(gx - 1, gz + 2, gx + 2, gz + 4),
+        Dir::South => Rect::new(gx - 1, gz - 4, gx + 2, gz - 2),
+        Dir::East => Rect::new(gx - 4, gz - 1, gx - 2, gz + 2),
+        Dir::West => Rect::new(gx + 2, gz - 1, gx + 4, gz + 2),
     };
-    if camp.contains(wagon.min_x, wagon.min_z) && camp.contains(wagon.max_x, wagon.max_z) {
-        let free = (wagon.min_x..=wagon.max_x)
-            .all(|wx| (wagon.min_z..=wagon.max_z).all(|wz| occ.kind(wx, wz) == CellKind::Green));
-        if free {
-            occ.fill(wagon, CellKind::Wagon, true);
-        }
-    }
+    try_fill_green(occ, camp, wagon, CellKind::Wagon);
     let loot = match gate_dir {
-        Dir::North => Rect::new(gx + 2, gz + 3, gx + 3, gz + 4),
-        Dir::South => Rect::new(gx + 2, gz - 4, gx + 3, gz - 3),
-        Dir::East => Rect::new(gx - 4, gz + 2, gx - 3, gz + 3),
-        Dir::West => Rect::new(gx + 3, gz + 2, gx + 4, gz + 3),
+        Dir::North => Rect::new(gx + 3, gz + 2, gx + 5, gz + 4),
+        Dir::South => Rect::new(gx + 3, gz - 4, gx + 5, gz - 2),
+        Dir::East => Rect::new(gx - 4, gz + 3, gx - 2, gz + 5),
+        Dir::West => Rect::new(gx + 2, gz + 3, gx + 4, gz + 5),
     };
-    if camp.contains(loot.min_x, loot.min_z) && occ.kind(loot.min_x, loot.min_z) == CellKind::Green
-    {
-        occ.fill(loot, CellKind::LootPile, true);
-    }
+    try_fill_green(occ, camp, loot, CellKind::LootPile);
+    let racks = match gate_dir {
+        Dir::North | Dir::South => Rect::new(camp.min_x + 8, cz - 1, camp.min_x + 8, cz + 2),
+        Dir::East | Dir::West => Rect::new(cx - 1, camp.min_z + 8, cx + 2, camp.min_z + 8),
+    };
+    try_fill_green(occ, camp, racks, CellKind::Pillory);
+    let hides = match gate_dir {
+        Dir::North | Dir::South => Rect::new(camp.max_x - 8, cz - 1, camp.max_x - 8, cz + 3),
+        Dir::East | Dir::West => Rect::new(cx - 1, camp.max_z - 8, cx + 3, camp.max_z - 8),
+    };
+    try_fill_green(occ, camp, hides, CellKind::Gallows);
+    let butcher = Rect::new(cx - 5, cz - 1, cx - 4, cz);
+    try_fill_green(occ, camp, butcher, CellKind::Shrine);
+    try_fill_green(
+        occ,
+        camp,
+        Rect::new(cx + 4, cz - 5, cx + 4, cz - 5),
+        CellKind::CampCourt,
+    );
+    try_fill_green(
+        occ,
+        camp,
+        Rect::new(cx - 5, cz + 4, cx - 5, cz + 4),
+        CellKind::CampCourt,
+    );
     paint_forest_track(occ, yard, camp, gate_dir);
     scenes.push(Scene {
         kind: SceneKind::BanditWarCamp,
@@ -1088,30 +1107,119 @@ fn war_camp_platform(grid: &HeightGrid, camp: Rect, fire: Rect) -> Rect {
         .unwrap_or(pads[0])
 }
 
-fn war_camp_tents(camp: Rect, gate: Dir, fire: Rect, platform: Rect) -> [Rect; 6] {
-    let back = gate.opposite();
-    let (bx, bz) = match back {
-        Dir::North => (camp.min_x + 4, camp.min_z + 3),
-        Dir::South => (camp.min_x + 4, camp.max_z - 6),
-        Dir::West => (camp.min_x + 3, camp.min_z + 4),
-        Dir::East => (camp.max_x - 6, camp.min_z + 4),
+fn war_camp_tents(camp: Rect, gate: Dir, fire: Rect, platform: Rect) -> Vec<Rect> {
+    // Two side lanes plus a pair at the back wall, open court in the middle.
+    let (left_x, right_x, start_z, along_z) = match gate {
+        Dir::North | Dir::South => (camp.min_x + 3, camp.max_x - 6, camp.min_z + 4, true),
+        Dir::East | Dir::West => (camp.min_z + 3, camp.max_z - 6, camp.min_x + 4, false),
     };
-    let along_x = matches!(back, Dir::North | Dir::South);
-    let mut tents = [Rect::new(0, 0, 0, 0); 6];
-    for (i, tent) in tents.iter_mut().enumerate() {
-        let row = i32::from(i >= 3);
-        let col = (i % 3) as i32;
-        let (x0, z0) = if along_x {
-            (bx + col * 7, bz + row * 6)
-        } else {
-            (bx + row * 6, bz + col * 7)
-        };
-        *tent = Rect::new(x0, z0, x0 + 3, z0 + 3);
-        if tent.intersects(fire) || tent.intersects(platform) {
-            *tent = Rect::new(x0 + 5, z0 + 5, x0 + 8, z0 + 8);
+    let mut tents = Vec::with_capacity(8);
+    for lane in 0..2 {
+        let edge = if lane == 0 { left_x } else { right_x };
+        for col in 0..3 {
+            let along = start_z + col * 8;
+            let mut tent = if along_z {
+                Rect::new(edge, along, edge + 3, along + 3)
+            } else {
+                Rect::new(along, edge, along + 3, edge + 3)
+            };
+            if tent.intersects(fire) || tent.intersects(platform) {
+                let along = along + 4;
+                tent = if along_z {
+                    Rect::new(edge, along, edge + 3, along + 3)
+                } else {
+                    Rect::new(along, edge, along + 3, edge + 3)
+                };
+            }
+            tents.push(tent);
         }
     }
+    let back = match gate {
+        Dir::North => [
+            Rect::new(
+                camp.min_x + 10,
+                camp.max_z - 6,
+                camp.min_x + 13,
+                camp.max_z - 3,
+            ),
+            Rect::new(
+                camp.max_x - 13,
+                camp.max_z - 6,
+                camp.max_x - 10,
+                camp.max_z - 3,
+            ),
+        ],
+        Dir::South => [
+            Rect::new(
+                camp.min_x + 10,
+                camp.min_z + 3,
+                camp.min_x + 13,
+                camp.min_z + 6,
+            ),
+            Rect::new(
+                camp.max_x - 13,
+                camp.min_z + 3,
+                camp.max_x - 10,
+                camp.min_z + 6,
+            ),
+        ],
+        Dir::West => [
+            Rect::new(
+                camp.max_x - 6,
+                camp.min_z + 10,
+                camp.max_x - 3,
+                camp.min_z + 13,
+            ),
+            Rect::new(
+                camp.max_x - 6,
+                camp.max_z - 13,
+                camp.max_x - 3,
+                camp.max_z - 10,
+            ),
+        ],
+        Dir::East => [
+            Rect::new(
+                camp.min_x + 3,
+                camp.min_z + 10,
+                camp.min_x + 6,
+                camp.min_z + 13,
+            ),
+            Rect::new(
+                camp.min_x + 3,
+                camp.max_z - 13,
+                camp.min_x + 6,
+                camp.max_z - 10,
+            ),
+        ],
+    };
+    tents.extend(back);
     tents
+}
+
+fn paint_lookout_firing_step(occ: &mut Occupancy, camp: Rect, platform: Rect) {
+    let inner = camp.deflate(1);
+    let near = platform.inflate(3);
+    for z in inner.min_z..=inner.max_z {
+        for x in inner.min_x..=inner.max_x {
+            if inner.on_edge(x, z) && near.contains(x, z) && occ.kind(x, z) == CellKind::Green {
+                occ.set(x, z, CellKind::PalisadeWalk, true);
+            }
+        }
+    }
+}
+
+fn rect_all_kind(occ: &Occupancy, rect: Rect, kind: CellKind) -> bool {
+    (rect.min_z..=rect.max_z).all(|z| (rect.min_x..=rect.max_x).all(|x| occ.kind(x, z) == kind))
+}
+
+fn try_fill_green(occ: &mut Occupancy, camp: Rect, rect: Rect, kind: CellKind) {
+    if !camp.contains(rect.min_x, rect.min_z) || !camp.contains(rect.max_x, rect.max_z) {
+        return;
+    }
+    if !rect_all_kind(occ, rect, CellKind::Green) {
+        return;
+    }
+    occ.fill(rect, kind, true);
 }
 
 fn palisade_gate_center(camp: Rect, face: Dir) -> (i32, i32) {
@@ -18786,8 +18894,8 @@ mod tests {
             origin.z + 360,
             8,
             80,
-            18,
-            6,
+            40,
+            80,
         );
         let plan = build_plan(20_261_025, origin, grid, PaletteKind::Oak);
         let camp = plan

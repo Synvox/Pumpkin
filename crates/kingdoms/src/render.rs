@@ -674,33 +674,20 @@ pub fn write_round40_renders(
     'gate: for z in scene.rect.min_z..=scene.rect.max_z {
         for x in scene.rect.min_x..=scene.rect.max_x {
             if plan.occ.kind(x, z) == CellKind::PalisadeGate {
-                gate = (x, z);
+                gate = crate::stamp::blob_of(plan, x, z, CellKind::PalisadeGate).center();
                 break 'gate;
             }
         }
     }
-    write_eye_level_road(
-        plan,
-        volume,
-        out_dir,
-        &format!("{stem}-eye-level"),
-        gate.0,
-        gate.1,
-        "Bandit war camp · eye-level at the crude gate",
+    let (tx, tz, look) = war_camp_track_eye(plan, scene.rect, gate, 4);
+    save(
+        &out_dir.join(format!("{stem}-eye-level.png")),
+        &render_eye_level(plan, volume, tx, tz, look),
     )?;
-    let look = (gate.0 - gx, gate.1 - gz);
-    let look = if look.0 == 0 && look.1 == 0 {
-        (0.0, -0.08, 1.0)
-    } else {
-        (
-            f64::from(-look.0).signum(),
-            -0.08,
-            f64::from(-look.1).signum(),
-        )
-    };
+    let (near_x, near_z, near_look) = war_camp_track_eye(plan, scene.rect, gate, 3);
     save(
         &out_dir.join(format!("{stem}-gate-eye.png")),
-        &render_eye_level(plan, volume, gate.0, gate.1, look),
+        &render_eye_level(plan, volume, near_x, near_z, near_look),
     )?;
     if let Some(tent) = largest_blob_in(plan, scene.rect, CellKind::WarTent)
         .or_else(|| largest_blob_in(plan, scene.rect, CellKind::Tent))
@@ -730,7 +717,47 @@ pub fn write_round40_renders(
             ),
         )?;
     }
+    if let Some(fire) = largest_blob_in(plan, scene.rect, CellKind::CampCourt) {
+        let floor = plan.heights.height(fire.center().0, fire.center().1);
+        save(
+            &out_dir.join(format!("{stem}-fire-cutaway.png")),
+            &render_room(
+                volume,
+                fire.inflate(2),
+                floor,
+                floor + 8,
+                "Bandit war camp · fire ring",
+            ),
+        )?;
+    }
     Ok(())
+}
+
+fn war_camp_track_eye(
+    plan: &TownPlan,
+    bounds: Rect,
+    gate: (i32, i32),
+    back: i32,
+) -> (i32, i32, (f64, f64, f64)) {
+    let blob = crate::stamp::blob_of(plan, gate.0, gate.1, CellKind::PalisadeGate);
+    let (cx, cz) = bounds.center();
+    let (dx, dz) = if blob.width() >= blob.depth() {
+        (0, (gate.1 - cz).signum())
+    } else {
+        ((gate.0 - cx).signum(), 0)
+    };
+    let (dx, dz) = if dx == 0 && dz == 0 { (0, 1) } else { (dx, dz) };
+    let mut track = (gate.0 + dx, gate.1 + dz);
+    for step in 1..=back.max(1) {
+        let x = gate.0 + dx * step;
+        let z = gate.1 + dz * step;
+        if plan.occ.kind(x, z).is_road_surface()
+            || matches!(plan.occ.kind(x, z), CellKind::Green | CellKind::Empty)
+        {
+            track = (x, z);
+        }
+    }
+    (track.0, track.1, (-f64::from(dx), -0.08, -f64::from(dz)))
 }
 
 fn largest_blob_in(plan: &TownPlan, bounds: Rect, kind: CellKind) -> Option<Rect> {

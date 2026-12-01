@@ -39,7 +39,7 @@ const HINTERLAND_PAD: i32 = 160;
 
 /// Disk snapshot format. Bump when plan or scene layout changes so files
 /// written by older code are not reused.
-pub const PLAN_CACHE_VERSION: u32 = 38;
+pub const PLAN_CACHE_VERSION: u32 = 39;
 
 #[derive(Serialize, Deserialize)]
 struct PlanCacheFile {
@@ -4491,7 +4491,7 @@ mod tests {
 
     #[test]
     fn stale_plan_cache_version_is_ignored() {
-        assert_eq!(PLAN_CACHE_VERSION, 38);
+        assert_eq!(PLAN_CACHE_VERSION, 39);
         let dir = std::env::temp_dir().join(format!(
             "kingdoms-plans-test-{}-{}",
             std::process::id(),
@@ -4529,8 +4529,8 @@ mod tests {
 
     /// Occupancy fingerprint of `build_plan(20_261_025, cell 0, Oak slope)`.
     /// When plan output changes, bump [`PLAN_CACHE_VERSION`] (and this pair).
-    const PLAN_LAYOUT_VERSION: u32 = 38;
-    const PLAN_LAYOUT_HASH: u64 = 0xc19f_cf55_ee13_ee88;
+    const PLAN_LAYOUT_VERSION: u32 = 39;
+    const PLAN_LAYOUT_HASH: u64 = 0xeb7f_235e_ef21_b970;
 
     #[test]
     fn plan_cache_version_tracks_layout() {
