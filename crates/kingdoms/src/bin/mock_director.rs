@@ -459,7 +459,7 @@ async fn soak_loop(
                 log,
             )
             .await;
-            if adv_status == 404 {
+            if adv_status == 404 || !capital_raid_active(&last_war) {
                 let _ = post_counted(
                     client,
                     base,
@@ -467,9 +467,9 @@ async fn soak_loop(
                     auth,
                     &json!({
                         "town": "0,0",
-                        "size": 8,
-                        "defenders": 0,
-                        "side": "alder",
+                        "size": args.size,
+                        "defenders": args.defenders,
+                        "side": "pillager",
                     }),
                     &mut counts,
                     log,
