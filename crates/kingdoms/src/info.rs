@@ -346,6 +346,7 @@ fn collect_spawns(plan: &TownPlan) -> Vec<SpawnPoint> {
             SceneKind::Watchtower
             | SceneKind::HermitTower
             | SceneKind::BanditHideout
+            | SceneKind::BanditWarCamp
             | SceneKind::CastleRuin
             | SceneKind::RuinedCastle
             | SceneKind::TollBridge => {

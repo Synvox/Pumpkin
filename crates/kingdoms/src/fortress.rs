@@ -636,6 +636,9 @@ fn find_mountain_fortress_site(
                     if landmark_hits(scenes, rect.inflate(SETTLEMENT_GAP)) {
                         continue;
                     }
+                    if crate::scenes::near_river_corridor(grid, rect) {
+                        continue;
+                    }
                     if crate::scenes::mill_sail_keepout(lots, rect) {
                         continue;
                     }
@@ -776,6 +779,10 @@ fn landmark_hits(scenes: &[Scene], rect: Rect) -> bool {
                 | SceneKind::Monastery
                 | SceneKind::Manor
                 | SceneKind::Harbour
+                | SceneKind::Riverside
+                | SceneKind::TollBridge
+                | SceneKind::MillHamlet
+                | SceneKind::BanditWarCamp
                 | SceneKind::MountainFortress
                 | SceneKind::RuinedCastle
                 | SceneKind::PillagerStronghold

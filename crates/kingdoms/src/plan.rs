@@ -39,7 +39,7 @@ const HINTERLAND_PAD: i32 = 160;
 
 /// Disk snapshot format. Bump when plan or scene layout changes so files
 /// written by older code are not reused.
-pub const PLAN_CACHE_VERSION: u32 = 37;
+pub const PLAN_CACHE_VERSION: u32 = 39;
 
 #[derive(Serialize, Deserialize)]
 struct PlanCacheFile {
@@ -873,6 +873,7 @@ pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: Palette
     smooth_road_stairs(&mut occ, &grid);
     crate::scenes::paint_farm_paddocks(&mut occ);
     prune_stray_field_walls(&mut occ);
+    crate::scenes::evict_mill_disc_lots(&mut occ, &mut lots, &scenes);
     paint_wind_sails(&mut occ, &lots);
     break_steep_road_steps(&mut occ, &grid);
     prune_dangling_roads(&mut occ, &gates, &scenes, &mut roads);
@@ -2164,6 +2165,7 @@ fn paint_poi_roads(
         SceneKind::PilgrimChapel,
         SceneKind::CathedralCity,
         SceneKind::MountainFortress,
+        SceneKind::BanditWarCamp,
     ];
     for scene in scenes.iter().filter(|scene| kinds.contains(&scene.kind)) {
         let (cx, cz) = scene.rect.center();
@@ -2911,6 +2913,7 @@ fn poi_needs_road(kind: SceneKind) -> bool {
             | SceneKind::Hamlet
             | SceneKind::CathedralCity
             | SceneKind::MountainFortress
+            | SceneKind::BanditWarCamp
     )
 }
 
@@ -4488,7 +4491,7 @@ mod tests {
 
     #[test]
     fn stale_plan_cache_version_is_ignored() {
-        assert_eq!(PLAN_CACHE_VERSION, 37);
+        assert_eq!(PLAN_CACHE_VERSION, 39);
         let dir = std::env::temp_dir().join(format!(
             "kingdoms-plans-test-{}-{}",
             std::process::id(),
@@ -4526,8 +4529,8 @@ mod tests {
 
     /// Occupancy fingerprint of `build_plan(20_261_025, cell 0, Oak slope)`.
     /// When plan output changes, bump [`PLAN_CACHE_VERSION`] (and this pair).
-    const PLAN_LAYOUT_VERSION: u32 = 37;
-    const PLAN_LAYOUT_HASH: u64 = 0xd4cb_764c_2f5c_a770;
+    const PLAN_LAYOUT_VERSION: u32 = 39;
+    const PLAN_LAYOUT_HASH: u64 = 0xeb7f_235e_ef21_b970;
 
     #[test]
     fn plan_cache_version_tracks_layout() {
