@@ -273,27 +273,6 @@ fn capital_raid_active(war: &Value) -> bool {
         })
 }
 
-fn soak_adventure_town(war: &Value) -> String {
-    war.get("towns")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find_map(|t| {
-            let id = t.get("id")?.as_str()?;
-            if town_id_is_capital(id) {
-                return None;
-            }
-            if t.get("raid_active")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            Some(id.to_owned())
-        })
-        .unwrap_or_else(|| "1,0".to_owned())
-}
-
 #[derive(Default)]
 struct ActionCounts {
     accepted: u64,
@@ -442,8 +421,11 @@ async fn soak_loop(
                 log,
             )
             .await;
+            // Post every minute without starting a new front: alder already
+            // holds the capital, so /attacks 409s, and adventures refuse 0,0.
+            // The war clock can still resolve the default siege.
             let attack = json!({
-                "kingdom": "raven",
+                "kingdom": "alder",
                 "town": "0,0",
                 "size": args.size,
                 "defenders": args.defenders,
@@ -460,35 +442,34 @@ async fn soak_loop(
                         "town": "0,0",
                         "size": args.size,
                         "defenders": args.defenders,
-                        "side": "raven",
+                        "side": "alder",
                     }),
                     &mut counts,
                     log,
                 )
                 .await;
             }
-            let adv_town = soak_adventure_town(&last_war);
             let adv_status = post_counted(
                 client,
                 base,
                 "/adventures",
                 auth,
-                &json!({ "kind": "bandit_raid", "town": adv_town, "size": 8 }),
+                &json!({ "kind": "bandit_raid", "town": "0,0", "size": 8 }),
                 &mut counts,
                 log,
             )
             .await;
-            if adv_status == 404 && !capital_raid_active(&last_war) {
+            if adv_status == 404 {
                 let _ = post_counted(
                     client,
                     base,
                     "/raids",
                     auth,
                     &json!({
-                        "town": adv_town,
+                        "town": "0,0",
                         "size": 8,
                         "defenders": 0,
-                        "side": "pillager",
+                        "side": "alder",
                     }),
                     &mut counts,
                     log,
