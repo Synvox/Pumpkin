@@ -273,9 +273,8 @@ fn capital_raid_active(war: &Value) -> bool {
         })
 }
 
-/// War clock's first capital front is raven-on-alder (mode 1). Alder already
-/// owns 0,0 so alder `/attacks` 409s; a pillager `/raids` fallback kept a
-/// packed 200 on the ladder/sapper fight with `occupy_hold` at 0.
+/// POST `/attacks` as the kingdom that does not own the capital. 409s while
+/// the soak's pillager `/raids` is already running on 0,0.
 fn soak_attack_kingdom(war: &Value) -> &'static str {
     let owner = war
         .get("towns")
@@ -444,9 +443,26 @@ async fn soak_loop(
                 log,
             )
             .await;
-            // Match the war-clock capital front: raven (or alder if raven
-            // already holds). Do not fall back to a pillager /raids; that
-            // parked a packed 200 on ladders and never occupied the plate.
+            // Pillager `/raids` is the soak war that occupies (refill + plate).
+            // Raven `/attacks` on 0,0 would steal that front and bleed out.
+            // Still POST /attacks every minute: 409 once the raid is running.
+            if !capital_raid_active(&last_war) {
+                let _ = post_counted(
+                    client,
+                    base,
+                    "/raids",
+                    auth,
+                    &json!({
+                        "town": "0,0",
+                        "size": args.size,
+                        "defenders": args.defenders,
+                        "side": "pillager",
+                    }),
+                    &mut counts,
+                    log,
+                )
+                .await;
+            }
             let attack = json!({
                 "kingdom": soak_attack_kingdom(&last_war),
                 "town": "0,0",

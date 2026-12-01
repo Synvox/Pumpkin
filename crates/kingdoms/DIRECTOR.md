@@ -97,7 +97,7 @@ cargo run -p pumpkin-kingdoms --bin kingdoms-mock-director -- \
   --base http://127.0.0.1:8742 --token "$TOKEN" --town 0,0 --listen 127.0.0.1:8743
 ```
 
-Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks). `/attacks` uses raven against an alder capital (the war-clock first front). It does not fall back to a pillager `/raids` on 0,0.
+Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks). The capital war is one pillager `/raids` (the soak that occupies). `/attacks` still posts every minute and 409s while that raid is running, so it cannot steal the front.
 
 ```bash
 kingdoms-mock-director --soak-seconds 720 --base http://127.0.0.1:8742 \
