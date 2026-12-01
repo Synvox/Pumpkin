@@ -380,6 +380,7 @@ fn poi_needs_road(kind: SceneKind) -> bool {
             | SceneKind::PilgrimChapel
             | SceneKind::CathedralCity
             | SceneKind::MountainFortress
+            | SceneKind::BanditWarCamp
     )
 }
 
@@ -686,7 +687,7 @@ mod tests {
             "too few road tiles {}",
             report.road_tiles
         );
-        assert_eq!(PLAN_CACHE_VERSION, 37);
+        assert_eq!(PLAN_CACHE_VERSION, 38);
     }
 
     #[test]

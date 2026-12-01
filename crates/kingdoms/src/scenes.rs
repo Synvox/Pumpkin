@@ -94,6 +94,8 @@ pub enum SceneKind {
     RuinedAbbey,
     /// Palisade camp tucked in a carved ravine.
     BanditHideout,
+    /// Palisaded war camp in woods or a ravine, distinct from the hideout.
+    BanditWarCamp,
     /// Lone round tower on a crag.
     HermitTower,
     /// Ring of standing stones on a green.
@@ -172,6 +174,7 @@ impl SceneKind {
             Self::Extramural => "Extramural suburb",
             Self::RuinedAbbey => "Ruined abbey",
             Self::BanditHideout => "Bandit hideout",
+            Self::BanditWarCamp => "Bandit war camp",
             Self::HermitTower => "Hermit's tower",
             Self::StoneCircle => "Stone circle",
             Self::Gallows => "Crossroads gallows",
@@ -434,7 +437,72 @@ pub fn place_scenes(
         &mut scenes,
     );
     protect_war_scenes(occ, &scenes, town, lots);
+    evict_mill_disc_lots(occ, lots, &scenes);
+    paint_wind_sails(occ, lots);
     scenes
+}
+
+pub(crate) fn evict_mill_disc_lots(occ: &mut Occupancy, lots: &mut Vec<Lot>, scenes: &[Scene]) {
+    let clip: Vec<Lot> = lots
+        .iter()
+        .filter(|lot| lot.kind == BuildingKind::Windmill)
+        .filter(|lot| {
+            let (cx, cz) = lot.rect.center();
+            mill_crop_keepout(scenes, cx, cz)
+        })
+        .cloned()
+        .collect();
+    for mill in clip {
+        clear_sail_disc(occ, mill.rect.center());
+        evict_lots_from(occ, lots, mill.rect);
+    }
+    let mills: Vec<Lot> = lots
+        .iter()
+        .filter(|lot| lot.kind == BuildingKind::Windmill)
+        .cloned()
+        .collect();
+    if mills.is_empty() {
+        return;
+    }
+    let hits: Vec<Rect> = lots
+        .iter()
+        .filter(|lot| lot.kind != BuildingKind::Windmill && rect_hits_mill_sail(&mills, lot.rect))
+        .map(|lot| lot.rect)
+        .collect();
+    for rect in hits {
+        evict_lots_from(occ, lots, rect);
+    }
+}
+
+fn clear_sail_disc(occ: &mut Occupancy, (cx, cz): (i32, i32)) {
+    for dz in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
+        for dx in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
+            if !mill_sail_covers(dx, dz) {
+                continue;
+            }
+            let x = cx + dx;
+            let z = cz + dz;
+            if occ.kind(x, z) == CellKind::WindSail {
+                occ.set(x, z, CellKind::Green, true);
+            }
+        }
+    }
+}
+
+fn evict_mills_hitting_rect(occ: &mut Occupancy, lots: &mut Vec<Lot>, rect: Rect) {
+    let clip: Vec<Lot> = lots
+        .iter()
+        .filter(|lot| lot.kind == BuildingKind::Windmill)
+        .filter(|lot| {
+            let (cx, cz) = lot.rect.center();
+            mill_disc_hits_rect(cx, cz, rect)
+        })
+        .cloned()
+        .collect();
+    for mill in clip {
+        clear_sail_disc(occ, mill.rect.center());
+        evict_lots_from(occ, lots, mill.rect);
+    }
 }
 
 /// Vineyard terraces and leftover crop fills must not eat the stronghold or
@@ -531,6 +599,18 @@ fn place_wayside_pois(
     place_stone_circle(occ, grid, search, town, keep_out, rng, scenes);
     place_crossroads_gallows(occ, grid, search, town, keep_out, rng, scenes);
     place_beacon_chain(occ, grid, search, town, keep_out, rng, scenes);
+    // Own salt so the camp search does not shuffle mill/harbour/inn sites.
+    let mut war_rng = TownRng::salted(seed, 40, 1);
+    place_bandit_war_camp(
+        occ,
+        grid,
+        search,
+        town,
+        keep_out,
+        lots,
+        &mut war_rng,
+        scenes,
+    );
 }
 
 fn place_ruined_abbey(
@@ -825,6 +905,251 @@ fn place_bandit_hideout(
     });
 }
 
+fn place_bandit_war_camp(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    search: Rect,
+    town: Rect,
+    keep_out: Rect,
+    lots: &[Lot],
+    rng: &mut TownRng,
+    scenes: &mut Vec<Scene>,
+) {
+    if scenes
+        .iter()
+        .any(|scene| scene.kind == SceneKind::BanditWarCamp)
+    {
+        return;
+    }
+    let mut blocked = keep_out.inflate(8);
+    let mut yard = None;
+    for &(w, d) in &[(48, 40), (44, 36), (40, 32), (36, 28)] {
+        for _ in 0..8 {
+            let candidate = find_inland_site(occ, grid, search, town, blocked, w, d, false, rng)
+                .or_else(|| find_site(occ, grid, search, town, blocked, w, d, false, rng));
+            let Some(candidate) = candidate else {
+                break;
+            };
+            if landmark_blocked(scenes, candidate.inflate(MIN_SETTLEMENT_GAP))
+                || near_settlement(occ, candidate, MIN_SETTLEMENT_GAP)
+                || windmill_hits(lots, candidate)
+            {
+                blocked = union_scene_rect(blocked, candidate.inflate(4));
+                continue;
+            }
+            yard = Some(candidate);
+            break;
+        }
+        if yard.is_some() {
+            break;
+        }
+    }
+    let Some(yard) = yard else {
+        return;
+    };
+    occ.fill(yard, CellKind::Green, true);
+    let gate_dir = facing_town(yard, town);
+    let far = gate_dir.opposite();
+    // Shallow ravine on the far side so the camp sits in woods or a cut.
+    match far {
+        Dir::East => {
+            for z in yard.min_z + 2..yard.max_z - 1 {
+                for x in (yard.max_x - 2)..yard.max_x {
+                    occ.set(x, z, CellKind::SiegeTrench, true);
+                }
+            }
+        }
+        Dir::West => {
+            for z in yard.min_z + 2..yard.max_z - 1 {
+                for x in yard.min_x + 1..=yard.min_x + 2 {
+                    occ.set(x, z, CellKind::SiegeTrench, true);
+                }
+            }
+        }
+        Dir::South => {
+            for x in yard.min_x + 2..yard.max_x - 1 {
+                for z in (yard.max_z - 2)..yard.max_z {
+                    occ.set(x, z, CellKind::SiegeTrench, true);
+                }
+            }
+        }
+        Dir::North => {
+            for x in yard.min_x + 2..yard.max_x - 1 {
+                for z in yard.min_z + 1..=yard.min_z + 2 {
+                    occ.set(x, z, CellKind::SiegeTrench, true);
+                }
+            }
+        }
+    }
+    let camp = Rect::new(
+        yard.min_x + 4,
+        yard.min_z + 4,
+        yard.max_x - 4,
+        yard.max_z - 4,
+    );
+    paint_staked_palisade(occ, camp);
+    paint_palisade_gate(occ, camp, gate_dir);
+    let (cx, cz) = camp.center();
+    let fire_a = Rect::new(cx - 2, cz - 2, cx + 2, cz + 2);
+    occ.fill(fire_a, CellKind::CampCourt, true);
+    let fire_b = match gate_dir {
+        Dir::North | Dir::South => Rect::new(cx + 6, cz - 1, cx + 8, cz + 1),
+        Dir::East | Dir::West => Rect::new(cx - 1, cz + 6, cx + 1, cz + 8),
+    };
+    if camp.contains(fire_b.min_x, fire_b.min_z) && camp.contains(fire_b.max_x, fire_b.max_z) {
+        occ.fill(fire_b, CellKind::CampCourt, true);
+    }
+    let platform = war_camp_platform(grid, camp, fire_a);
+    if camp.contains(platform.min_x, platform.min_z)
+        && camp.contains(platform.max_x, platform.max_z)
+        && !platform.intersects(fire_a)
+    {
+        occ.fill(platform, CellKind::WatchPost, true);
+    }
+    let tents = war_camp_tents(camp, gate_dir, fire_a, platform);
+    for (i, tent) in tents.iter().enumerate() {
+        if !camp.contains(tent.min_x, tent.min_z) || !camp.contains(tent.max_x, tent.max_z) {
+            continue;
+        }
+        if tent.intersects(fire_a) || tent.intersects(platform) {
+            continue;
+        }
+        occ.fill(
+            *tent,
+            if i == 0 {
+                CellKind::WarTent
+            } else {
+                CellKind::Tent
+            },
+            true,
+        );
+    }
+    let (gx, gz) = palisade_gate_center(camp, gate_dir);
+    let wagon = match gate_dir {
+        Dir::North => Rect::new(gx - 1, gz + 3, gx + 1, gz + 4),
+        Dir::South => Rect::new(gx - 1, gz - 4, gx + 1, gz - 3),
+        Dir::East => Rect::new(gx - 4, gz - 1, gx - 3, gz + 1),
+        Dir::West => Rect::new(gx + 3, gz - 1, gx + 4, gz + 1),
+    };
+    if camp.contains(wagon.min_x, wagon.min_z) && camp.contains(wagon.max_x, wagon.max_z) {
+        let free = (wagon.min_x..=wagon.max_x)
+            .all(|wx| (wagon.min_z..=wagon.max_z).all(|wz| occ.kind(wx, wz) == CellKind::Green));
+        if free {
+            occ.fill(wagon, CellKind::Wagon, true);
+        }
+    }
+    let loot = match gate_dir {
+        Dir::North => Rect::new(gx + 2, gz + 3, gx + 3, gz + 4),
+        Dir::South => Rect::new(gx + 2, gz - 4, gx + 3, gz - 3),
+        Dir::East => Rect::new(gx - 4, gz + 2, gx - 3, gz + 3),
+        Dir::West => Rect::new(gx + 3, gz + 2, gx + 4, gz + 3),
+    };
+    if camp.contains(loot.min_x, loot.min_z) && occ.kind(loot.min_x, loot.min_z) == CellKind::Green
+    {
+        occ.fill(loot, CellKind::LootPile, true);
+    }
+    paint_forest_track(occ, yard, camp, gate_dir);
+    scenes.push(Scene {
+        kind: SceneKind::BanditWarCamp,
+        rect: yard,
+    });
+}
+
+fn war_camp_platform(grid: &HeightGrid, camp: Rect, fire: Rect) -> Rect {
+    let pads = [
+        Rect::new(
+            camp.min_x + 3,
+            camp.min_z + 3,
+            camp.min_x + 7,
+            camp.min_z + 7,
+        ),
+        Rect::new(
+            camp.max_x - 7,
+            camp.min_z + 3,
+            camp.max_x - 3,
+            camp.min_z + 7,
+        ),
+        Rect::new(
+            camp.min_x + 3,
+            camp.max_z - 7,
+            camp.min_x + 7,
+            camp.max_z - 3,
+        ),
+        Rect::new(
+            camp.max_x - 7,
+            camp.max_z - 7,
+            camp.max_x - 3,
+            camp.max_z - 3,
+        ),
+    ];
+    pads.into_iter()
+        .filter(|pad| !pad.intersects(fire))
+        .max_by_key(|pad| grid.mean(pad.min_x, pad.min_z, pad.max_x, pad.max_z))
+        .unwrap_or(pads[0])
+}
+
+fn war_camp_tents(camp: Rect, gate: Dir, fire: Rect, platform: Rect) -> [Rect; 6] {
+    let back = gate.opposite();
+    let (bx, bz) = match back {
+        Dir::North => (camp.min_x + 4, camp.min_z + 3),
+        Dir::South => (camp.min_x + 4, camp.max_z - 6),
+        Dir::West => (camp.min_x + 3, camp.min_z + 4),
+        Dir::East => (camp.max_x - 6, camp.min_z + 4),
+    };
+    let along_x = matches!(back, Dir::North | Dir::South);
+    let mut tents = [Rect::new(0, 0, 0, 0); 6];
+    for (i, tent) in tents.iter_mut().enumerate() {
+        let row = i32::from(i >= 3);
+        let col = (i % 3) as i32;
+        let (x0, z0) = if along_x {
+            (bx + col * 7, bz + row * 6)
+        } else {
+            (bx + row * 6, bz + col * 7)
+        };
+        *tent = Rect::new(x0, z0, x0 + 3, z0 + 3);
+        if tent.intersects(fire) || tent.intersects(platform) {
+            *tent = Rect::new(x0 + 5, z0 + 5, x0 + 8, z0 + 8);
+        }
+    }
+    tents
+}
+
+fn palisade_gate_center(camp: Rect, face: Dir) -> (i32, i32) {
+    let (cx, cz) = camp.center();
+    match face {
+        Dir::North => (cx, camp.min_z),
+        Dir::South => (cx, camp.max_z),
+        Dir::East => (camp.max_x, cz),
+        Dir::West => (camp.min_x, cz),
+    }
+}
+
+fn paint_forest_track(occ: &mut Occupancy, yard: Rect, camp: Rect, gate: Dir) {
+    let (mut x, mut z) = palisade_gate_center(camp, gate);
+    let step = (gate.dx(), gate.dz());
+    for _ in 0..48 {
+        x += step.0;
+        z += step.1;
+        if !yard.contains(x, z) {
+            break;
+        }
+        if matches!(
+            occ.kind(x, z),
+            CellKind::Green | CellKind::Empty | CellKind::PalisadeGate
+        ) {
+            occ.set(x, z, CellKind::Road, true);
+        }
+        let side = (gate.dz(), -gate.dx());
+        for sign in [1, -1] {
+            let sx = x + side.0 * sign;
+            let sz = z + side.1 * sign;
+            if yard.contains(sx, sz) && occ.kind(sx, sz) == CellKind::Green {
+                occ.set(sx, sz, CellKind::Road, true);
+            }
+        }
+    }
+}
+
 fn place_coaching_inn_scene(
     occ: &mut Occupancy,
     grid: &HeightGrid,
@@ -845,7 +1170,13 @@ fn place_coaching_inn_scene(
             let Some(candidate) = candidate else {
                 break;
             };
-            if landmark_blocked(scenes, candidate) || windmill_hits(lots, candidate) {
+            if landmark_blocked(scenes, candidate)
+                || windmill_hits(lots, candidate)
+                || scenes.iter().any(|scene| {
+                    scene.kind == SceneKind::MountainFortress
+                        && scene.rect.inflate(MIN_SETTLEMENT_GAP).intersects(candidate)
+                })
+            {
                 blocked = union_scene_rect(blocked, candidate.inflate(2));
                 continue;
             }
@@ -2019,7 +2350,13 @@ fn toll_site_blocked(scenes: &[Scene], rect: Rect) -> bool {
                 | SceneKind::Gorge
                 | SceneKind::Harbour
                 | SceneKind::Cathedral
+                | SceneKind::CathedralCity
+                | SceneKind::Riverside
+                | SceneKind::MillHamlet
                 | SceneKind::MountainFortress
+                | SceneKind::Vineyard
+                | SceneKind::Manor
+                | SceneKind::HuntingLodge
         ) {
             return false;
         }
@@ -2474,6 +2811,11 @@ pub fn paint_harbour_town(
         max_x = max_x.max(x);
         max_z = max_z.max(z);
     }
+    evict_mills_hitting_rect(
+        occ,
+        lots,
+        Rect::new(min_x, min_z, max_x, max_z).inflate(MILL_SAIL_RADIUS + 8),
+    );
     paint_inner_sea_quay(occ, grid, lots, town, scenes);
     paint_shoreline_quay(occ, grid, lots, search, &docks, scenes);
     paint_harbour_quay(occ, grid, lots, search, &docks, scenes);
@@ -3418,6 +3760,12 @@ fn quay_claimable_at(occ: &Occupancy, scenes: &[Scene], x: i32, z: i32) -> bool 
 }
 
 fn claim_quay_cell(occ: &mut Occupancy, lots: &mut Vec<Lot>, x: i32, z: i32) {
+    if lots.iter().any(|lot| {
+        lot.rect.contains(x, z)
+            && matches!(lot.kind, BuildingKind::Watchtower | BuildingKind::Watermill)
+    }) {
+        return;
+    }
     if occ.kind(x, z) == CellKind::Building {
         evict_lots_from(occ, lots, Rect::new(x, z, x, z));
     }
@@ -3884,7 +4232,7 @@ fn paint_harbour_cranes(
     let mut cranes = 0;
     let mut crane_at: Vec<(i32, i32)> = Vec::new();
     for &(x, z) in &quay {
-        if cranes >= 3 {
+        if cranes >= 4 {
             break;
         }
         if crane_at
@@ -3983,10 +4331,10 @@ fn paint_harbour_cranes(
             cranes += 1;
         }
     }
-    if cranes < 3 && !quay.is_empty() {
+    if cranes < 4 && !quay.is_empty() {
         let picks = [0, quay.len() / 2, quay.len() - 1];
         for &idx in &picks {
-            if cranes >= 3 {
+            if cranes >= 4 {
                 break;
             }
             let (x, z) = quay[idx];
@@ -4849,7 +5197,8 @@ fn place_riverside(
     scenes: &mut Vec<Scene>,
 ) {
     let mut rng = TownRng::salted(seed, 0x5135_51DE, origin_salt(search));
-    let Some(yard) = find_riverside_site(occ, grid, search, town, keep_out, &mut rng) else {
+    let Some(yard) = find_riverside_site(occ, grid, search, town, keep_out, scenes, &mut rng)
+    else {
         return;
     };
     for z in yard.min_z..=yard.max_z {
@@ -5917,6 +6266,9 @@ fn landmark_blocked(scenes: &[Scene], rect: Rect) -> bool {
                 | SceneKind::Caravanserai
                 | SceneKind::RuinedAbbey
                 | SceneKind::CastleRuin
+                | SceneKind::BanditHideout
+                | SceneKind::BanditWarCamp
+                | SceneKind::Riverside
                 | SceneKind::TollBridge
                 | SceneKind::CharcoalCamp
                 | SceneKind::RoadsideInn
@@ -7477,6 +7829,13 @@ fn riverside_reclaim(kind: CellKind) -> bool {
             | CellKind::Hedge
             | CellKind::FieldWall
             | CellKind::Eave
+            | CellKind::Road
+            | CellKind::RoadStairN
+            | CellKind::RoadStairS
+            | CellKind::RoadStairE
+            | CellKind::RoadStairW
+            | CellKind::Bridge
+            | CellKind::Plaza
     )
 }
 
@@ -7485,14 +7844,22 @@ fn riverside_yard_free(occ: &Occupancy, rect: Rect) -> bool {
     {
         return false;
     }
+    let mut ok = 0;
+    let mut n = 0;
     for z in rect.min_z..=rect.max_z {
         for x in rect.min_x..=rect.max_x {
-            if !riverside_reclaim(occ.kind(x, z)) {
-                return false;
+            n += 1;
+            if riverside_reclaim(occ.kind(x, z)) {
+                ok += 1;
             }
         }
     }
-    true
+    n > 0 && ok * 4 >= n * 3
+}
+
+/// Hinterland river banks that mill, riverside and toll scenes need.
+pub(crate) fn near_river_corridor(grid: &HeightGrid, rect: Rect) -> bool {
+    toll_crossing(grid, rect.inflate(12)).is_some()
 }
 
 fn origin_salt(search: Rect) -> u64 {
@@ -7526,6 +7893,7 @@ fn find_riverside_site(
     search: Rect,
     town: Rect,
     keep_out: Rect,
+    scenes: &[Scene],
     rng: &mut TownRng,
 ) -> Option<Rect> {
     let w = 36;
@@ -7539,6 +7907,9 @@ fn find_riverside_site(
             let rect = Rect::new(x, z, x + w - 1, z + d - 1);
             x += 12;
             if town.inflate(8).intersects(rect) || keep_out.intersects(rect) {
+                continue;
+            }
+            if landmark_blocked(scenes, rect) {
                 continue;
             }
             if !riverside_yard_free(occ, rect) {
@@ -9793,7 +10164,7 @@ fn mill_disc_blocked(
 ) -> bool {
     for dz in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
         for dx in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
-            if dx * dx + dz * dz > MILL_SAIL_RADIUS * MILL_SAIL_RADIUS {
+            if !mill_sail_covers(dx, dz) {
                 continue;
             }
             let x = cx + dx;
@@ -9857,7 +10228,24 @@ fn mill_crop_keepout(scenes: &[Scene], cx: i32, cz: i32) -> bool {
                 | SceneKind::CathedralCity
                 | SceneKind::MountainFortress
                 | SceneKind::Mine
-        ) && mill_disc_hits_rect(cx, cz, scene.rect.inflate(WAR_SCENE_CROP))
+                | SceneKind::BanditWarCamp
+                | SceneKind::BanditHideout
+                | SceneKind::TollBridge
+                | SceneKind::Riverside
+                | SceneKind::MillHamlet
+        ) && mill_disc_hits_rect(
+            cx,
+            cz,
+            scene.rect.inflate(match scene.kind {
+                SceneKind::PillagerStronghold
+                | SceneKind::RuinedCastle
+                | SceneKind::Quarry
+                | SceneKind::TollBridge
+                | SceneKind::Riverside
+                | SceneKind::MillHamlet => WAR_SCENE_CROP + MILL_SAIL_RADIUS,
+                _ => WAR_SCENE_CROP,
+            }),
+        )
     })
 }
 
@@ -9871,15 +10259,25 @@ fn windmill_hits(lots: &[Lot], rect: Rect) -> bool {
     })
 }
 
+fn mill_sail_covers(dx: i32, dz: i32) -> bool {
+    let ax = dx.abs();
+    let az = dz.abs();
+    ax * ax + az * az <= MILL_SAIL_RADIUS * MILL_SAIL_RADIUS
+        || (ax == az && ax <= MILL_BLADE_LEN)
+        || ((ax - az).abs() == 1 && ax.max(az) <= MILL_BLADE_LEN)
+}
+
 fn mill_disc_hits_rect(cx: i32, cz: i32, rect: Rect) -> bool {
-    let nx = cx.clamp(rect.min_x, rect.max_x);
-    let nz = cz.clamp(rect.min_z, rect.max_z);
-    let dx = nx - cx;
-    let dz = nz - cz;
-    dx * dx + dz * dz <= MILL_SAIL_RADIUS * MILL_SAIL_RADIUS
-        || mill_blade_tips(cx, cz)
-            .iter()
-            .any(|&(tx, tz)| rect.contains(tx, tz))
+    for dz in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
+        for dx in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
+            if mill_sail_covers(dx, dz) && rect.contains(cx + dx, cz + dz) {
+                return true;
+            }
+        }
+    }
+    mill_blade_tips(cx, cz)
+        .iter()
+        .any(|&(tx, tz)| rect.contains(tx, tz))
 }
 
 fn mill_keepout(kind: CellKind, lot: u16, skip: Option<u16>) -> bool {
@@ -9948,6 +10346,7 @@ fn mill_keepout(kind: CellKind, lot: u16, skip: Option<u16>) -> bool {
             | CellKind::FortressArmoury
             | CellKind::FortressBarbican
             | CellKind::WatchPost
+            | CellKind::Cage
             | CellKind::Ford
             | CellKind::Weir
             | CellKind::CutStone
@@ -9963,7 +10362,7 @@ fn mill_keepout(kind: CellKind, lot: u16, skip: Option<u16>) -> bool {
 fn reserve_sail_disc(occ: &mut Occupancy, cx: i32, cz: i32, mill: Rect) {
     for dz in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
         for dx in -MILL_SAIL_RADIUS..=MILL_SAIL_RADIUS {
-            if dx * dx + dz * dz > MILL_SAIL_RADIUS * MILL_SAIL_RADIUS {
+            if !mill_sail_covers(dx, dz) {
                 continue;
             }
             let x = cx + dx;
@@ -10004,15 +10403,7 @@ pub(crate) fn rect_hits_mill_sail(lots: &[Lot], rect: Rect) -> bool {
             return false;
         }
         let (cx, cz) = lot.rect.center();
-        let pad = rect.inflate(1);
-        let nearest_x = pad.min_x.max(cx.min(pad.max_x));
-        let nearest_z = pad.min_z.max(cz.min(pad.max_z));
-        let dx = nearest_x - cx;
-        let dz = nearest_z - cz;
-        dx * dx + dz * dz <= MILL_SAIL_RADIUS * MILL_SAIL_RADIUS
-            || mill_blade_tips(cx, cz)
-                .iter()
-                .any(|&(tx, tz)| pad.contains(tx, tz))
+        mill_disc_hits_rect(cx, cz, rect)
     })
 }
 
@@ -10182,6 +10573,7 @@ fn place_cathedral_city(
         inner,
         cat_yard,
         facing_town(yard, town),
+        palette,
     );
     paint_cathedral_city_streets(
         occ,
@@ -10243,6 +10635,9 @@ fn find_cathedral_city_site(
                         continue;
                     }
                     if near_settlement(occ, rect, MIN_SETTLEMENT_GAP) {
+                        continue;
+                    }
+                    if near_river_corridor(grid, rect) {
                         continue;
                     }
                     if near_gothic(occ, rect) {
@@ -10494,6 +10889,7 @@ fn paint_cathedral_city_lots(
     inner: Rect,
     cat: Rect,
     gate_dir: Dir,
+    palette: PaletteKind,
 ) {
     let (hw, hd) = BuildingKind::TownHall.size();
     let market = cathedral_city_market_rect(inner, cat);
@@ -10553,13 +10949,29 @@ fn paint_cathedral_city_lots(
             }
         }
     }
-    let house_kinds = [
-        BuildingKind::Townhouse,
-        BuildingKind::Timber,
-        BuildingKind::Cottage,
-        BuildingKind::Tavern,
-        BuildingKind::Blacksmith,
-    ];
+    let house_kinds: &[BuildingKind] = match palette {
+        PaletteKind::Sandstone => &[
+            BuildingKind::Townhouse,
+            BuildingKind::Cottage,
+            BuildingKind::Tavern,
+            BuildingKind::Blacksmith,
+            BuildingKind::Townhouse,
+        ],
+        PaletteKind::Spruce => &[
+            BuildingKind::Longhouse,
+            BuildingKind::Timber,
+            BuildingKind::Cottage,
+            BuildingKind::Tavern,
+            BuildingKind::Blacksmith,
+        ],
+        PaletteKind::Oak => &[
+            BuildingKind::Townhouse,
+            BuildingKind::Timber,
+            BuildingKind::Cottage,
+            BuildingKind::Tavern,
+            BuildingKind::Blacksmith,
+        ],
+    };
     let mut z = inner.min_z + 2;
     let mut i = 0u16;
     while z + 9 < inner.max_z - 2 {
@@ -12117,6 +12529,9 @@ pub(crate) fn force_lot(
     } else if !grid.rect_is_buildable(rect) {
         return None;
     }
+    if kind != BuildingKind::Windmill && rect_hits_mill_sail(lots, rect) {
+        return None;
+    }
     for z in rect.min_z..=rect.max_z {
         for x in rect.min_x..=rect.max_x {
             let kind = occ.kind(x, z);
@@ -12701,6 +13116,8 @@ mod tests {
                 | SceneKind::Frontier
                 | SceneKind::Gorge
                 | SceneKind::Caravanserai
+                | SceneKind::BanditWarCamp
+                | SceneKind::Riverside
         )
     }
 
@@ -18355,5 +18772,142 @@ mod tests {
             "seed 7 fortress switchback: {}",
             walk.render()
         );
+    }
+
+    #[test]
+    fn round40_bandit_war_camp() {
+        use pumpkin_data::Block;
+
+        let origin = town_in_cell(20_261_025, 0, 0);
+        let grid = HeightGrid::synthetic_slope(
+            origin.x - 360,
+            origin.z - 360,
+            origin.x + 360,
+            origin.z + 360,
+            8,
+            80,
+            18,
+            6,
+        );
+        let plan = build_plan(20_261_025, origin, grid, PaletteKind::Oak);
+        let camp = plan
+            .scenes
+            .iter()
+            .find(|scene| scene.kind == SceneKind::BanditWarCamp)
+            .unwrap_or_else(|| {
+                panic!(
+                    "bandit war camp missing in {:?}",
+                    plan.scenes.iter().map(|s| s.kind).collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            plan.scenes
+                .iter()
+                .any(|scene| scene.kind == SceneKind::BanditHideout),
+            "war camp is extra to the hideout"
+        );
+        assert!(
+            camp.rect.width() >= 28 && camp.rect.depth() >= 24,
+            "war camp yard {}x{}",
+            camp.rect.width(),
+            camp.rect.depth()
+        );
+        let mut palisade = 0;
+        let mut gate = 0;
+        let mut tents = 0;
+        let mut look = 0;
+        let mut wagon = 0;
+        let mut loot = 0;
+        let mut fire = 0;
+        let mut road = 0;
+        let mut trench = 0;
+        for z in camp.rect.min_z..=camp.rect.max_z {
+            for x in camp.rect.min_x..=camp.rect.max_x {
+                match plan.occ.kind(x, z) {
+                    CellKind::Palisade | CellKind::PalisadeWalk => palisade += 1,
+                    CellKind::PalisadeGate => gate += 1,
+                    CellKind::Tent | CellKind::WarTent => tents += 1,
+                    CellKind::WatchPost => look += 1,
+                    CellKind::Wagon => wagon += 1,
+                    CellKind::LootPile => loot += 1,
+                    CellKind::CampCourt => fire += 1,
+                    CellKind::Road
+                    | CellKind::RoadStairN
+                    | CellKind::RoadStairS
+                    | CellKind::RoadStairE
+                    | CellKind::RoadStairW => road += 1,
+                    CellKind::SiegeTrench => trench += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(palisade >= 40, "staked palisade {palisade}");
+        assert!(gate >= 2, "crude gate {gate}");
+        assert!(tents >= 12, "enclosed tents {tents}");
+        assert!(look >= 9, "lookout platform {look}");
+        assert!(wagon >= 2, "stolen-goods cart {wagon}");
+        assert!(loot >= 1, "loot pile {loot}");
+        assert!(fire >= 8, "campfires {fire}");
+        assert!(road >= 6, "forest track {road}");
+        assert!(trench >= 8, "ravine cut {trench}");
+        for scene in &plan.scenes {
+            if scene.kind == SceneKind::BanditWarCamp || !settlement_scene(scene.kind) {
+                continue;
+            }
+            assert!(
+                !camp.rect.inflate(MIN_SETTLEMENT_GAP).intersects(scene.rect),
+                "war camp spacing vs {} {:?}",
+                scene.kind.label(),
+                scene.rect
+            );
+        }
+        assert!(
+            poi_road_reaches_gate(&plan, SceneKind::BanditWarCamp),
+            "forest track should join a town gate"
+        );
+        let walk = crate::roads::check_plan_roads(&plan);
+        assert!(walk.local_ok(), "war camp roads: {}", walk.render());
+        let volume = crate::stamp::fill_volume(&plan);
+        let mut campfires = 0;
+        let mut chests = 0;
+        let mut wool = 0;
+        for z in camp.rect.min_z..=camp.rect.max_z {
+            for x in camp.rect.min_x..=camp.rect.max_x {
+                let ground = plan.heights.height(x, z);
+                for y in ground..=ground + 10 {
+                    let Some(state) = volume.get(x, y, z) else {
+                        continue;
+                    };
+                    let id = Block::from_state_id(state.id).id;
+                    if id == Block::CAMPFIRE.id {
+                        campfires += 1;
+                    }
+                    if id == Block::CHEST.id || id == Block::BARREL.id {
+                        chests += 1;
+                    }
+                    if id == Block::WHITE_WOOL.id
+                        || id == Block::GRAY_WOOL.id
+                        || id == Block::BLACK_WOOL.id
+                        || id == Block::RED_WOOL.id
+                    {
+                        wool += 1;
+                    }
+                }
+            }
+        }
+        assert!(campfires >= 1, "visible campfires {campfires}");
+        assert!(chests >= 2, "stolen chests/barrels {chests}");
+        assert!(wool >= 8, "enclosed tent canvas {wool}");
+        let info = TownInfo::from_plan(&plan);
+        assert!(
+            info.spawns
+                .iter()
+                .any(|s| s.role == SpawnRole::GuardPost && camp.rect.contains(s.x, s.z)),
+            "war camp guards visible to a joined client"
+        );
+        for dir in crate::render::round40_artifact_dirs() {
+            crate::render::write_round40_renders(&plan, &volume, &dir, "round40")
+                .expect("round40 renders");
+        }
     }
 }

@@ -494,6 +494,7 @@ pub fn check_floating_fragments(plan: &TownPlan, volume: &VolumeSink) -> Vec<Str
                 | SceneKind::PillagerStronghold
                 | SceneKind::RuinedCastle
                 | SceneKind::CathedralCity
+                | SceneKind::BanditWarCamp
         ) {
             continue;
         }

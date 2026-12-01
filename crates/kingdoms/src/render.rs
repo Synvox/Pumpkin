@@ -626,6 +626,135 @@ pub fn write_round39_renders(
     Ok(())
 }
 
+/// Directories that receive round-40 PNGs (repo, cloud, and the agent store).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn round40_artifact_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/opt/cursor/artifacts"),
+        std::path::PathBuf::from("/cursor/stores/self/artifacts"),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("artifacts"),
+    ];
+    dirs.retain(|dir| {
+        let _ = std::fs::create_dir_all(dir);
+        dir.is_dir()
+    });
+    dirs
+}
+
+/// Round 40 review set: bandit war camp aerial, eye-level and tent cutaway.
+pub fn write_round40_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let Some(scene) = plan
+        .scenes
+        .iter()
+        .find(|scene| scene.kind == SceneKind::BanditWarCamp)
+    else {
+        return Ok(());
+    };
+    let rect = scene.rect.inflate(8);
+    let title = "Bandit war camp · palisade, tents, lookout, stolen cart";
+    save(
+        &out_dir.join(format!("{stem}-aerial.png")),
+        &render_topdown_rect(plan, volume, rect),
+    )?;
+    save(
+        &out_dir.join(format!("{stem}-iso.png")),
+        &render_exterior_rot(volume, rect, 2, title, 0),
+    )?;
+    let (gx, gz) = scene.rect.center();
+    let mut gate = (gx, gz);
+    'gate: for z in scene.rect.min_z..=scene.rect.max_z {
+        for x in scene.rect.min_x..=scene.rect.max_x {
+            if plan.occ.kind(x, z) == CellKind::PalisadeGate {
+                gate = (x, z);
+                break 'gate;
+            }
+        }
+    }
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-eye-level"),
+        gate.0,
+        gate.1,
+        "Bandit war camp · eye-level at the crude gate",
+    )?;
+    let look = (gate.0 - gx, gate.1 - gz);
+    let look = if look.0 == 0 && look.1 == 0 {
+        (0.0, -0.08, 1.0)
+    } else {
+        (
+            f64::from(-look.0).signum(),
+            -0.08,
+            f64::from(-look.1).signum(),
+        )
+    };
+    save(
+        &out_dir.join(format!("{stem}-gate-eye.png")),
+        &render_eye_level(plan, volume, gate.0, gate.1, look),
+    )?;
+    if let Some(tent) = largest_blob_in(plan, scene.rect, CellKind::WarTent)
+        .or_else(|| largest_blob_in(plan, scene.rect, CellKind::Tent))
+    {
+        let floor = plan.heights.height(tent.center().0, tent.center().1);
+        save(
+            &out_dir.join(format!("{stem}-tent-cutaway.png")),
+            &render_room(
+                volume,
+                tent,
+                floor,
+                floor + 8,
+                "Bandit war camp · enclosed tent",
+            ),
+        )?;
+    }
+    if let Some(lookout) = largest_blob_in(plan, scene.rect, CellKind::WatchPost) {
+        let floor = plan.heights.height(lookout.center().0, lookout.center().1);
+        save(
+            &out_dir.join(format!("{stem}-lookout-cutaway.png")),
+            &render_room(
+                volume,
+                lookout,
+                floor,
+                floor + 12,
+                "Bandit war camp · lookout platform",
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn largest_blob_in(plan: &TownPlan, bounds: Rect, kind: CellKind) -> Option<Rect> {
+    let mut best: Option<Rect> = None;
+    let mut best_n = 0;
+    for z in bounds.min_z..=bounds.max_z {
+        for x in bounds.min_x..=bounds.max_x {
+            if plan.occ.kind(x, z) != kind {
+                continue;
+            }
+            if best.is_some_and(|rect| rect.contains(x, z)) {
+                continue;
+            }
+            let blob = crate::stamp::blob_of(plan, x, z, kind);
+            let n = blob.width() * blob.depth();
+            if n > best_n {
+                best_n = n;
+                best = Some(blob);
+            }
+        }
+    }
+    best
+}
+
 /// Complete house lots along a capital street, padded only for eaves so a
 /// neighbour is not sliced into a floating wall.
 fn town_street_cluster(plan: &TownPlan) -> Option<(Rect, Vec<u16>)> {
@@ -1094,6 +1223,7 @@ fn write_scene_renders(
             | SceneKind::RuinedAbbey
             | SceneKind::CastleRuin
             | SceneKind::BanditHideout
+            | SceneKind::BanditWarCamp
             | SceneKind::HermitTower
             | SceneKind::StoneCircle
             | SceneKind::Gallows
@@ -1293,6 +1423,7 @@ fn write_scene_renders(
         SceneKind::RuinedAbbey,
         SceneKind::CastleRuin,
         SceneKind::BanditHideout,
+        SceneKind::BanditWarCamp,
         SceneKind::HermitTower,
         SceneKind::StoneCircle,
         SceneKind::TollBridge,
@@ -1357,6 +1488,9 @@ fn write_scene_renders(
             SceneKind::RuinedAbbey => "Ruined abbey · Tintern nave, tracery, arcade, graves",
             SceneKind::CastleRuin => "Castle ruin · broken curtain and keep on a hill",
             SceneKind::BanditHideout => "Bandit hideout · spread camp, spit, wagon, lookouts",
+            SceneKind::BanditWarCamp => {
+                "Bandit war camp · palisade, tents, lookout platform, stolen cart"
+            }
             SceneKind::HermitTower => "Hermit's tower · balcony, chimney, garden",
             SceneKind::StoneCircle => "Stone circle · menhirs and fallen lintel",
             SceneKind::TollBridge => "Toll bridge · stone arch, gatehouse and tollhouse",

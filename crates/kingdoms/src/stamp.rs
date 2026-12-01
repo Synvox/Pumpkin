@@ -115,9 +115,12 @@ fn strip_feature_vegetation(
                     | crate::scenes::SceneKind::PillagerStronghold
             )
         });
-        let open_camp = plan
-            .scene_at(x, z)
-            .is_some_and(|scene| scene.kind == crate::scenes::SceneKind::BanditHideout);
+        let open_camp = plan.scene_at(x, z).is_some_and(|scene| {
+            matches!(
+                scene.kind,
+                crate::scenes::SceneKind::BanditHideout | crate::scenes::SceneKind::BanditWarCamp
+            )
+        });
         if !matches!(kind, CellKind::Green | CellKind::Orchard | CellKind::Ruin) {
             return;
         }
@@ -454,7 +457,9 @@ pub fn stamp_column(
             Some(crate::scenes::SceneKind::HermitTower) => {
                 place_hermit_tower(sink, plan, x, floor, ground, z, &palette);
             }
-            Some(crate::scenes::SceneKind::BanditHideout) => {
+            Some(
+                crate::scenes::SceneKind::BanditHideout | crate::scenes::SceneKind::BanditWarCamp,
+            ) => {
                 place_bandit_lookout(sink, plan, x, floor, ground, z, &palette);
             }
             Some(crate::scenes::SceneKind::PillagerStronghold) => {
@@ -768,7 +773,11 @@ pub fn stamp_column(
         }
         CellKind::SiegeTrench => {
             if plan.scenes.iter().any(|scene| {
-                scene.kind == crate::scenes::SceneKind::BanditHideout && scene.rect.contains(x, z)
+                matches!(
+                    scene.kind,
+                    crate::scenes::SceneKind::BanditHideout
+                        | crate::scenes::SceneKind::BanditWarCamp
+                ) && scene.rect.contains(x, z)
             }) {
                 place_bandit_ravine(sink, plan, x, ground, z, &palette);
             } else {
@@ -1479,10 +1488,20 @@ fn place_palisade(
         place_stronghold_palisade(sink, x, ground, z);
         return;
     }
-    let bandit = plan
-        .scene_at(x, z)
-        .is_some_and(|scene| scene.kind == crate::scenes::SceneKind::BanditHideout);
-    let top = if bandit { 3 } else { 5 };
+    let bandit = plan.scene_at(x, z).is_some_and(|scene| {
+        matches!(
+            scene.kind,
+            crate::scenes::SceneKind::BanditHideout | crate::scenes::SceneKind::BanditWarCamp
+        )
+    });
+    let war_camp = plan.has_scene(x, z, crate::scenes::SceneKind::BanditWarCamp);
+    let top = if war_camp {
+        4
+    } else if bandit {
+        3
+    } else {
+        5
+    };
     sink.put(x, ground, z, palette.cobble);
     for y in ground + 1..=ground + top {
         sink.put(x, y, z, Block::DARK_OAK_LOG.default_state);
@@ -1568,10 +1587,12 @@ fn place_camp_court(
     }
     sink.put(x, ground, z, palette.path);
     clear_above(sink, x, ground + 1, ground + 6, z);
-    if plan
-        .scene_at(x, z)
-        .is_some_and(|scene| scene.kind == crate::scenes::SceneKind::BanditHideout)
-    {
+    if plan.scene_at(x, z).is_some_and(|scene| {
+        matches!(
+            scene.kind,
+            crate::scenes::SceneKind::BanditHideout | crate::scenes::SceneKind::BanditWarCamp
+        )
+    }) {
         let blob = blob_of(plan, x, z, CellKind::CampCourt);
         let (cx, cz) = blob.center();
         let cheb = (x - cx).abs().max((z - cz).abs());
@@ -2384,13 +2405,17 @@ fn place_wagon(
         return;
     }
     sink.put(x, ground + 1, z, Block::OAK_TRAPDOOR.default_state);
+    if plan.has_scene(x, z, crate::scenes::SceneKind::BanditWarCamp) && (x + z) % 2 == 0 {
+        sink.put(x, ground + 2, z, Block::CHEST.default_state);
+        sink.put(x, ground + 3, z, Block::BARREL.default_state);
+    }
     if x == blob.min_x {
         sink.put(x, ground + 1, z, palette.fence);
         sink.put(x, ground + 2, z, palette.fence);
     }
 }
 
-fn blob_of(plan: &TownPlan, x: i32, z: i32, kind: CellKind) -> Rect {
+pub(crate) fn blob_of(plan: &TownPlan, x: i32, z: i32, kind: CellKind) -> Rect {
     let mut min_x = x;
     let mut max_x = x;
     let mut min_z = z;
@@ -2435,7 +2460,9 @@ fn place_ridge_tent(
     palette: &Palette,
     war: bool,
 ) {
-    if plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold) {
+    if plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold)
+        || plan.has_scene(x, z, crate::scenes::SceneKind::BanditWarCamp)
+    {
         place_enclosed_tent(sink, plan, x, ground, z, palette, war);
         return;
     }
@@ -2516,7 +2543,7 @@ fn place_cage(
         return;
     }
     if plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold) {
-        place_stronghold_dungeon(sink, rect, x, ground, z, palette);
+        place_stronghold_dungeon(sink, plan, rect, x, ground, z, palette);
         return;
     }
     if rect.is_corner(x, z) {
@@ -3540,6 +3567,7 @@ fn place_stronghold_palisade(sink: &mut impl BlockSink, x: i32, ground: i32, z: 
 
 fn place_stronghold_dungeon(
     sink: &mut impl BlockSink,
+    plan: &TownPlan,
     rect: Rect,
     x: i32,
     ground: i32,
@@ -3547,7 +3575,12 @@ fn place_stronghold_dungeon(
     palette: &Palette,
 ) {
     sink.put(x, ground, z, palette.cobble);
-    let eaves = ground + 5;
+    let mut eaves = ground + 5;
+    for zz in rect.min_z..=rect.max_z {
+        for xx in rect.min_x..=rect.max_x {
+            eaves = eaves.max(plan.heights.height(xx, zz) + 5);
+        }
+    }
     if rect.is_corner(x, z) {
         for y in ground + 1..=eaves {
             sink.put(x, y, z, Block::DARK_OAK_LOG.default_state);
@@ -3569,6 +3602,9 @@ fn place_stronghold_dungeon(
     if x == cx && z == cz {
         sink.put(x, ground + 1, z, Block::IRON_CHAIN.default_state);
         sink.put(x, eaves, z, Block::LANTERN.default_state);
+        for y in ground + 2..eaves {
+            sink.put(x, y, z, Block::IRON_CHAIN.default_state);
+        }
     } else if (x + z) % 2 == 0 {
         sink.put(x, ground + 1, z, Block::WHITE_BED.default_state);
     } else {
@@ -4167,7 +4203,8 @@ fn place_bandit_lookout(
             base = base.max(plan.heights.height(xx, zz) - 1);
         }
     }
-    let loft = base + 5;
+    let war = plan.has_scene(x, z, crate::scenes::SceneKind::BanditWarCamp);
+    let loft = base + if war { 7 } else { 5 };
     let post = rect.is_corner(x, z);
     sink.put(x, ground, z, palette.path);
     if post {
@@ -6395,9 +6432,7 @@ fn place_building(
         }
         _ => place_house(sink, plan, lot, x, floor, ground, z, palette),
     }
-    if !in_cathedral_city(plan, x, z) {
-        widen_piling(sink, plan, x, floor, ground, z, palette);
-    }
+    widen_piling(sink, plan, x, floor, ground, z, palette);
 }
 
 fn mill_house_floor(plan: &TownPlan, lot: &Lot) -> i32 {
@@ -8040,10 +8075,12 @@ fn place_green(
         place_charcoal_yard(sink, plan, x, ground, z, palette);
         return;
     }
-    if plan
-        .scene_at(x, z)
-        .is_some_and(|scene| scene.kind == crate::scenes::SceneKind::BanditHideout)
-    {
+    if plan.scene_at(x, z).is_some_and(|scene| {
+        matches!(
+            scene.kind,
+            crate::scenes::SceneKind::BanditHideout | crate::scenes::SceneKind::BanditWarCamp
+        )
+    }) {
         return;
     }
     if plan
@@ -10779,7 +10816,7 @@ impl VolumeSink {
             plan.bounds.min_z,
             plan.bounds.max_x,
             plan.bounds.max_z,
-            lo - 12,
+            lo.min(plan.heights.sea_level) - 12,
             hi + 48 + y_pad,
         )
     }
