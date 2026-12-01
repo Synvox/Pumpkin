@@ -1551,12 +1551,13 @@ async fn main() -> ExitCode {
     }
 
     let deadline = Instant::now() + Duration::from_secs(args.seconds);
+    let mut last_stand = Instant::now() - Duration::from_secs(2);
     loop {
         if Instant::now() >= deadline {
             println!("done");
             return ExitCode::SUCCESS;
         }
-        match timeout(Duration::from_millis(500), bot.reader.get_raw_packet()).await {
+        match timeout(Duration::from_millis(200), bot.reader.get_raw_packet()).await {
             Ok(Ok(pkt)) => {
                 if let Err(err) = bot.handle_play_packet(&pkt).await {
                     eprintln!("{err}");
@@ -1567,12 +1568,14 @@ async fn main() -> ExitCode {
                 eprintln!("disconnected: {err}");
                 return ExitCode::from(1);
             }
-            Err(_) => {
-                if let Err(err) = bot.move_to(stand).await {
-                    eprintln!("move failed: {err}");
-                    return ExitCode::from(1);
-                }
+            Err(_) => {}
+        }
+        if last_stand.elapsed() >= Duration::from_secs(2) {
+            if let Err(err) = bot.move_to(stand).await {
+                eprintln!("move failed: {err}");
+                return ExitCode::from(1);
             }
+            last_stand = Instant::now();
         }
     }
 }
