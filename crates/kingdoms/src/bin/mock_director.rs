@@ -273,6 +273,29 @@ fn capital_raid_active(war: &Value) -> bool {
         })
 }
 
+/// War clock's first capital front is raven-on-alder (mode 1). Alder already
+/// owns 0,0 so alder `/attacks` 409s; a pillager `/raids` fallback kept a
+/// packed 200 on the ladder/sapper fight with `occupy_hold` at 0.
+fn soak_attack_kingdom(war: &Value) -> &'static str {
+    let owner = war
+        .get("towns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|t| {
+            t.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(town_id_is_capital)
+        })
+        .and_then(|t| t.get("owner").and_then(Value::as_str))
+        .unwrap_or("alder");
+    if owner.eq_ignore_ascii_case("raven") {
+        "alder"
+    } else {
+        "raven"
+    }
+}
+
 #[derive(Default)]
 struct ActionCounts {
     accepted: u64,
@@ -421,17 +444,17 @@ async fn soak_loop(
                 log,
             )
             .await;
-            // Post every minute without starting a new front: alder already
-            // holds the capital, so /attacks 409s, and adventures refuse 0,0.
-            // The war clock can still resolve the default siege.
+            // Match the war-clock capital front: raven (or alder if raven
+            // already holds). Do not fall back to a pillager /raids; that
+            // parked a packed 200 on ladders and never occupied the plate.
             let attack = json!({
-                "kingdom": "alder",
+                "kingdom": soak_attack_kingdom(&last_war),
                 "town": "0,0",
                 "size": args.size,
                 "defenders": args.defenders,
             });
             let _ = post_counted(client, base, "/attacks", auth, &attack, &mut counts, log).await;
-            let adv_status = post_counted(
+            let _ = post_counted(
                 client,
                 base,
                 "/adventures",
@@ -441,23 +464,6 @@ async fn soak_loop(
                 log,
             )
             .await;
-            if adv_status == 404 || !capital_raid_active(&last_war) {
-                let _ = post_counted(
-                    client,
-                    base,
-                    "/raids",
-                    auth,
-                    &json!({
-                        "town": "0,0",
-                        "size": args.size,
-                        "defenders": args.defenders,
-                        "side": "pillager",
-                    }),
-                    &mut counts,
-                    log,
-                )
-                .await;
-            }
             next_action += Duration::from_secs(60);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -1,5 +1,6 @@
 //! Bounded outbound webhook. Enqueue is try-send only so a director tick
 //! never waits on HTTP, a full queue, or a lock held across `.await`.
+//! Encode and HMAC-SHA256 run on the worker, not Simulation-0.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -27,8 +28,7 @@ pub const BACKOFF_START: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug)]
 pub struct Job {
     pub name: String,
-    pub body: Vec<u8>,
-    pub sig: String,
+    pub payload: Value,
 }
 
 /// Try-send queue plus drop counter. The tick holds this; the worker owns `rx`.
@@ -47,11 +47,6 @@ pub struct WebhookStats {
     pub retried: u64,
 }
 
-struct WorkerCfg {
-    secret: String,
-}
-
-static WORKER: OnceLock<Mutex<Option<WorkerCfg>>> = OnceLock::new();
 static QUEUE: OnceLock<Mutex<Option<mpsc::Sender<Job>>>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static ENQUEUED: AtomicU64 = AtomicU64::new(0);
@@ -59,18 +54,8 @@ static SENT: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static RETRIED: AtomicU64 = AtomicU64::new(0);
 
-fn worker_slot() -> &'static Mutex<Option<WorkerCfg>> {
-    WORKER.get_or_init(|| Mutex::new(None))
-}
-
 fn queue_slot() -> &'static Mutex<Option<mpsc::Sender<Job>>> {
     QUEUE.get_or_init(|| Mutex::new(None))
-}
-
-fn lock_cfg() -> std::sync::MutexGuard<'static, Option<WorkerCfg>> {
-    worker_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn lock_tx() -> std::sync::MutexGuard<'static, Option<mpsc::Sender<Job>>> {
@@ -166,32 +151,15 @@ pub fn stats() -> WebhookStats {
 /// `spawn_if_enabled`; tests may call it again with a new URL.
 pub fn start_worker(url: String, secret: String) {
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    *lock_cfg() = Some(WorkerCfg { secret });
     *lock_tx() = Some(tx);
-    tokio::spawn(worker(url, rx));
+    tokio::spawn(worker(url, secret, rx));
 }
 
-/// Encode, sign, and try-send. Returns immediately; never `.await`s.
+/// Try-send a payload. Encode and HMAC happen on the worker, not the tick.
 pub fn enqueue_event(name: &str, payload: Value) {
-    let secret = {
-        let cfg = lock_cfg();
-        let Some(cfg) = cfg.as_ref() else {
-            return;
-        };
-        cfg.secret.clone()
-    };
-    let body = match serde_json::to_vec(&payload) {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(%err, "kingdoms webhook encode failed");
-            return;
-        }
-    };
-    let sig = signature_header(&secret, &body);
     enqueue_job(Job {
         name: name.to_owned(),
-        body,
-        sig,
+        payload,
     });
 }
 
@@ -221,7 +189,7 @@ pub fn install_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-async fn worker(url: String, mut rx: mpsc::Receiver<Job>) {
+async fn worker(url: String, secret: String, mut rx: mpsc::Receiver<Job>) {
     install_crypto();
     let client = match reqwest::Client::builder().timeout(TIMEOUT).build() {
         Ok(c) => c,
@@ -231,14 +199,22 @@ async fn worker(url: String, mut rx: mpsc::Receiver<Job>) {
         }
     };
     while let Some(job) = rx.recv().await {
+        let body = match serde_json::to_vec(&job.payload) {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(%err, event = job.name.as_str(), "kingdoms webhook encode failed");
+                continue;
+            }
+        };
+        let sig = signature_header(&secret, &body);
         let mut delay = BACKOFF_START;
         let mut ok = false;
         for attempt in 0..RETRIES {
             match client
                 .post(&url)
                 .header("content-type", "application/json")
-                .header(SIG_HEADER, &job.sig)
-                .body(job.body.clone())
+                .header(SIG_HEADER, &sig)
+                .body(body.clone())
                 .send()
                 .await
             {
@@ -314,8 +290,7 @@ mod tests {
         let (q, rx) = WebhookQueue::bounded(32);
         let job = Job {
             name: "town_captured".to_owned(),
-            body: vec![b'x'; 128],
-            sig: "sha256=00".to_owned(),
+            payload: serde_json::json!({ "event": "town_captured", "n": 1 }),
         };
         let start = Instant::now();
         let mut dropped = 0u32;
@@ -383,5 +358,41 @@ mod tests {
             "worker should retry 5xx until success, hits={}",
             hits.load(AtomicOrdering::SeqCst)
         );
+    }
+
+    /// Master's `emit` did `tokio::spawn` from Simulation-0 (`http.rs:937`)
+    /// and panicked with no reactor running once webhooks were on.
+    #[tokio::test]
+    async fn enqueue_from_simulation_thread_does_not_need_reactor() {
+        use axum::Router;
+        use axum::routing::post;
+
+        async fn sink() -> axum::http::StatusCode {
+            axum::http::StatusCode::OK
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, Router::new().route("/", post(sink))).await;
+        });
+        start_worker(format!("http://{addr}/"), "secret".to_owned());
+        let join = std::thread::Builder::new()
+            .name("Simulation-0".into())
+            .spawn(|| {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "simulation thread must not have a Tokio reactor"
+                );
+                enqueue_event(
+                    "raid_started",
+                    serde_json::json!({ "event": "raid_started", "tick": 1 }),
+                );
+            })
+            .expect("spawn simulation thread");
+        join.join()
+            .expect("tick enqueue panicked (tokio::spawn from Simulation-0)");
     }
 }

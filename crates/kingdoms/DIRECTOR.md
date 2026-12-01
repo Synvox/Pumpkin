@@ -51,7 +51,7 @@ Every field is validated. Unknown kingdom, empty chat, size outside `1..=400`, a
 
 `POST` JSON to `KINGDOMS_HTTP_WEBHOOK`. Header `X-Kingdoms-Signature: sha256=<hex>` is HMAC-SHA256 of the **raw body** with `KINGDOMS_HTTP_WEBHOOK_SECRET` (or the bearer token). Verify the bytes you received; do not re-encode.
 
-The server never waits on the webhook from the tick: events go on a bounded queue of 256 and a background worker retries 4 times with backoff (50 ms, 100 ms, 200 ms, 400 ms). A full queue drops the newest event and increments `webhook.dropped` on `GET /war` and `GET /state`. `retried` counts worker re-attempts after 5xx/429. 4xx other than 429 is not retried. Timeout is 2 s per attempt.
+The server never waits on the webhook from the tick: events go on a bounded queue of 256 (`try_send` of the JSON value). The worker encodes, HMAC-signs, and POSTs, then retries 4 times with backoff (50 ms, 100 ms, 200 ms, 400 ms). A full queue drops the newest event and increments `webhook.dropped` on `GET /war` and `GET /state`. `retried` counts worker re-attempts after 5xx/429. 4xx other than 429 is not retried. Timeout is 2 s per attempt. Signing on the tick used to `tokio::spawn` a client from Simulation-0 and panic when no reactor was running.
 
 Required events for a director loop:
 
@@ -97,7 +97,7 @@ cargo run -p pumpkin-kingdoms --bin kingdoms-mock-director -- \
   --base http://127.0.0.1:8742 --token "$TOKEN" --town 0,0 --listen 127.0.0.1:8743
 ```
 
-Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks):
+Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks). `/attacks` uses raven against an alder capital (the war-clock first front). It does not fall back to a pillager `/raids` on 0,0.
 
 ```bash
 kingdoms-mock-director --soak-seconds 720 --base http://127.0.0.1:8742 \
