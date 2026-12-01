@@ -1,9 +1,10 @@
 //! Optional authenticated HTTP director for an external game director.
 //!
-//! Off by default. Enable with `KINGDOMS_HTTP=1` and a bearer token of at
-//! least [`MIN_TOKEN_LEN`] characters in `KINGDOMS_HTTP_TOKEN`. Binds
-//! `127.0.0.1:8742` unless `KINGDOMS_HTTP_BIND` says otherwise. Outbound
-//! webhooks POST JSON with `X-Kingdoms-Signature`.
+//! Off by default. Binds when `KINGDOMS_HTTP_TOKEN` (or `KINGDOMS_DIRECTOR_TOKEN`)
+//! is set to at least [`MIN_TOKEN_LEN`] characters. `KINGDOMS_HTTP=1` still
+//! turns it on and then requires the same token. Listens on `127.0.0.1:8742`
+//! unless `KINGDOMS_HTTP_BIND` says otherwise. Outbound webhooks POST signed
+//! JSON through a bounded retry queue (`X-Kingdoms-Signature`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,23 +17,24 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use hmac::{Hmac, KeyInit, Mac};
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
+use crate::army;
 use crate::chat::{self, ShoutKind};
 use crate::director::{self, CombatEvent, CombatKind, RaidId};
 use crate::raid::{RaidSide, RaidSpec};
+use crate::webhook;
 
-type HmacSha256 = Hmac<Sha256>;
+pub use crate::webhook::{
+    QUEUE_CAP as WEBHOOK_QUEUE_CAP, sign_body, signature_header, verify_signature,
+};
 
 const DEFAULT_BIND: &str = "127.0.0.1:8742";
-const SIG_HEADER: &str = "x-kingdoms-signature";
 /// Bearer tokens shorter than this refuse to bind.
 pub const MIN_TOKEN_LEN: usize = 32;
 /// Reject request bodies larger than this (also set as axum's limit).
@@ -41,8 +43,16 @@ pub const MAX_BODY: usize = 16 * 1024;
 pub const RATE_PER_SEC: u32 = 20;
 /// An HTTP director that has talked to us this recently overrides the war clock.
 const DIRECTOR_SEEN_SECS: u64 = 30;
+/// Chat / herald name cap.
+pub const MAX_NAME: usize = 32;
+/// Chat / herald message cap.
+pub const MAX_MESSAGE: usize = 256;
+/// Town id / cell argument cap.
+pub const MAX_TOWN: usize = 64;
+/// Adventure raids stay small.
+pub const MAX_ADVENTURE: u16 = 24;
+const DEFAULT_ADVENTURE: u16 = 8;
 
-static CONFIG: std::sync::OnceLock<HttpConfig> = std::sync::OnceLock::new();
 static LAST_SEEN_SECS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
@@ -94,10 +104,13 @@ impl RateLimit {
     }
 }
 
-/// True when `KINGDOMS_HTTP` / `KINGDOMS_DIRECTOR_HTTP` is set.
+/// True when a token is set, or `KINGDOMS_HTTP` / `KINGDOMS_DIRECTOR_HTTP` is on.
 #[must_use]
 pub fn enabled() -> bool {
-    env_flag("KINGDOMS_HTTP") || env_flag("KINGDOMS_DIRECTOR_HTTP")
+    env_flag("KINGDOMS_HTTP")
+        || env_flag("KINGDOMS_DIRECTOR_HTTP")
+        || env_nonempty("KINGDOMS_HTTP_TOKEN").is_some()
+        || env_nonempty("KINGDOMS_DIRECTOR_TOKEN").is_some()
 }
 
 fn env_flag(name: &str) -> bool {
@@ -125,6 +138,70 @@ pub fn token_matches(got: &str, expected: &str) -> bool {
 #[must_use]
 pub const fn token_is_strong(token: &str) -> bool {
     token.len() >= MIN_TOKEN_LEN
+}
+
+fn bad_request(msg: &'static str) -> Response {
+    (StatusCode::BAD_REQUEST, msg).into_response()
+}
+
+fn is_control(c: char) -> bool {
+    c.is_control()
+}
+
+/// Non-empty, no control chars, within `max` bytes.
+#[must_use]
+pub fn valid_text(s: &str, max: usize) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.len() <= max && !t.chars().any(is_control)
+}
+
+/// Town ids, cells (`0,0`), `here`, or a kingdom name.
+#[must_use]
+pub fn valid_town(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > MAX_TOWN {
+        return false;
+    }
+    t.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | ',' | '-' | '_'))
+}
+
+/// `alder` or `raven` (the kingdoms a director can order to march).
+#[must_use]
+pub fn parse_kingdom_side(s: &str) -> Option<RaidSide> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "alder" => Some(RaidSide::Alder),
+        "raven" => Some(RaidSide::Raven),
+        _ => None,
+    }
+}
+
+/// Raid size the HTTP API will accept (1..=400).
+#[must_use]
+pub fn valid_army_size(n: u16) -> bool {
+    (army::MIN_ARMY..=army::MAX_ARMY).contains(&n)
+}
+
+/// Quiet enemy town for `kingdom` to attack. Used by the mock director.
+#[must_use]
+pub fn pick_attack_target(kingdom: &str, towns: &[Value]) -> Option<String> {
+    let kingdom = kingdom.trim().to_ascii_lowercase();
+    towns.iter().find_map(|t| {
+        let id = t.get("id")?.as_str()?;
+        let owner = t
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let raid = t
+            .get("raid_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if raid || owner == kingdom {
+            return None;
+        }
+        Some(id.to_owned())
+    })
 }
 
 fn unix_secs() -> u64 {
@@ -189,7 +266,10 @@ pub fn spawn_if_enabled() {
         token: cfg.token.clone(),
         limiter: Arc::new(RateLimit::new(RATE_PER_SEC)),
     };
-    let _ = CONFIG.set(cfg);
+    webhook::install_crypto();
+    if let Some(url) = cfg.webhook {
+        webhook::start_worker(url, cfg.webhook_secret);
+    }
     tracing::info!(bind, "kingdoms director HTTP listening");
     tokio::spawn(async move {
         let listener = match TcpListener::bind(&bind).await {
@@ -210,15 +290,31 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/state", get(get_state))
         .route("/war", get(get_war))
+        .route("/kingdoms", get(get_kingdoms))
+        .route("/towns", get(get_towns))
+        .route("/towns/{id}", get(get_town))
+        .route("/sieges", get(get_sieges))
+        .route("/army", get(get_army).post(post_army))
+        .route("/players", get(get_players))
+        .route("/chat", get(get_chat).post(post_chat))
+        .route("/attacks", post(post_attack))
+        .route("/adventures", post(post_adventure))
+        .route("/openapi.yaml", get(get_openapi))
         .route("/lines", get(get_lines).post(post_lines))
         .route("/heroes", get(get_heroes).post(post_heroes))
         .route("/heroes/{kingdom}/shout", post(post_hero_shout))
-        .route("/towns/{id}", get(get_town))
         .route("/raids", post(post_raid))
         .route("/raids/{id}/stop", post(stop_raid))
-        .route("/chat", post(post_chat))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
+}
+
+/// Router used by tests and `kingdoms-mock-director --self-test`.
+pub fn director_router(token: String, rate: u32) -> Router {
+    router(AppState {
+        token,
+        limiter: Arc::new(RateLimit::new(rate)),
+    })
 }
 
 fn unauthorized() -> Response {
@@ -288,6 +384,80 @@ async fn get_war(State(state): State<AppState>, headers: HeaderMap) -> Response 
         return err;
     }
     json_ok(war_json())
+}
+
+async fn get_kingdoms(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    json_ok(kingdoms_json())
+}
+
+async fn get_towns(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    json_ok(json!({ "towns": war_json()["towns"].clone() }))
+}
+
+async fn get_sieges(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    let towns = war_json()
+        .get("towns")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let sieges: Vec<Value> = towns
+        .into_iter()
+        .filter(|t| {
+            t.get("raid_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .collect();
+    json_ok(json!({ "sieges": sieges }))
+}
+
+async fn get_players(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    json_ok(json!({ "players": director_state()["players"].clone() }))
+}
+
+async fn get_chat(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    json_ok(json!({
+        "chat": chat::recent().into_iter().map(|l| json!({
+            "at": l.at,
+            "name": l.name,
+            "message": l.message,
+            "kind": l.kind,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn get_army(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    json_ok(army_json())
+}
+
+async fn get_openapi(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    (
+        StatusCode::OK,
+        [("content-type", "application/yaml")],
+        include_str!("../openapi.yaml"),
+    )
+        .into_response()
 }
 
 async fn get_lines(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -476,6 +646,15 @@ async fn post_raid(State(state): State<AppState>, headers: HeaderMap, body: Byte
         )
             .into_response();
     };
+    if !valid_town(&body.town) {
+        return bad_request("town must be a cell, town id, here, or kingdom name");
+    }
+    if !valid_army_size(body.size) {
+        return bad_request("size must be 1..=400");
+    }
+    if body.defenders > army::MAX_ARMY {
+        return bad_request("defenders must be 0..=400");
+    }
     let spec = RaidSpec::new(body.size)
         .with_extra_defenders(body.defenders)
         .with_side(body.side);
@@ -518,13 +697,159 @@ async fn post_chat(State(state): State<AppState>, headers: HeaderMap, body: Byte
             return (StatusCode::BAD_REQUEST, format!("invalid json: {err}")).into_response();
         }
     };
-    let text = TextComponent::text(format!("[{}] {}", body.name, body.message));
+    if !valid_text(&body.name, MAX_NAME) {
+        return bad_request("name must be 1..=32 printable characters");
+    }
+    if !valid_text(&body.message, MAX_MESSAGE) {
+        return bad_request("message must be 1..=256 printable characters");
+    }
+    let name = body.name.trim();
+    let message = body.message.trim();
+    chat::record(name, message, "herald");
+    let text = TextComponent::text(format!("[{name}] {message}"));
     let worlds = director::lock().attached_worlds();
     for world in worlds {
         world.broadcast_system_message(&text, false);
     }
-    tracing::info!(npc = %body.name, "kingdoms director chat");
-    json_ok(json!({ "ok": true }))
+    tracing::info!(npc = %name, "kingdoms director chat");
+    json_ok(json!({ "ok": true, "name": name, "message": message }))
+}
+
+#[derive(Deserialize)]
+struct ArmyBody {
+    size: u16,
+    #[serde(default)]
+    defenders: Option<u16>,
+}
+
+async fn post_army(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(err) = gate(&headers, &state, body.len()) {
+        return err;
+    }
+    let body: ArmyBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid json: {err}")).into_response();
+        }
+    };
+    if !valid_army_size(body.size) {
+        return bad_request("size must be 1..=400");
+    }
+    if body.defenders.is_some_and(|d| d > army::MAX_ARMY) {
+        return bad_request("defenders must be 0..=400");
+    }
+    let line = director::set_army_size(body.size, body.defenders);
+    json_ok(json!({
+        "ok": true,
+        "message": line,
+        "army": army_json(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct AttackBody {
+    kingdom: String,
+    town: String,
+    #[serde(default)]
+    size: Option<u16>,
+    #[serde(default)]
+    defenders: Option<u16>,
+}
+
+async fn post_attack(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(err) = gate(&headers, &state, body.len()) {
+        return err;
+    }
+    let body: AttackBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid json: {err}")).into_response();
+        }
+    };
+    let Some(side) = parse_kingdom_side(&body.kingdom) else {
+        return bad_request("kingdom must be alder or raven");
+    };
+    if !valid_town(&body.town) {
+        return bad_request("town must be a cell, town id, here, or kingdom name");
+    }
+    let size = body.size.unwrap_or_else(army::army_size);
+    if !valid_army_size(size) {
+        return bad_request("size must be 1..=400");
+    }
+    let defenders = body.defenders.unwrap_or_else(army::army_defenders);
+    if defenders > army::MAX_ARMY {
+        return bad_request("defenders must be 0..=400");
+    }
+    launch_raid(&body.town, size, defenders, side)
+}
+
+#[derive(Deserialize)]
+struct AdventureBody {
+    kind: String,
+    town: String,
+    #[serde(default)]
+    size: Option<u16>,
+}
+
+async fn post_adventure(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(err) = gate(&headers, &state, body.len()) {
+        return err;
+    }
+    let body: AdventureBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid json: {err}")).into_response();
+        }
+    };
+    match body.kind.trim().to_ascii_lowercase().as_str() {
+        "bandit_raid" | "road_raid" | "bandit" => {}
+        _ => return bad_request("kind must be bandit_raid or road_raid"),
+    }
+    if !valid_town(&body.town) {
+        return bad_request("town must be a cell, town id, here, or kingdom name");
+    }
+    let size = body.size.unwrap_or(DEFAULT_ADVENTURE);
+    if !(army::MIN_ARMY..=MAX_ADVENTURE).contains(&size) {
+        return bad_request("size must be 1..=24 for an adventure");
+    }
+    launch_raid(&body.town, size, 0, RaidSide::Pillager)
+}
+
+fn launch_raid(town: &str, size: u16, defenders: u16, side: RaidSide) -> Response {
+    let worlds = director::lock().attached_worlds();
+    let Some(world) = worlds.into_iter().next() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no world").into_response();
+    };
+    let pos = Vector3::new(0.0, 64.0, 0.0);
+    let Some(town_id) = director::resolve_town_id(&world, pos, town) else {
+        return (StatusCode::BAD_REQUEST, format!("unknown town {town}")).into_response();
+    };
+    if let Some(battle) = director::battle_state(&town_id)
+        && side.is_kingdom_army()
+        && battle.owner.eq_ignore_ascii_case(side.as_str())
+    {
+        return (
+            StatusCode::CONFLICT,
+            format!("{town_id} is already held by {}", battle.owner),
+        )
+            .into_response();
+    }
+    let spec = RaidSpec::new(size)
+        .with_extra_defenders(defenders)
+        .with_side(side);
+    match director::start_raid(&world, &town_id, spec) {
+        Ok(id) => json_ok(json!({
+            "id": id.0,
+            "town": town_id,
+            "size": spec.raiders,
+            "side": spec.side,
+        })),
+        Err(err) => (StatusCode::CONFLICT, err).into_response(),
+    }
 }
 
 fn insert_siege_tactics(
@@ -820,35 +1145,49 @@ fn director_state() -> Value {
         },
         "troops": { "defenders": defenders, "raiders": raiders },
         "war_clock": !external_director_connected(),
+        "webhook": {
+            "enqueued": webhook::stats().enqueued,
+            "dropped": webhook::stats().dropped,
+            "sent": webhook::stats().sent,
+            "failed": webhook::stats().failed,
+            "queue_cap": WEBHOOK_QUEUE_CAP,
+        },
+        "army": army_json(),
     })
 }
 
-/// HMAC-SHA256 hex of `body` with `secret`.
-#[must_use]
-pub fn sign_body(secret: &str, body: &[u8]) -> String {
-    // HMAC-SHA256 accepts any key length, including empty.
-    #[expect(clippy::unwrap_used, reason = "HmacSha256::new_from_slice cannot fail")]
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
-    mac.update(body);
-    hex::encode(mac.finalize().into_bytes())
+fn army_json() -> Value {
+    json!({
+        "size": army::army_size(),
+        "defenders": army::army_defenders(),
+        "live_budget": army::live_budget(),
+        "spawn_batch": army::spawn_batch(),
+        "overridden": army::army_overridden(),
+    })
 }
 
-/// Header value for outbound webhooks (`sha256=<hex>`).
-#[must_use]
-pub fn signature_header(secret: &str, body: &[u8]) -> String {
-    format!("sha256={}", sign_body(secret, body))
-}
-
-/// Constant-time check of `X-Kingdoms-Signature` against `body`.
-#[must_use]
-pub fn verify_signature(secret: &str, body: &[u8], header: &str) -> bool {
-    let got = header
-        .strip_prefix("sha256=")
-        .or_else(|| header.strip_prefix("SHA256="))
-        .unwrap_or(header)
-        .trim();
-    let want = sign_body(secret, body);
-    token_matches(got, &want)
+fn kingdoms_json() -> Value {
+    let front = director::war_front();
+    let mut rows: Vec<Value> = ["alder", "raven", "pillager"]
+        .into_iter()
+        .map(|id| {
+            let towns: Vec<&director::WarTownLine> =
+                front.towns.iter().filter(|t| t.owner == id).collect();
+            let garrison: u32 = towns.iter().map(|t| t.defenders).sum();
+            json!({
+                "id": id,
+                "score": front.scores.get(id).copied().unwrap_or(0),
+                "towns": towns.len(),
+                "garrison": garrison,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.get("id")
+            .and_then(Value::as_str)
+            .cmp(&b.get("id").and_then(Value::as_str))
+    });
+    json!({ "kingdoms": rows })
 }
 
 fn webhook_name(kind: CombatKind) -> Option<&'static str> {
@@ -919,38 +1258,51 @@ pub fn notify_join(player: &str, kingdom: &str) {
 }
 
 fn emit(name: &str, payload: Value) {
-    let Some(cfg) = CONFIG.get() else {
+    webhook::enqueue_event(name, payload);
+}
+
+/// Fire `player_joined` when someone logs in.
+pub fn notify_player_joined(player: &str, uuid: &str) {
+    chat::record(player, "joined the realm", "system");
+    emit(
+        "player_joined",
+        json!({
+            "event": "player_joined",
+            "player": player,
+            "uuid": uuid,
+        }),
+    );
+}
+
+/// Fire `player_left` when someone disconnects.
+pub fn notify_player_left(player: &str, uuid: &str) {
+    chat::record(player, "left the realm", "system");
+    emit(
+        "player_left",
+        json!({
+            "event": "player_left",
+            "player": player,
+            "uuid": uuid,
+        }),
+    );
+}
+
+/// Fire `player_chat` and keep the line for `GET /chat`.
+pub fn notify_player_chat(player: &str, message: &str) {
+    let message = message.trim();
+    if message.is_empty() {
         return;
-    };
-    let Some(url) = cfg.webhook.clone() else {
-        return;
-    };
-    let body = match serde_json::to_vec(&payload) {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(%err, "kingdoms webhook encode failed");
-            return;
-        }
-    };
-    let sig = signature_header(&cfg.webhook_secret, &body);
-    let name = name.to_owned();
-    tokio::spawn(async move {
-        let client = reqwest::Client::new();
-        let req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .header(SIG_HEADER, sig)
-            .body(body);
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => tracing::warn!(
-                event = name,
-                status = resp.status().as_u16(),
-                "kingdoms webhook rejected"
-            ),
-            Err(err) => tracing::warn!(event = name, %err, "kingdoms webhook failed"),
-        }
-    });
+    }
+    let clipped: String = message.chars().take(MAX_MESSAGE).collect();
+    chat::record(player, &clipped, "player");
+    emit(
+        "player_chat",
+        json!({
+            "event": "player_chat",
+            "player": player,
+            "message": clipped,
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -1219,5 +1571,214 @@ mod tests {
         assert!(header.starts_with("sha256="));
         assert!(verify_signature(&token, body, &header));
         assert!(!verify_signature(&token, body, "sha256=00"));
+    }
+
+    #[test]
+    fn input_validation_rejects_bad_kingdom_town_size_and_chat() {
+        assert!(valid_town("0,0"));
+        assert!(valid_town("20261025:0:0"));
+        assert!(valid_town("here"));
+        assert!(!valid_town(""));
+        assert!(!valid_town(&"x".repeat(MAX_TOWN + 1)));
+        assert!(!valid_town("0,0; drop"));
+        assert_eq!(parse_kingdom_side("Alder"), Some(RaidSide::Alder));
+        assert_eq!(parse_kingdom_side("raven"), Some(RaidSide::Raven));
+        assert!(parse_kingdom_side("pillager").is_none());
+        assert!(parse_kingdom_side("").is_none());
+        assert!(valid_army_size(1) && valid_army_size(400));
+        assert!(!valid_army_size(0) && !valid_army_size(401));
+        assert!(valid_text("Herald", MAX_NAME));
+        assert!(!valid_text("", MAX_NAME));
+        assert!(!valid_text("bad\nname", MAX_NAME));
+        assert!(!valid_text(&"h".repeat(MAX_MESSAGE + 1), MAX_MESSAGE));
+    }
+
+    #[test]
+    fn pick_attack_skips_owned_and_busy_towns() {
+        let towns = vec![
+            json!({"id": "a", "owner": "alder", "raid_active": false}),
+            json!({"id": "b", "owner": "raven", "raid_active": true}),
+            json!({"id": "c", "owner": "raven", "raid_active": false}),
+            json!({"id": "d", "owner": "pillager", "raid_active": false}),
+        ];
+        assert_eq!(pick_attack_target("alder", &towns).as_deref(), Some("c"));
+        assert_eq!(pick_attack_target("raven", &towns).as_deref(), Some("a"));
+        assert!(pick_attack_target("alder", &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn auth_rejection_and_action_validation() {
+        let token = "b".repeat(MIN_TOKEN_LEN);
+        let state = AppState {
+            token: token.clone(),
+            limiter: Arc::new(RateLimit::new(200)),
+        };
+
+        for resp in [
+            get_kingdoms(State(state.clone()), HeaderMap::new()).await,
+            get_towns(State(state.clone()), HeaderMap::new()).await,
+            get_sieges(State(state.clone()), HeaderMap::new()).await,
+            get_army(State(state.clone()), HeaderMap::new()).await,
+            get_players(State(state.clone()), HeaderMap::new()).await,
+            get_chat(State(state.clone()), HeaderMap::new()).await,
+        ] {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let (status, kingdoms) =
+            response_json(get_kingdoms(State(state.clone()), bearer_headers(&token)).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            kingdoms["kingdoms"]
+                .as_array()
+                .is_some_and(|k| k.len() == 3)
+        );
+
+        let (status, army) =
+            response_json(get_army(State(state.clone()), bearer_headers(&token)).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(army.get("size").is_some());
+        assert!(army.get("defenders").is_some());
+
+        let spec = get_openapi(State(state.clone()), bearer_headers(&token)).await;
+        assert_eq!(spec.status(), StatusCode::OK);
+
+        let bad_chat = post_chat(
+            State(state.clone()),
+            bearer_headers(&token),
+            Bytes::from_static(br#"{"name":"","message":"hi"}"#),
+        )
+        .await;
+        assert_eq!(bad_chat.status(), StatusCode::BAD_REQUEST);
+
+        let bad_attack = post_attack(
+            State(state.clone()),
+            bearer_headers(&token),
+            Bytes::from_static(br#"{"kingdom":"pillager","town":"0,0"}"#),
+        )
+        .await;
+        assert_eq!(bad_attack.status(), StatusCode::BAD_REQUEST);
+
+        let bad_size = post_army(
+            State(state.clone()),
+            bearer_headers(&token),
+            Bytes::from_static(br#"{"size":0}"#),
+        )
+        .await;
+        assert_eq!(bad_size.status(), StatusCode::BAD_REQUEST);
+
+        let bad_kind = post_adventure(
+            State(state.clone()),
+            bearer_headers(&token),
+            Bytes::from_static(br#"{"kind":"dragon","town":"0,0"}"#),
+        )
+        .await;
+        assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+        let (status, army_set) = response_json(
+            post_army(
+                State(state.clone()),
+                bearer_headers(&token),
+                Bytes::from_static(br#"{"size":40,"defenders":8}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(army_set["army"]["size"], 40);
+        assert_eq!(army_set["army"]["defenders"], 8);
+        army::clear_army();
+
+        let (status, chat_ok) = response_json(
+            post_chat(
+                State(state.clone()),
+                bearer_headers(&token),
+                Bytes::from_static(br#"{"name":"Herald","message":"To arms"}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(chat_ok["ok"], true);
+
+        let attack = post_attack(
+            State(state.clone()),
+            bearer_headers(&token),
+            Bytes::from_static(br#"{"kingdom":"alder","town":"0,0","size":24}"#),
+        )
+        .await;
+        assert!(
+            attack.status() == StatusCode::SERVICE_UNAVAILABLE
+                || attack.status() == StatusCode::BAD_REQUEST
+                || attack.status() == StatusCode::CONFLICT,
+            "POST /attacks should fail closed without a live world, got {}",
+            attack.status()
+        );
+
+        let adventure = post_adventure(
+            State(state),
+            bearer_headers(&token),
+            Bytes::from_static(br#"{"kind":"bandit_raid","town":"0,0","size":8}"#),
+        )
+        .await;
+        assert!(
+            adventure.status() == StatusCode::SERVICE_UNAVAILABLE
+                || adventure.status() == StatusCode::BAD_REQUEST
+                || adventure.status() == StatusCode::CONFLICT,
+            "POST /adventures should fail closed without a live world, got {}",
+            adventure.status()
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_director_loop_event_in_decision_action_out() {
+        let token = "c".repeat(MIN_TOKEN_LEN);
+        let state = AppState {
+            token: token.clone(),
+            limiter: Arc::new(RateLimit::new(200)),
+        };
+        let event = json!({
+            "event": "town_captured",
+            "tick": 2400,
+            "note": "20261025:0:1 captured by raven",
+        });
+        let towns = vec![
+            json!({"id": "20261025:0:0", "owner": "alder", "raid_active": false}),
+            json!({"id": "20261025:0:1", "owner": "raven", "raid_active": false}),
+        ];
+        let target = pick_attack_target("alder", &towns).expect("enemy town");
+        assert_eq!(target, "20261025:0:1");
+
+        let (status, _) = response_json(
+            post_chat(
+                State(state.clone()),
+                bearer_headers(&token),
+                Bytes::from_static(
+                    br#"{"name":"Sir Aldric","message":"Raven took the border. We march."}"#,
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let attack = post_attack(
+            State(state.clone()),
+            bearer_headers(&token),
+            Bytes::from(format!(
+                r#"{{"kingdom":"alder","town":"{target}","size":24}}"#
+            )),
+        )
+        .await;
+        assert!(
+            attack.status() == StatusCode::SERVICE_UNAVAILABLE
+                || attack.status() == StatusCode::BAD_REQUEST
+                || attack.status() == StatusCode::CONFLICT
+        );
+
+        let body = serde_json::to_vec(&event).unwrap();
+        let header = signature_header(&token, &body);
+        assert!(verify_signature(&token, &body, &header));
+        assert_eq!(event["event"], "town_captured");
     }
 }

@@ -41,11 +41,12 @@ hmac.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rayon.workspace = true
 reqwest = { workspace = true, features = ["json"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 

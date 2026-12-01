@@ -84,6 +84,7 @@ pub mod supply;
 pub mod tactics;
 pub mod town;
 pub mod watertight;
+pub mod webhook;
 pub mod wfc;
 
 pub use chat::ShoutKind;

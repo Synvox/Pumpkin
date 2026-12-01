@@ -123,7 +123,11 @@ These live in Pumpkin crates and do nothing when unused:
 ```
 crates/kingdoms/
   KINGDOMS.md
+  DIRECTOR.md          Sails HTTP / webhook contract (round 26)
+  openapi.yaml         machine-readable copy of that contract
   src/lib.rs           install() + WorldInit attach
+  src/http.rs          authenticated director API (localhost by default)
+  src/webhook.rs       bounded HMAC webhook queue (never blocks the tick)
   src/plan.rs          city plan (cached, seed+cell)
   src/scenes.rs        hinterland scenes + extra lots
   src/castle.rs        parametric castle
@@ -137,6 +141,7 @@ crates/kingdoms/
   src/tactics.rs       siege approach pick, ladders, ram hits, gate state
   src/bin/pregen.rs    offline proof + renders + watertight report
   src/bin/raid_bot.rs  headless Java client that stands in a town so it ticks
+  src/bin/mock_director.rs  Sails-side loop (event in → decision → action out)
 ```
 
 `/locatetown` prints the nearest planned town, a sampled surface Y, and the castle size.
@@ -210,14 +215,14 @@ let state = pumpkin_kingdoms::battle_state(&town_id);
 
 ### HTTP director (off by default)
 
-For an external AI director (e.g. on Sails). Enable with env; bind is localhost so a Cloudflare Tunnel can expose it.
+For an external AI director (e.g. on Sails). Full request/response contract: [`DIRECTOR.md`](DIRECTOR.md) and [`openapi.yaml`](openapi.yaml). Enable with env; bind is localhost so a Cloudflare Tunnel can expose it.
 
 | Env | |
 | --- | --- |
-| `KINGDOMS_HTTP=1` | turn the server on (`KINGDOMS_DIRECTOR_HTTP` also works) |
-| `KINGDOMS_HTTP_TOKEN` | bearer token (required, **≥ 32 characters**; shorter or missing refuses to bind). Alias `KINGDOMS_DIRECTOR_TOKEN`. Compared in constant time |
+| `KINGDOMS_HTTP_TOKEN` | bearer token (**≥ 32 characters**). Setting this turns the listener on. Alias `KINGDOMS_DIRECTOR_TOKEN`. Compared in constant time |
+| `KINGDOMS_HTTP=1` | also turns the server on (still needs the token). `KINGDOMS_DIRECTOR_HTTP` works too |
 | `KINGDOMS_HTTP_BIND` | default `127.0.0.1:8742` |
-| `KINGDOMS_HTTP_WEBHOOK` | optional URL; POSTs JSON events |
+| `KINGDOMS_HTTP_WEBHOOK` | optional URL; POSTs JSON events through a bounded retry queue |
 | `KINGDOMS_HTTP_WEBHOOK_SECRET` | HMAC-SHA256 key (defaults to the bearer token) |
 | `KINGDOMS_WAR_CLOCK` | `0`/`false` disables the 24/7 loop (default on) |
 | `KINGDOMS_WAR_CLOCK_TICKS` | ticks between auto-raids (default `2400`) |
@@ -405,11 +410,23 @@ Pauses the clock. `{ "text": "Alder to the wall." }` (alias `message`). 200 `{ "
 
 #### `POST /chat`
 
-Pauses the clock. `{ "name": "Herald", "message": "The gate is down" }` → `{ "ok": true }`. Broadcasts `[Herald] The gate is down` to every player.
+Pauses the clock. `{ "name": "Herald", "message": "The gate is down" }` → `{ "ok": true }`. Broadcasts `[Herald] The gate is down` to every player. `GET /chat` returns the last 64 lines (`player`, `herald`, `captain`, `system`).
+
+#### `GET /kingdoms`, `GET /towns`, `GET /sieges`, `GET /army`, `GET /players`
+
+Observational. Kingdoms include score, town count, and garrison. Towns carry `owner`, `occupy_hold` / `occupy_need` (capture progress), and `defenders` (garrison). `/sieges` is the `raid_active` subset. `POST /army` `{ "size": 200, "defenders": 200 }` is the same overlay as `/kingdom army`.
+
+#### `POST /attacks`
+
+Pauses the clock. `{ "kingdom": "alder"|"raven", "town": "0,0", "size": 24, "defenders": 8 }`. Launches a siege through the existing raid code. 409 if that kingdom already owns the town. 400 if `kingdom` is not alder/raven or `town`/`size` fail validation.
+
+#### `POST /adventures`
+
+Pauses the clock. `{ "kind": "bandit_raid"|"road_raid", "town": "0,0", "size": 8 }`. Small pillager raid on the town road (size 1..=24, default 8).
 
 #### Webhooks
 
-`POST` JSON to `KINGDOMS_HTTP_WEBHOOK`. Header `X-Kingdoms-Signature: sha256=<hmac-sha256 hex of the raw body>` using `KINGDOMS_HTTP_WEBHOOK_SECRET` (defaults to the bearer token). Shared envelope unless noted:
+`POST` JSON to `KINGDOMS_HTTP_WEBHOOK`. Header `X-Kingdoms-Signature: sha256=<hmac-sha256 hex of the raw body>` using `KINGDOMS_HTTP_WEBHOOK_SECRET` (defaults to the bearer token). The tick never waits on HTTP: events go on a 256-slot queue and a worker retries (4 attempts, 2 s timeout). Shared envelope unless noted:
 
 ```json
 { "event": "raid_started", "tick": 1600, "actor": 1, "other": 40, "x": 1551.0, "z": 485.0, "note": "20261025:0:0 raid 1 size 40" }
@@ -417,7 +434,11 @@ Pauses the clock. `{ "name": "Herald", "message": "The gate is down" }` → `{ "
 
 | `event` | when | notes |
 | --- | --- | --- |
-| `raid_started` | a raid is armed | `actor` is the raid id, `other` is size |
+| `raid_started` | a raid is armed (siege started) | `actor` is the raid id, `other` is size |
+| `raid_stopped` | a raid ends (siege ended) | |
+| `player_joined` | a player logs in | `{ "event", "player", "uuid" }` |
+| `player_left` | a player disconnects | `{ "event", "player", "uuid" }` |
+| `player_chat` | a player sends chat | `{ "event", "player", "message" }` |
 | `town_alarm` | a town first rings | |
 | `gate_breached` | ram clears the portcullis | `other` is bars cleared |
 | `portcullis_dropped` | gates close on alarm | `other` is gate count |

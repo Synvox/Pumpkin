@@ -1,0 +1,286 @@
+openapi: 3.0.3
+info:
+  title: Kingdoms director HTTP API
+  version: "0.26.0"
+  description: |
+    Authenticated HTTP surface on the Minecraft server for an external AI game
+    director (Sails). Off unless `KINGDOMS_HTTP_TOKEN` (or `KINGDOMS_DIRECTOR_TOKEN`)
+    is at least 32 characters. Binds `127.0.0.1:8742` by default so a Cloudflare
+    Tunnel can expose it. Observational GETs (`/war`, `/kingdoms`, `/towns`,
+    `/sieges`, `/army`, `/players`, `/chat`, `/lines`, `/heroes`, `/openapi.yaml`)
+    authenticate but do not pause the in-game war clock. Mutating calls do for 30 s.
+servers:
+  - url: http://127.0.0.1:8742
+security:
+  - bearerAuth: []
+tags:
+  - name: state
+  - name: actions
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Error:
+      type: string
+    Town:
+      type: object
+      properties:
+        id: { type: string, example: "20261025:0:0" }
+        kingdom: { type: string, example: alder }
+        owner: { type: string, example: alder }
+        raid_active: { type: boolean }
+        occupy_hold: { type: integer }
+        occupy_need: { type: integer }
+        defenders: { type: integer, description: Garrison size }
+        raiders: { type: integer }
+        raid_side: { type: string, nullable: true }
+        flag_status: { type: string }
+        live: { type: boolean }
+    Kingdom:
+      type: object
+      properties:
+        id: { type: string, enum: [alder, raven, pillager] }
+        score: { type: integer }
+        towns: { type: integer }
+        garrison: { type: integer }
+    Army:
+      type: object
+      properties:
+        size: { type: integer, minimum: 1, maximum: 400 }
+        defenders: { type: integer, minimum: 0, maximum: 400 }
+        live_budget: { type: integer }
+        spawn_batch: { type: integer }
+        overridden: { type: boolean }
+    ChatLine:
+      type: object
+      properties:
+        at: { type: integer, format: int64 }
+        name: { type: string }
+        message: { type: string }
+        kind: { type: string, enum: [player, herald, captain, system] }
+    Attack:
+      type: object
+      required: [kingdom, town]
+      properties:
+        kingdom: { type: string, enum: [alder, raven] }
+        town: { type: string, example: "0,0" }
+        size: { type: integer, minimum: 1, maximum: 400 }
+        defenders: { type: integer, minimum: 0, maximum: 400 }
+    Adventure:
+      type: object
+      required: [kind, town]
+      properties:
+        kind: { type: string, enum: [bandit_raid, road_raid] }
+        town: { type: string }
+        size: { type: integer, minimum: 1, maximum: 24, default: 8 }
+    Herald:
+      type: object
+      required: [name, message]
+      properties:
+        name: { type: string, maxLength: 32 }
+        message: { type: string, maxLength: 256 }
+    RaidStart:
+      type: object
+      required: [town]
+      properties:
+        town: { type: string }
+        size: { type: integer, minimum: 1, maximum: 400, default: 24 }
+        defenders: { type: integer, minimum: 0, maximum: 400, default: 0 }
+        side: { type: string, enum: [pillager, kingdom, alder, raven] }
+    WebhookEvent:
+      type: object
+      required: [event]
+      properties:
+        event:
+          type: string
+          enum:
+            - raid_started
+            - raid_stopped
+            - town_captured
+            - player_joined
+            - player_left
+            - player_chat
+            - player_joined_a_kingdom
+        tick: { type: integer }
+        player: { type: string }
+        message: { type: string }
+        note: { type: string }
+  responses:
+    Unauthorized:
+      description: Missing or invalid bearer token
+      content:
+        text/plain:
+          schema: { type: string }
+    RateLimited:
+      description: More than 20 requests in the last second
+    TooLarge:
+      description: Body larger than 16 KiB
+    BadRequest:
+      description: Input failed validation
+      content:
+        text/plain:
+          schema: { type: string }
+paths:
+  /war:
+    get:
+      tags: [state]
+      summary: Front-line snapshot (does not pause the war clock)
+      responses:
+        "200":
+          description: War map
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /state:
+    get:
+      tags: [state]
+      summary: Full director snapshot (pauses the war clock)
+      responses:
+        "200": { description: State }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /kingdoms:
+    get:
+      tags: [state]
+      summary: Kingdoms with scores, town counts, and garrison size
+      responses:
+        "200":
+          description: Kingdom list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  kingdoms:
+                    type: array
+                    items: { $ref: "#/components/schemas/Kingdom" }
+  /towns:
+    get:
+      tags: [state]
+      summary: Towns with owner, capture progress, and garrison
+      responses:
+        "200": { description: Town list }
+  /towns/{id}:
+    get:
+      tags: [state]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: One town }
+        "404": { description: Unknown town }
+  /sieges:
+    get:
+      tags: [state]
+      summary: Active sieges (towns with raid_active)
+      responses:
+        "200": { description: Siege list }
+  /army:
+    get:
+      tags: [state]
+      summary: Current army sizes
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Army" }
+    post:
+      tags: [actions]
+      summary: Set army sizes (same as /kingdom army)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Army" }
+      responses:
+        "200": { description: Updated army }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /players:
+    get:
+      tags: [state]
+      summary: Online players
+      responses:
+        "200": { description: Player list }
+  /chat:
+    get:
+      tags: [state]
+      summary: Recent chat (player, herald, captain)
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  chat:
+                    type: array
+                    items: { $ref: "#/components/schemas/ChatLine" }
+    post:
+      tags: [actions]
+      summary: Broadcast as a named herald / NPC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Herald" }
+      responses:
+        "200": { description: Broadcast }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /attacks:
+    post:
+      tags: [actions]
+      summary: Order a kingdom to attack a town (existing siege code)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Attack" }
+      responses:
+        "200": { description: Siege launched }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { description: Raid already running, or kingdom already owns the town }
+        "503": { description: No overworld attached }
+  /adventures:
+    post:
+      tags: [actions]
+      summary: Spawn a small bandit raid on a town road
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Adventure" }
+      responses:
+        "200": { description: Adventure started }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "503": { description: No overworld attached }
+  /raids:
+    post:
+      tags: [actions]
+      summary: Start a raid (legacy; prefer /attacks)
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RaidStart" }
+      responses:
+        "200": { description: Raid id }
+  /raids/{id}/stop:
+    post:
+      tags: [actions]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Stopped count }
+  /openapi.yaml:
+    get:
+      tags: [state]
+      summary: This contract
+      responses:
+        "200":
+          description: OpenAPI YAML
+          content:
+            application/yaml:
+              schema: { type: string }
