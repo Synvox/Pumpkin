@@ -582,6 +582,9 @@ pub struct Director {
     morale: HashMap<String, crate::morale::KingdomShock>,
     supply: Vec<SupplyRun>,
     last_tnt_kit: HashMap<String, u32>,
+    /// Soak harness: after the capital falls, refuse another capital raid so a
+    /// minute-loop director cannot stack packed fronts on the resolved war.
+    capital_captured: bool,
 }
 
 struct SupplyRun {
@@ -798,6 +801,7 @@ impl Director {
             morale: HashMap::new(),
             supply: Vec::new(),
             last_tnt_kit: HashMap::new(),
+            capital_captured: false,
         }
     }
 
@@ -1023,6 +1027,9 @@ impl Director {
         spec: RaidSpec,
     ) -> Result<RaidId, String> {
         self.ensure_town(world, town_id)?;
+        if soak_blocks_new_capital_raid(soaking(), self.capital_captured, town_id) {
+            return Err(format!("capital already resolved on {town_id}"));
+        }
         if let Some(raid) = self.towns.get(town_id).and_then(|w| w.raid.as_ref()) {
             return Err(format!("raid {} already running on {town_id}", raid.id.0));
         }
@@ -10987,6 +10994,9 @@ fn commit_capture(flip: PendingFlip) {
             // Occupier won: the other side wavers. `Some(true)` = pillagers rout.
             war.flag_shock = Some(matches!(flip.occupier, TownOwner::Kingdom(_)));
         }
+        if parse_town_id(&flip.town_id).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0) {
+            dir.capital_captured = true;
+        }
         drop(dir);
         credit_nearby(flip.keep, Some(&owner_name), 1, 0);
         swap_flag_banner(&flip.town_id, &flip.occupier);
@@ -11457,8 +11467,13 @@ fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
     }
 }
 
-fn soaking() -> bool {
+pub(crate) fn soaking() -> bool {
     std::env::var("KINGDOMS_SOAK_LOG").is_ok_and(|s| !s.is_empty())
+}
+
+#[must_use]
+pub(crate) fn soak_blocks_new_capital_raid(soaking: bool, captured: bool, town_id: &str) -> bool {
+    soaking && captured && parse_town_id(town_id).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0)
 }
 
 fn plot_dir() -> Option<PathBuf> {
@@ -12521,6 +12536,14 @@ mod tests {
         assert_eq!(crate::abstract_combat::PLAYER_APPROACH_RANGE, 256.0);
         assert_eq!(crate::lod::CIVILIAN_SLEEP_RANGE, 64.0);
         assert_eq!(crate::lod::PLAYER_CULL_RANGE, 176.0);
+    }
+
+    #[test]
+    fn soak_does_not_stack_capital_raids_after_capture() {
+        assert!(soak_blocks_new_capital_raid(true, true, "20261025:0:0"));
+        assert!(!soak_blocks_new_capital_raid(false, true, "20261025:0:0"));
+        assert!(!soak_blocks_new_capital_raid(true, false, "20261025:0:0"));
+        assert!(!soak_blocks_new_capital_raid(true, true, "20261025:1:0"));
     }
 
     #[test]
