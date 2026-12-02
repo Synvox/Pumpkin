@@ -97,7 +97,7 @@ cargo run -p pumpkin-kingdoms --bin kingdoms-mock-director -- \
   --base http://127.0.0.1:8742 --token "$TOKEN" --town 0,0 --listen 127.0.0.1:8743
 ```
 
-Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks). Default size starts one pillager `/raids` (the soak that occupies). `--army 200` starts the war-clock first front (`/attacks` raven-on-alder). Open-plate packed raids dest the mast, not the outer town gate. `/attacks` still posts every minute and 409s while that raid is running, so it cannot steal the front.
+Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks). Default size starts one pillager `/raids` (the soak that occupies). `--army 200` starts the war-clock first front (`/attacks` raven-on-alder). Kingdom army waves are tagged `kingdoms:raider` so an open plate dests the mast, not the outer town gate. `/attacks` still posts every minute and 409s while that raid is running, so it cannot steal the front. The soak bot stands on the keep deck (`y=175`); the bailey at `y=80` is in-wall, and a bot on the outer gate road live-ticks the curtain blender.
 
 ```bash
 kingdoms-mock-director --soak-seconds 720 --base http://127.0.0.1:8742 \

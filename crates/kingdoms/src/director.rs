@@ -3397,7 +3397,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             let keep = war.scene.keep();
             let mut closest = snapshots
                 .iter()
-                .filter(|(_, f)| matches!(f, Faction::Pillager))
+                .filter(|(entity, faction)| live_is_raider(entity.as_ref(), faction))
                 .map(|(e, _)| {
                     let p = e.get_entity().pos.load();
                     (p.x - f64::from(keep.x)).hypot(p.z - f64::from(keep.z))
@@ -3405,7 +3405,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 .fold(f64::INFINITY, f64::min);
             if let Some(raid) = &war.raid {
                 for ghost in &raid.ghosts {
-                    if matches!(ghost.faction, Faction::Pillager) {
+                    if ghost_is_raider(ghost) {
                         closest = closest
                             .min((ghost.x - f64::from(keep.x)).hypot(ghost.z - f64::from(keep.z)));
                     }
@@ -3769,7 +3769,9 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             {
                 defenders_in_keep += 1;
             }
-            if matches!(faction, Faction::Pillager) && in_courtyard(gatehouse_rect, pos.x, pos.z) {
+            if live_is_raider(entity.as_ref(), faction)
+                && in_courtyard(gatehouse_rect, pos.x, pos.z)
+            {
                 in_courtyard_n += 1;
             }
         }
@@ -4546,7 +4548,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             storming,
             snapshots
                 .iter()
-                .filter(|(_, f)| matches!(f, Faction::Pillager))
+                .filter(|(entity, faction)| live_is_raider(entity.as_ref(), faction))
                 .count() as u32
                 + ghost_n as u32,
             tick,
@@ -6291,6 +6293,23 @@ fn try_place_repair(world: &Arc<World>, town_id: &str, entity_id: i32, tick: u32
     true
 }
 
+fn bind_spawned_raider(
+    world: &World,
+    town_id: &str,
+    id: i32,
+    captain: bool,
+    job: MarchJob,
+    camp: ScenePost,
+) {
+    let Some(entity) = world.get_entity_by_id(id) else {
+        return;
+    };
+    let Some(mob) = entity.get_mob() else {
+        return;
+    };
+    bind_raider(mob, town_id, captain, job, world, camp);
+}
+
 fn spawn_retake_batch(
     world: &Arc<World>,
     town_id: &str,
@@ -6299,18 +6318,27 @@ fn spawn_retake_batch(
     raid_id: RaidId,
     tick: u32,
 ) {
-    let (kingdom, n, cursor) = {
+    let (kingdom, n, cursor, approach, raiders) = {
         let dir = lock();
         dir.towns.get(town_id).map_or_else(
-            || (KingdomId::new("alder"), 0u16, 0u16),
+            || {
+                (
+                    KingdomId::new("alder"),
+                    0u16,
+                    0u16,
+                    SiegeApproach::Ram,
+                    0u16,
+                )
+            },
             |w| {
                 let n = w.raid.as_ref().map_or(0, |r| r.pending_retake);
                 let cursor = w.raid.as_ref().map_or(0, |r| r.spawn_cursor);
+                let raiders = w.raid.as_ref().map_or(0, |r| r.spec.raiders);
                 let kingdom = w.raid.as_ref().map_or_else(
                     || w.kingdom.clone(),
                     |r| army_kingdom(r.spec.side, &w.kingdom),
                 );
-                (kingdom, n, cursor)
+                (kingdom, n, cursor, w.approach, raiders)
             },
         )
     };
@@ -6326,7 +6354,10 @@ fn spawn_retake_batch(
         let pos = spawn_offset(post, index, y);
         let golem = index % 6 == 5;
         let role = wave_combat_role(index);
+        let job = tactics::job_for_wave(usize::from(index), usize::from(raiders.max(1)), approach);
+        let captain = matches!(role, VillagerRole::Captain | VillagerRole::Bearer);
         if let Some(id) = spawn_citizen(world, town_id, &kingdom, role, golem, pos) {
+            bind_spawned_raider(world, town_id, id, captain, job, post);
             spawned_ids.push(id);
         }
     }
@@ -10277,7 +10308,7 @@ fn count_ghost_presence(
             *defenders_in_keep += 1;
         }
     }
-    if matches!(ghost.faction, Faction::Pillager) && in_courtyard(gatehouse, ghost.x, ghost.z) {
+    if ghost_is_raider(ghost) && in_courtyard(gatehouse, ghost.x, ghost.z) {
         *in_courtyard_n += 1;
     }
 }
@@ -10330,14 +10361,27 @@ fn spawn_lod_body(world: &Arc<World>, town_id: &str, ghost: &GhostSoldier) -> Op
             let id = base.get_entity().entity_id;
             world.spawn_entity(base).then_some(id)
         }
-        Faction::Kingdom(kingdom) => spawn_citizen(
-            world,
-            town_id,
-            kingdom,
-            ghost.role.unwrap_or(VillagerRole::Guard),
-            false,
-            pos,
-        ),
+        Faction::Kingdom(kingdom) => {
+            let id = spawn_citizen(
+                world,
+                town_id,
+                kingdom,
+                ghost.role.unwrap_or(VillagerRole::Guard),
+                false,
+                pos,
+            )?;
+            if ghost.raider {
+                bind_spawned_raider(
+                    world,
+                    town_id,
+                    id,
+                    ghost.bearer,
+                    ghost.job,
+                    ScenePost::new(ghost.x.floor() as i32, ghost.z.floor() as i32),
+                );
+            }
+            Some(id)
+        }
         Faction::Neutral => None,
     }
 }
@@ -12516,6 +12560,25 @@ mod tests {
             6_000,
         );
         assert_eq!((dest.x, dest.z), (march.x, march.z));
+        let dest = overlay_flag_dest(
+            dest,
+            &Faction::Kingdom(KingdomId::new("raven")),
+            true,
+            20.5,
+            -3.5,
+            Rect::new(0, 0, 40, 40),
+            Rect::new(16, 0, 24, 8),
+            &[],
+            false,
+            false,
+            keep,
+            true,
+        );
+        assert_eq!(
+            (dest.x, dest.z),
+            (keep.x, keep.z),
+            "a tagged raven raider dests the mast on an open plate, not the outer gate"
+        );
         let dest = dest_for(
             &Faction::Kingdom(KingdomId::new("alder")),
             MarchJob::Assault,
