@@ -274,7 +274,7 @@ fn capital_raid_active(war: &Value) -> bool {
 }
 
 /// POST `/attacks` as the kingdom that does not own the capital. 409s while
-/// the soak's pillager `/raids` is already running on 0,0.
+/// the soak's capital raid is already running on 0,0.
 fn soak_attack_kingdom(war: &Value) -> &'static str {
     let owner = war
         .get("towns")
@@ -443,10 +443,12 @@ async fn soak_loop(
                 log,
             )
             .await;
-            // Pillager `/raids` is the soak war that occupies (refill + plate).
-            // Raven `/attacks` on 0,0 would steal that front and bleed out.
-            // Still POST /attacks every minute: 409 once the raid is running.
-            if !capital_raid_active(&last_war) {
+            // Default soak: pillager `/raids` occupies (refill + plate).
+            // Packed 200 vs 200: that same pillager raid stays on the outer
+            // ladder wall and burns the finite reserve. Start the war-clock
+            // first front instead (raven-on-alder `/attacks`). Still POST
+            // `/attacks` every minute: 409 once the raid is running.
+            if !capital_raid_active(&last_war) && args.army.is_none() {
                 let _ = post_counted(
                     client,
                     base,

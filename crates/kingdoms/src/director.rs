@@ -3845,11 +3845,11 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 }
             } else {
                 match faction {
-                    Faction::Pillager => {
+                    _ if tags.raider || matches!(faction, Faction::Pillager) => {
                         let dest = overlay_flag_dest(
                             march_dest,
                             faction,
-                            tags.bearer,
+                            tags.bearer || tags.raider,
                             pos.x,
                             pos.z,
                             keep_rect,
@@ -4023,7 +4023,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         let dest = overlay_flag_dest(
             dest,
             faction,
-            tags.bearer,
+            tags.bearer || tags.raider,
             pos.x,
             pos.z,
             keep_rect,
@@ -4101,17 +4101,21 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         } else {
             dest
         };
-        if !routed && matches!(faction, Faction::Pillager) && ladders_placed {
-            let near_ladders =
-                (pos.x - f64::from(ladder_dest.x)).hypot(pos.z - f64::from(ladder_dest.z)) < 10.0;
-            if !climbed && near_ladders && !in_courtyard(keep_rect, pos.x, pos.z) {
-                let nx = f64::from(ladder_dest.x) + 0.5;
-                let ny = f64::from(ladder_dest.y);
-                let nz = f64::from(ladder_dest.z) + 0.5;
-                base.set_pos(Vector3::new(nx, ny, nz));
-                climbed = true;
-                curtain_cross.get_or_insert((id, nx, ny, nz));
-            }
+        if should_snap_ladder(
+            breached,
+            routed,
+            job,
+            ladders_placed,
+            (pos.x - f64::from(ladder_dest.x)).hypot(pos.z - f64::from(ladder_dest.z)) < 10.0,
+            in_courtyard(keep_rect, pos.x, pos.z),
+        ) && !climbed
+        {
+            let nx = f64::from(ladder_dest.x) + 0.5;
+            let ny = f64::from(ladder_dest.y);
+            let nz = f64::from(ladder_dest.z) + 0.5;
+            base.set_pos(Vector3::new(nx, ny, nz));
+            climbed = true;
+            curtain_cross.get_or_insert((id, nx, ny, nz));
         }
         if matches!(faction, Faction::Pillager)
             && (in_courtyard(keep_rect, pos.x, pos.z)
@@ -10045,6 +10049,37 @@ fn dest_is_plate(dest: PostTarget, flag: PostTarget) -> bool {
     (dest.x - flag.x).abs() <= 1 && (dest.z - flag.z).abs() <= 1
 }
 
+/// Ladder snap is for the crew climbing before the hole. After a breach the
+/// column has to leave the outer wall for the plate; snapping every nearby
+/// pillager back onto the ladder is what parked 200 vs 200 at `occupy_hold` 0.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "mirrors the live snap flags (breach/rout/near/court)"
+)]
+const fn should_snap_ladder(
+    breached: bool,
+    routed: bool,
+    job: MarchJob,
+    ladders_placed: bool,
+    near_ladders: bool,
+    in_courtyard: bool,
+) -> bool {
+    !breached
+        && !routed
+        && matches!(job, MarchJob::Ladder)
+        && ladders_placed
+        && near_ladders
+        && !in_courtyard
+}
+
+fn live_is_raider(entity: &dyn EntityBase, faction: &Faction) -> bool {
+    matches!(faction, Faction::Pillager) || has_tag(entity.get_entity(), TAG_RAIDER)
+}
+
+fn ghost_is_raider(ghost: &GhostSoldier) -> bool {
+    ghost.raider || matches!(ghost.faction, Faction::Pillager)
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "mirrors the director tick flags (breach/capture/plate)"
@@ -10063,6 +10098,8 @@ fn overlay_flag_dest(
     flag_dest: PostTarget,
     plate_open: bool,
 ) -> PostTarget {
+    // `bearer` is also true when the caller passes `tags.raider`, so a raven
+    // column uses the same plate walk as packed pillagers after the breach.
     let raider = bearer || matches!(faction, Faction::Pillager);
     if !raider {
         return dest;
@@ -10128,7 +10165,7 @@ fn packed_storm_gate(
         let live = snapshots
             .iter()
             .filter(|(entity, faction)| {
-                matches!(faction, Faction::Pillager) && {
+                live_is_raider(entity.as_ref(), faction) && {
                     let p = entity.get_entity().pos.load();
                     (p.x - gx).hypot(p.z - gz) <= range
                 }
@@ -10136,9 +10173,7 @@ fn packed_storm_gate(
             .count();
         let ghost_n = ghosts
             .iter()
-            .filter(|g| {
-                matches!(g.faction, Faction::Pillager) && (g.x - gx).hypot(g.z - gz) <= range
-            })
+            .filter(|g| ghost_is_raider(g) && (g.x - gx).hypot(g.z - gz) <= range)
             .count();
         let n = live + ghost_n;
         if n >= need && best.is_none_or(|(bn, _)| n >= bn) {
@@ -10157,7 +10192,7 @@ fn nearest_gate_to_raiders(
     let mut pz = 0.0;
     let mut n = 0u32;
     for (entity, faction) in snapshots {
-        if !matches!(faction, Faction::Pillager) {
+        if !live_is_raider(entity.as_ref(), faction) {
             continue;
         }
         let p = entity.get_entity().pos.load();
@@ -10166,7 +10201,7 @@ fn nearest_gate_to_raiders(
         n += 1;
     }
     for ghost in ghosts {
-        if !matches!(ghost.faction, Faction::Pillager) {
+        if !ghost_is_raider(ghost) {
             continue;
         }
         px += ghost.x;
@@ -10365,7 +10400,7 @@ fn tick_ghosts(
                 let dest = overlay_flag_dest(
                     march_dest,
                     &ghost.faction,
-                    ghost.bearer,
+                    ghost.bearer || ghost.raider,
                     ghost.x,
                     ghost.z,
                     keep_rect,
@@ -12297,6 +12332,26 @@ mod tests {
         assert!(!raid_side_matches(RaidSide::Raven, &Faction::Pillager));
         assert_eq!(storming_count_for(24), STORMING_COUNT);
         assert_eq!(storming_count_for(200), 10);
+        assert!(should_snap_ladder(
+            false,
+            false,
+            MarchJob::Ladder,
+            true,
+            true,
+            false
+        ));
+        assert!(
+            !should_snap_ladder(true, false, MarchJob::Ladder, true, true, false),
+            "after a breach the ladder snap must not pin the column on the wall"
+        );
+        assert!(!should_snap_ladder(
+            false,
+            false,
+            MarchJob::Assault,
+            true,
+            true,
+            false
+        ));
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
@@ -12982,6 +13037,57 @@ mod tests {
         assert_eq!(raid_outcome_reason(0, 0, false, 0, 100, 90), "repelled");
         assert_eq!(raid_outcome_reason(0, 0, false, 8, 400, 100), "stuck");
         assert_eq!(raid_outcome_reason(0, 0, false, 8, 150, 100), "marching");
+        let raven: Vec<GhostSoldier> = (0..8)
+            .map(|i| GhostSoldier {
+                faction: Faction::Kingdom(KingdomId::new("raven")),
+                x: 20.5,
+                y: 64.0,
+                z: -80.0 + f64::from(i) * 0.1,
+                bearer: false,
+                raider: true,
+                job: MarchJob::Assault,
+                role: None,
+            })
+            .collect();
+        assert_eq!(
+            packed_storm_gate(
+                &[],
+                &raven,
+                &[outer, castle],
+                STORMING_RANGE,
+                STORMING_COUNT
+            )
+            .map(|g| (g.x, g.z)),
+            Some((outer.x, outer.z)),
+            "a raven column must be able to storm the gate they are standing on"
+        );
+        let flag = PostTarget {
+            x: 11,
+            y: 64,
+            z: 22,
+        };
+        let march = PostTarget { x: 20, y: 64, z: 4 };
+        let inner = crate::geom::Rect::new(0, 0, 40, 40);
+        let gatehouse = crate::geom::Rect::new(16, 0, 24, 8);
+        let dest = overlay_flag_dest(
+            march,
+            &Faction::Kingdom(KingdomId::new("raven")),
+            true,
+            20.5,
+            22.5,
+            inner,
+            gatehouse,
+            &[],
+            true,
+            false,
+            flag,
+            true,
+        );
+        assert_eq!(
+            (dest.x, dest.z),
+            (flag.x, flag.z),
+            "kingdom raiders walk the plate after the breach"
+        );
     }
 
     #[test]
