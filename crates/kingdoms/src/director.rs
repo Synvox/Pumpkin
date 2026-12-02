@@ -10139,6 +10139,15 @@ const fn ghost_materialize_range() -> f64 {
     PLAYER_CULL_RANGE
 }
 
+fn dest_inside_player_cull(players: &[(f64, f64)], dest: PostTarget) -> bool {
+    player_near_list(
+        players,
+        f64::from(dest.x) + 0.5,
+        f64::from(dest.z) + 0.5,
+        PLAYER_CULL_RANGE,
+    )
+}
+
 fn packed_raid_present(snapshot_raiders: usize, ghosts: &[GhostSoldier], camp: ScenePost) -> usize {
     let camp_x = f64::from(camp.x);
     let camp_z = f64::from(camp.z);
@@ -10458,7 +10467,32 @@ fn tick_ghosts(
         let mut keep = Vec::with_capacity(raid.ghosts.len());
         let mut respawn = Vec::new();
         for (i, mut ghost) in raid.ghosts.drain(..).enumerate() {
-            if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range()) {
+            let dest = overlay_flag_dest(
+                march_dest,
+                &ghost.faction,
+                ghost.bearer || ghost.raider,
+                ghost.x,
+                ghost.z,
+                keep_rect,
+                gatehouse_rect,
+                siege_gates,
+                breached,
+                capturing,
+                keep_dest,
+                plate_open,
+            );
+            let dest = if dest_is_plate(dest, keep_dest) {
+                plate_slot(i as i32, dest)
+            } else {
+                dest
+            };
+            // Become a body only when the walk is into the live cylinder. Dest
+            // the outer gate from the 176 ring would spawn, walk back out, and
+            // cull; with view_distance 10 that spawn sits on the sim edge and
+            // the body vanishes instead of returning to a ghost.
+            if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range())
+                && dest_inside_player_cull(player_xz, dest)
+            {
                 respawn.push(ghost);
                 continue;
             }
@@ -10466,25 +10500,6 @@ fn tick_ghosts(
                 GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
             }
             if far_tier.should_tick(i as i32, tick) {
-                let dest = overlay_flag_dest(
-                    march_dest,
-                    &ghost.faction,
-                    ghost.bearer || ghost.raider,
-                    ghost.x,
-                    ghost.z,
-                    keep_rect,
-                    gatehouse_rect,
-                    siege_gates,
-                    breached,
-                    capturing,
-                    keep_dest,
-                    plate_open,
-                );
-                let dest = if dest_is_plate(dest, keep_dest) {
-                    plate_slot(i as i32, dest)
-                } else {
-                    dest
-                };
                 slide_ghost(&mut ghost, dest);
             }
             count_ghost_presence(
@@ -12522,6 +12537,15 @@ mod tests {
             assert!(PLAYER_CULL_RANGE > crate::abstract_combat::PLAYER_LIVE_RANGE);
             assert!(crate::abstract_combat::PLAYER_LIVE_RANGE > PLAYER_SIM_RANGE);
         }
+        let player = [(0.0, 0.0)];
+        let mast = PostTarget { x: 0, y: 80, z: 0 };
+        let outer_gate = PostTarget {
+            x: 300,
+            y: 80,
+            z: 0,
+        };
+        assert!(dest_inside_player_cull(&player, mast));
+        assert!(!dest_inside_player_cull(&player, outer_gate));
     }
 
     #[test]
