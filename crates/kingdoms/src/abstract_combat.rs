@@ -5,6 +5,9 @@
 //! within [`PLAYER_LIVE_RANGE`].
 
 /// Players closer than this (blocks) force a front to materialise.
+///
+/// Ten chunks; matches the soak bot's `view_distance`. Raid ghosts rematerialise
+/// at [`crate::lod::PLAYER_CULL_RANGE`] (176), 16 blocks outside this cylinder.
 pub const PLAYER_LIVE_RANGE: f64 = 160.0;
 /// Start force-loading the battle line before the front goes live.
 pub const PLAYER_APPROACH_RANGE: f64 = 256.0;

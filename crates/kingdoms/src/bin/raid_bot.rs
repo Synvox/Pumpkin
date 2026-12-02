@@ -326,7 +326,9 @@ impl Bot {
 
         bot.send_packet(&SClientInformationConfig {
             locale: "en_us",
-            view_distance: 16,
+            // 10 chunks (160 blocks). Kingdom raid ghosts rematerialise at the
+            // 176-block cull ring, 16 blocks outside this view, then walk in.
+            view_distance: 10,
             chat_mode: VarInt(0),
             chat_colors: true,
             skin_parts: 0x7F,

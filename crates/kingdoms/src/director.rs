@@ -200,6 +200,12 @@ static HEAVY_THIS_TICK: AtomicU32 = AtomicU32::new(0);
 static REPAIR_SCAN_BUSY: AtomicBool = AtomicBool::new(false);
 static REPAIR_QUEUED_TOTAL: AtomicU32 = AtomicU32::new(0);
 static REPAIR_PLACED_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// Ghosts that spawned as real bodies while a player was inside view (160).
+static GHOST_POP_IN_VIEW: AtomicU32 = AtomicU32::new(0);
+/// Live bodies culled to ghosts while a player was inside view (160).
+static GHOST_VANISH_IN_VIEW: AtomicU32 = AtomicU32::new(0);
+/// Sliding or leftover ghosts that sat inside view (160) for a tick.
+static GHOST_IN_VIEW: AtomicU32 = AtomicU32::new(0);
 
 fn post_y_cache() -> &'static Mutex<HashMap<(i32, i32), i32>> {
     static CACHE: OnceLock<Mutex<HashMap<(i32, i32), i32>>> = OnceLock::new();
@@ -2830,10 +2836,13 @@ pub fn tick_world(world: &Arc<World>) {
         );
         let peak_mspt = f64::from(WORST_MSPT_CENTS.load(Ordering::Relaxed)) / 100.0;
         let peak_dir = f64::from(WORST_DIRECTOR_CENTS.load(Ordering::Relaxed)) / 100.0;
+        let ghost_pop = GHOST_POP_IN_VIEW.load(Ordering::Relaxed);
+        let ghost_vanish = GHOST_VANISH_IN_VIEW.load(Ordering::Relaxed);
+        let ghost_in_view = GHOST_IN_VIEW.load(Ordering::Relaxed);
         drop(dir);
         if raid_on {
             tracing::info!(
-                "kingdoms raid tick tick={tick} director_ms={ms:.2} tps={tps:.1} mspt={mspt:.2} peak_mspt={peak_mspt:.2} peak_director_ms={peak_dir:.2} defenders={def_n} raiders={raid_n} kills={def_k}/{raid_k} gate_dist={gate_d:.1}"
+                "kingdoms raid tick tick={tick} director_ms={ms:.2} tps={tps:.1} mspt={mspt:.2} peak_mspt={peak_mspt:.2} peak_director_ms={peak_dir:.2} defenders={def_n} raiders={raid_n} kills={def_k}/{raid_k} gate_dist={gate_d:.1} ghost_pop_in_view={ghost_pop} ghost_vanish_in_view={ghost_vanish} ghost_in_view={ghost_in_view}"
             );
         } else if ms > 1.0 {
             tracing::debug!(ms, tick, "kingdoms director tick");
@@ -2904,8 +2913,11 @@ fn maybe_soak_sample(world: &World, tick: u32, mspt: f64, director_ms: f64, town
     let rss_kb = process_rss_kb();
     let queued_total = REPAIR_QUEUED_TOTAL.load(Ordering::Relaxed);
     let placed_total = REPAIR_PLACED_TOTAL.load(Ordering::Relaxed);
+    let ghost_pop = GHOST_POP_IN_VIEW.load(Ordering::Relaxed);
+    let ghost_vanish = GHOST_VANISH_IN_VIEW.load(Ordering::Relaxed);
+    let ghost_in_view = GHOST_IN_VIEW.load(Ordering::Relaxed);
     let line = format!(
-        "{tick},{mspt:.2},{director_ms:.2},{entities},{tickets},{rss_kb},{raids},{bodies},{live_fronts},{abstract_fronts},{live_bodies},{towns_us},{repair_queued},{repair_placed},{queued_total},{placed_total},{},{ladders},{toppled},{ram_hits},{gate_breaks},{gate_repairs},{ram_gate_hp},{items},{arrows}\n",
+        "{tick},{mspt:.2},{director_ms:.2},{entities},{tickets},{rss_kb},{raids},{bodies},{live_fronts},{abstract_fronts},{live_bodies},{towns_us},{repair_queued},{repair_placed},{queued_total},{placed_total},{},{ladders},{toppled},{ram_hits},{gate_breaks},{gate_repairs},{ram_gate_hp},{items},{arrows},{ghost_pop},{ghost_vanish},{ghost_in_view}\n",
         u8::from(capital_lost)
     );
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -3785,6 +3797,9 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             && cull.len() < DESPAWNS_PER_TICK
             && !player_near_list(&player_xz, pos.x, pos.z, PLAYER_CULL_RANGE)
         {
+            if player_near_list(&player_xz, pos.x, pos.z, PLAYER_LIVE_RANGE) {
+                GHOST_VANISH_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             cull.push((
                 base.entity_id,
                 GhostSoldier {
@@ -10116,15 +10131,12 @@ fn ghost_is_raider(ghost: &GhostSoldier) -> bool {
     ghost.raider || matches!(ghost.faction, Faction::Pillager)
 }
 
-fn ghost_materialize_range(ghost: &GhostSoldier) -> f64 {
-    // Kingdom raiders dest the mast. Rematerialising at `PLAYER_CULL_RANGE`
-    // while the soak bot stands on the keep bounced the column on the 176
-    // ring with `occupy_hold` 0.
-    if ghost.raider && ghost.faction.is_kingdom() {
-        sim_range()
-    } else {
-        PLAYER_CULL_RANGE
-    }
+/// Distance at which a sliding ghost turns into a walking entity.
+///
+/// Always the cull ring. That ring sits outside [`PLAYER_LIVE_RANGE`] (10-chunk
+/// view), so a ghost is never on camera: it rematerialises at 176 and walks in.
+const fn ghost_materialize_range() -> f64 {
+    PLAYER_CULL_RANGE
 }
 
 fn packed_raid_present(snapshot_raiders: usize, ghosts: &[GhostSoldier], camp: ScenePost) -> usize {
@@ -10446,9 +10458,12 @@ fn tick_ghosts(
         let mut keep = Vec::with_capacity(raid.ghosts.len());
         let mut respawn = Vec::new();
         for (i, mut ghost) in raid.ghosts.drain(..).enumerate() {
-            if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range(&ghost)) {
+            if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range()) {
                 respawn.push(ghost);
                 continue;
+            }
+            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+                GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
             }
             if far_tier.should_tick(i as i32, tick) {
                 let dest = overlay_flag_dest(
@@ -10494,15 +10509,24 @@ fn tick_ghosts(
     let mut leftover = Vec::new();
     for ghost in respawn {
         if spawned.len() >= GHOST_SPAWNS_PER_TICK {
+            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+                GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             leftover.push(ghost);
             continue;
         }
         if let Some(id) = spawn_lod_body(world, town_id, &ghost) {
+            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+                GHOST_POP_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             spawned.push((
                 id,
                 ghost.raider || matches!(ghost.faction, Faction::Pillager),
             ));
         } else {
+            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+                GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             leftover.push(ghost);
         }
     }
@@ -12438,12 +12462,7 @@ mod tests {
             packed_raid_present(8, std::slice::from_ref(&at_camp), camp),
             8
         );
-        assert_eq!(ghost_materialize_range(&marching), sim_range());
-        let pillager = GhostSoldier {
-            faction: Faction::Pillager,
-            ..marching
-        };
-        assert_eq!(ghost_materialize_range(&pillager), PLAYER_CULL_RANGE);
+        assert_eq!(ghost_materialize_range(), PLAYER_CULL_RANGE);
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
@@ -12487,6 +12506,22 @@ mod tests {
         assert_eq!(crate::abstract_combat::PLAYER_APPROACH_RANGE, 256.0);
         assert_eq!(crate::lod::CIVILIAN_SLEEP_RANGE, 64.0);
         assert_eq!(crate::lod::PLAYER_CULL_RANGE, 176.0);
+    }
+
+    #[test]
+    fn raid_ghosts_materialize_outside_player_view() {
+        // 10-chunk view = 160. Cull at 11 chunks so a soak bot at
+        // view_distance 10 never sees a ghost pop in or vanish. Packed
+        // full-AI (8 chunks) is inside that view, not the rematerialise ring.
+        assert_eq!(ghost_materialize_range(), PLAYER_CULL_RANGE);
+        assert!(
+            (PLAYER_CULL_RANGE - crate::abstract_combat::PLAYER_LIVE_RANGE - 16.0).abs()
+                < f64::EPSILON
+        );
+        const {
+            assert!(PLAYER_CULL_RANGE > crate::abstract_combat::PLAYER_LIVE_RANGE);
+            assert!(crate::abstract_combat::PLAYER_LIVE_RANGE > PLAYER_SIM_RANGE);
+        }
     }
 
     #[test]
