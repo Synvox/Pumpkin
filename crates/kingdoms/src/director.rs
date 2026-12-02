@@ -38,8 +38,8 @@ use pumpkin_util::text::color::NamedColor;
 use uuid::Uuid;
 
 use crate::abstract_combat::{
-    ABSTRACT_MARCH_TICKS, ABSTRACT_PERIOD, AbstractState, PLAYER_APPROACH_RANGE, PLAYER_LIVE_RANGE,
-    hostile_raises_alarm, leftover_raid_body, near_camp, step_abstract,
+    ABSTRACT_MARCH_TICKS, ABSTRACT_PERIOD, AbstractState, CAMP_EXCLUDE, PLAYER_APPROACH_RANGE,
+    PLAYER_LIVE_RANGE, hostile_raises_alarm, leftover_raid_body, near_camp, step_abstract,
 };
 use crate::army;
 use crate::bounty::{self, BountyKind};
@@ -3355,7 +3355,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                         .filter(|(_, faction)| raid_side_matches(raid.spec.side, faction))
                         .count();
                     let present = if raid.spec.raiders >= army::LARGE_ARMY {
-                        snapshot_raiders
+                        packed_raid_present(snapshot_raiders, &raid.ghosts, raid.camp)
                     } else {
                         snapshot_raiders + raid.ghosts.len()
                     };
@@ -4969,6 +4969,18 @@ pub fn spawn_citizen(
     golem: bool,
     pos: Vector3<f64>,
 ) -> Option<i32> {
+    spawn_citizen_kind(world, town_id, kingdom, role, golem, pos, None)
+}
+
+fn spawn_citizen_kind(
+    world: &Arc<World>,
+    town_id: &str,
+    kingdom: &KingdomId,
+    role: VillagerRole,
+    golem: bool,
+    pos: Vector3<f64>,
+    raid: Option<(bool, MarchJob, ScenePost)>,
+) -> Option<i32> {
     let base: Arc<dyn EntityBase> = if golem {
         let entity = Entity::new(world.clone(), pos, &EntityType::IRON_GOLEM);
         pumpkin_core::entity::passive::iron_golem::IronGolemEntity::new(entity)
@@ -4982,6 +4994,9 @@ pub fn spawn_citizen(
             bind_golem(mob, town_id, kingdom);
         } else {
             bind_citizen(mob, town_id, kingdom, role);
+        }
+        if let Some((captain, job, camp)) = raid {
+            bind_raider(mob, town_id, captain, job, world, camp);
         }
         add_to_team(world, kingdom, &base.get_scoreboard_name());
     }
@@ -6293,23 +6308,6 @@ fn try_place_repair(world: &Arc<World>, town_id: &str, entity_id: i32, tick: u32
     true
 }
 
-fn bind_spawned_raider(
-    world: &World,
-    town_id: &str,
-    id: i32,
-    captain: bool,
-    job: MarchJob,
-    camp: ScenePost,
-) {
-    let Some(entity) = world.get_entity_by_id(id) else {
-        return;
-    };
-    let Some(mob) = entity.get_mob() else {
-        return;
-    };
-    bind_raider(mob, town_id, captain, job, world, camp);
-}
-
 fn spawn_retake_batch(
     world: &Arc<World>,
     town_id: &str,
@@ -6356,8 +6354,15 @@ fn spawn_retake_batch(
         let role = wave_combat_role(index);
         let job = tactics::job_for_wave(usize::from(index), usize::from(raiders.max(1)), approach);
         let captain = matches!(role, VillagerRole::Captain | VillagerRole::Bearer);
-        if let Some(id) = spawn_citizen(world, town_id, &kingdom, role, golem, pos) {
-            bind_spawned_raider(world, town_id, id, captain, job, post);
+        if let Some(id) = spawn_citizen_kind(
+            world,
+            town_id,
+            &kingdom,
+            role,
+            golem,
+            pos,
+            Some((captain, job, post)),
+        ) {
             spawned_ids.push(id);
         }
     }
@@ -10111,6 +10116,30 @@ fn ghost_is_raider(ghost: &GhostSoldier) -> bool {
     ghost.raider || matches!(ghost.faction, Faction::Pillager)
 }
 
+fn ghost_materialize_range(ghost: &GhostSoldier) -> f64 {
+    // Kingdom raiders dest the mast. Rematerialising at `PLAYER_CULL_RANGE`
+    // while the soak bot stands on the keep bounced the column on the 176
+    // ring with `occupy_hold` 0.
+    if ghost.raider && ghost.faction.is_kingdom() {
+        sim_range()
+    } else {
+        PLAYER_CULL_RANGE
+    }
+}
+
+fn packed_raid_present(snapshot_raiders: usize, ghosts: &[GhostSoldier], camp: ScenePost) -> usize {
+    let camp_x = f64::from(camp.x);
+    let camp_z = f64::from(camp.z);
+    let left_camp = f64::from(CAMP_EXCLUDE);
+    snapshot_raiders
+        + ghosts
+            .iter()
+            .filter(|ghost| {
+                ghost_is_raider(ghost) && (ghost.x - camp_x).hypot(ghost.z - camp_z) > left_camp
+            })
+            .count()
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "mirrors the director tick flags (breach/capture/plate)"
@@ -10361,27 +10390,19 @@ fn spawn_lod_body(world: &Arc<World>, town_id: &str, ghost: &GhostSoldier) -> Op
             let id = base.get_entity().entity_id;
             world.spawn_entity(base).then_some(id)
         }
-        Faction::Kingdom(kingdom) => {
-            let id = spawn_citizen(
-                world,
-                town_id,
-                kingdom,
-                ghost.role.unwrap_or(VillagerRole::Guard),
-                false,
-                pos,
-            )?;
-            if ghost.raider {
-                bind_spawned_raider(
-                    world,
-                    town_id,
-                    id,
-                    ghost.bearer,
-                    ghost.job,
-                    ScenePost::new(ghost.x.floor() as i32, ghost.z.floor() as i32),
-                );
-            }
-            Some(id)
-        }
+        Faction::Kingdom(kingdom) => spawn_citizen_kind(
+            world,
+            town_id,
+            kingdom,
+            ghost.role.unwrap_or(VillagerRole::Guard),
+            false,
+            pos,
+            ghost.raider.then_some((
+                ghost.bearer,
+                ghost.job,
+                ScenePost::new(ghost.x.floor() as i32, ghost.z.floor() as i32),
+            )),
+        ),
         Faction::Neutral => None,
     }
 }
@@ -10425,7 +10446,7 @@ fn tick_ghosts(
         let mut keep = Vec::with_capacity(raid.ghosts.len());
         let mut respawn = Vec::new();
         for (i, mut ghost) in raid.ghosts.drain(..).enumerate() {
-            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_CULL_RANGE) {
+            if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range(&ghost)) {
                 respawn.push(ghost);
                 continue;
             }
@@ -12393,6 +12414,36 @@ mod tests {
             true,
             false
         ));
+        let camp = ScenePost::new(1580, 457);
+        let marching = GhostSoldier {
+            faction: Faction::Kingdom(KingdomId::new("raven")),
+            x: 1400.0,
+            y: 80.0,
+            z: 560.0,
+            bearer: false,
+            raider: true,
+            job: MarchJob::Ladder,
+            role: Some(VillagerRole::Guard),
+        };
+        let at_camp = GhostSoldier {
+            x: 1580.0,
+            z: 457.0,
+            ..marching.clone()
+        };
+        assert_eq!(
+            packed_raid_present(8, std::slice::from_ref(&marching), camp),
+            9
+        );
+        assert_eq!(
+            packed_raid_present(8, std::slice::from_ref(&at_camp), camp),
+            8
+        );
+        assert_eq!(ghost_materialize_range(&marching), sim_range());
+        let pillager = GhostSoldier {
+            faction: Faction::Pillager,
+            ..marching
+        };
+        assert_eq!(ghost_materialize_range(&pillager), PLAYER_CULL_RANGE);
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
