@@ -71,8 +71,8 @@ use crate::scene::{ScenePost, TownInfoScene, TownScene};
 use crate::schedule::{self, CivilianPost};
 use crate::siege::{
     self, FLAG_MAST_FENCES, FLAG_PANEL_HEIGHT, FLAG_PANEL_WIDTH, FlagPresence, HOLD_TICKS,
-    MarchJob, TownOwner, WALL_WALK_LIFT, capture_need, flag_dist, hold_ticks, in_capture_zone,
-    in_courtyard, near_flag, on_flag_plate, owner_banner, owner_wool, tick_flag_hold,
+    MarchJob, TownOwner, WALL_WALK_LIFT, capture_need, flag_dist, hold_ticks, in_courtyard,
+    near_flag, on_flag_plate, owner_banner, owner_wool, tick_flag_hold,
 };
 use crate::sim::{SimSnapshot, write_named_snapshots_with_kills};
 use crate::tactics::{self, GateState, SiegeApproach};
@@ -10088,13 +10088,13 @@ fn overlay_flag_dest(
     dest: PostTarget,
     faction: &Faction,
     bearer: bool,
-    x: f64,
-    z: f64,
-    inner: Rect,
-    gatehouse: Rect,
+    _x: f64,
+    _z: f64,
+    _inner: Rect,
+    _gatehouse: Rect,
     gates: &[GateInfo],
-    breached: bool,
-    capturing: bool,
+    _breached: bool,
+    _capturing: bool,
     flag_dest: PostTarget,
     plate_open: bool,
 ) -> PostTarget {
@@ -10110,21 +10110,10 @@ fn overlay_flag_dest(
         }
         return dest;
     }
-    if in_capture_zone(inner, gatehouse, x, z) {
-        return flag_dest;
-    }
-    if in_courtyard(gatehouse, x, z) && (breached || capturing) {
-        return flag_dest;
-    }
-    if !gates.is_empty() && !breached && !capturing {
-        return outermost_gate_dest(gates, flag_dest);
-    }
-    // After the first hole, dest the mast. Next-ring waypoints parked the
-    // column at an inner gate far from the plate.
-    if breached || capturing {
-        return flag_dest;
-    }
-    dest
+    // Ladder (and ram after the hole): dest the mast. Sending an open-plate
+    // column to the outermost gate first is what parked 200 vs 200 in the
+    // wall blender with `occupy_hold` 0.
+    flag_dest
 }
 
 fn outermost_gate_dest(gates: &[GateInfo], flag: PostTarget) -> PostTarget {
@@ -11338,6 +11327,14 @@ fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
     }
     if raid.spec.raiders >= army::LARGE_ARMY {
         if raid.reserve_raiders == 0 {
+            // Soak only: a wiped packed front still fields a plate party so
+            // occupy_hold can tick. Tests leave KINGDOMS_SOAK_LOG unset.
+            if soaking() {
+                let need = capture_need(u32::from(raid.spec.raiders)) as u16;
+                if present < usize::from(need) {
+                    soak_queue_need(raid, need);
+                }
+            }
             return;
         }
         let need = raid
@@ -12594,8 +12591,8 @@ mod tests {
         );
         assert_eq!(
             (dest.x, dest.z),
-            (march.x, march.z),
-            "bearer waits at the gate until it falls"
+            (flag.x, flag.z),
+            "an open plate dests the mast even before a ram hole"
         );
         let dest = overlay_flag_dest(
             march,
@@ -12933,8 +12930,8 @@ mod tests {
         );
         assert_eq!(
             (dest.x, dest.z),
-            (gates[0].x, gates[0].z),
-            "before any breach the column walks the outer town gate, not the castle"
+            (flag.x, flag.z),
+            "an open plate (ladder) dests the mast, not the outer blender"
         );
         let dest = overlay_flag_dest(
             march,

@@ -444,9 +444,9 @@ async fn soak_loop(
             )
             .await;
             // Default soak: pillager `/raids` occupies (refill + plate).
-            // Packed 200 vs 200: that same pillager raid stays on the outer
-            // ladder wall and burns the finite reserve. Start the war-clock
-            // first front instead (raven-on-alder `/attacks`). Still POST
+            // Packed 200 vs 200: start the war-clock first front
+            // (raven-on-alder `/attacks`). Open-plate dest is the mast so
+            // the column is not parked at the outer blender. Still POST
             // `/attacks` every minute: 409 once the raid is running.
             if !capital_raid_active(&last_war) && args.army.is_none() {
                 let _ = post_counted(

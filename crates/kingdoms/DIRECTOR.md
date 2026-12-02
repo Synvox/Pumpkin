@@ -97,7 +97,7 @@ cargo run -p pumpkin-kingdoms --bin kingdoms-mock-director -- \
   --base http://127.0.0.1:8742 --token "$TOKEN" --town 0,0 --listen 127.0.0.1:8743
 ```
 
-Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks). Default size starts one pillager `/raids` (the soak that occupies). `--army 200` starts the war-clock first front instead (`/attacks` raven-on-alder): a packed pillager raid stays on the outer ladder wall and never holds the plate. `/attacks` still posts every minute and 409s while that raid is running, so it cannot steal the front.
+Live soak (poll `/war`, POST `/attacks` `/chat` `/adventures` once a minute, receive signed webhooks). Default size starts one pillager `/raids` (the soak that occupies). `--army 200` starts the war-clock first front (`/attacks` raven-on-alder). Open-plate packed raids dest the mast, not the outer town gate. `/attacks` still posts every minute and 409s while that raid is running, so it cannot steal the front.
 
 ```bash
 kingdoms-mock-director --soak-seconds 720 --base http://127.0.0.1:8742 \
