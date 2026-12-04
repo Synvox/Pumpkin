@@ -10495,8 +10495,8 @@ fn tick_ghosts(
             };
             // Become a body only when the walk is into the live cylinder. Dest
             // the outer gate from the 176 ring would spawn, walk back out, and
-            // cull; with view_distance 10 that spawn sits on the sim edge and
-            // the body vanishes instead of returning to a ghost.
+            // cull; on the shipped sim-10 edge that body vanishes instead of
+            // returning to a ghost.
             if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range())
                 && dest_inside_player_cull(player_xz, dest)
             {
@@ -12548,9 +12548,9 @@ mod tests {
 
     #[test]
     fn raid_ghosts_materialize_outside_player_view() {
-        // 10-chunk view = 160. Cull at 11 chunks so a soak bot at
-        // view_distance 10 never sees a ghost pop in or vanish. Packed
-        // full-AI (8 chunks) is inside that view, not the rematerialise ring.
+        // Live cylinder is 10 chunks (160). Cull at 11 chunks. Packed
+        // full-AI (8 chunks) is inside that cylinder, not the rematerialise
+        // ring. Soak bot view_distance is the shipped 16, same as round 25.
         assert_eq!(ghost_materialize_range(), PLAYER_CULL_RANGE);
         assert!(
             (PLAYER_CULL_RANGE - crate::abstract_combat::PLAYER_LIVE_RANGE - 16.0).abs()

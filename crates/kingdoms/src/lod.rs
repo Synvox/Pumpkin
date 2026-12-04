@@ -3,9 +3,9 @@
 //! Far / idle combatants skip most ticks. Path searches are capped per tick.
 //! Target acquisition uses 16-block spatial buckets instead of scanning the
 //! whole town. Packed full-fidelity AI stays on inside [`PLAYER_SIM_RANGE`]
-//! (8 chunks). Client view is 10 chunks ([`crate::abstract_combat::PLAYER_LIVE_RANGE`]).
-//! Ghosts exist only beyond [`PLAYER_CULL_RANGE`] (11 chunks) and rematerialise
-//! there as walking entities, so they never pop in or vanish on camera.
+//! (8 chunks). The live cylinder is 10 chunks
+//! ([`crate::abstract_combat::PLAYER_LIVE_RANGE`]). Ghosts exist only beyond
+//! [`PLAYER_CULL_RANGE`] (11 chunks) and rematerialise there as walking entities.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,7 +27,7 @@ pub const CIVILIAN_SLEEP_RANGE: f64 = 64.0;
 /// Soldiers inside this keep full-fidelity think; LOD only applies farther
 /// out. Used when [`crate::army::LARGE_ARMY`] is in the field. Default-size
 /// fights keep master's 64-block range ([`CIVILIAN_SLEEP_RANGE`]). This is
-/// inside a 10-chunk client view, not the rematerialise ring.
+/// inside the 10-chunk live cylinder, not the rematerialise ring.
 pub const PLAYER_SIM_RANGE: f64 = 128.0;
 
 /// Sim range for the configured army. Default (24) matches master.
@@ -42,8 +42,8 @@ pub fn sim_range() -> f64 {
 /// Outside this, raid bodies despawn to a sliding ghost (back to LOD).
 ///
 /// 11 chunks. Kept above [`crate::abstract_combat::PLAYER_LIVE_RANGE`] (10-chunk
-/// view, 160 blocks) so a ghost rematerialises 16 blocks outside camera and
-/// walks in as a real entity. Never pop in or vanish where a player can see it.
+/// live cylinder, 160 blocks) so a ghost rematerialises 16 blocks outside that
+/// cylinder and walks in as a real entity.
 pub const PLAYER_CULL_RANGE: f64 = 176.0;
 
 /// How often a combatant should run AI this tick.
