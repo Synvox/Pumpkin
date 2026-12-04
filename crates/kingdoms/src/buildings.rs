@@ -1,8 +1,13 @@
 //! Civilian lots and building kinds. Facades use WFC; volumes are parametric.
+//!
+//! Round 41 mixes whole WFC buildings (cottages, longhouses, townhouses,
+//! workshops, guildhalls) with the hand-coded house stamper.
 
 use crate::geom::{Dir, Rect};
 use crate::rng::TownRng;
-use crate::wfc::collapse_facade;
+use crate::wfc::{
+    BuildingSpec, WfcArchetype, WfcCollapse, collapse_building, collapse_facade, mix_wfc,
+};
 
 /// Kind of civilian building.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -179,6 +184,36 @@ impl BuildingKind {
     }
 }
 
+/// Which WFC archetype a civilian lot should stamp, if any.
+///
+/// Mixes with hand-coded houses: about half of cottages, timber frames,
+/// townhouses, longhouses and smithies. Layout (footprint, kind) is unchanged
+/// so [`crate::plan::PLAN_CACHE_VERSION`] stays put.
+#[must_use]
+pub fn wfc_archetype_for(kind: BuildingKind, seed: u64) -> Option<WfcArchetype> {
+    if !matches!(
+        kind,
+        BuildingKind::Cottage
+            | BuildingKind::Timber
+            | BuildingKind::Townhouse
+            | BuildingKind::Longhouse
+            | BuildingKind::Blacksmith
+    ) {
+        return None;
+    }
+    if !mix_wfc(seed) {
+        return None;
+    }
+    Some(match kind {
+        BuildingKind::Blacksmith => WfcArchetype::Workshop,
+        BuildingKind::Longhouse if seed % 7 == 0 => WfcArchetype::Guildhall,
+        BuildingKind::Longhouse => WfcArchetype::Longhouse,
+        BuildingKind::Townhouse | BuildingKind::Timber => WfcArchetype::Townhouse,
+        BuildingKind::Cottage => WfcArchetype::Cottage,
+        _ => return None,
+    })
+}
+
 /// Pitched roof form for a civilian lot. Desert lots stay flat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HouseRoofKind {
@@ -197,12 +232,38 @@ pub struct Lot {
     pub seed: u64,
     /// Collapsed front facade, row-major, height = 3.
     pub facade: Vec<u8>,
+    /// Whole-building WFC grid when this lot is a mixed WFC house.
+    pub wfc: Option<WfcCollapse>,
 }
 
 impl Lot {
     /// Builds a lot and collapses its front facade.
     #[must_use]
     pub fn new(id: u16, kind: BuildingKind, rect: Rect, facing: Dir, seed: u64) -> Self {
+        Self::build(id, kind, rect, facing, seed, wfc_archetype_for(kind, seed))
+    }
+
+    /// Builds a lot that always collapses the given WFC archetype.
+    #[must_use]
+    pub fn wfc_new(
+        id: u16,
+        kind: BuildingKind,
+        rect: Rect,
+        facing: Dir,
+        seed: u64,
+        archetype: WfcArchetype,
+    ) -> Self {
+        Self::build(id, kind, rect, facing, seed, Some(archetype))
+    }
+
+    fn build(
+        id: u16,
+        kind: BuildingKind,
+        rect: Rect,
+        facing: Dir,
+        seed: u64,
+        archetype: Option<WfcArchetype>,
+    ) -> Self {
         let mut rng = TownRng::new(seed);
         let width = match facing {
             Dir::North | Dir::South => rect.width(),
@@ -210,6 +271,11 @@ impl Lot {
         } as usize;
         let door = width / 2;
         let facade = collapse_facade(&mut rng, width.max(3), 3, Some(door));
+        let wfc = archetype.map(|arch| {
+            let mut wrng = TownRng::salted(seed, 0x051F_CB1D, u64::from(id));
+            let pitch = if (seed >> 3) % 3 == 0 { 2 } else { 1 };
+            collapse_building(&mut wrng, BuildingSpec::for_rect(arch, rect, facing, pitch))
+        });
         Self {
             id,
             kind,
@@ -217,7 +283,31 @@ impl Lot {
             facing,
             seed,
             facade,
+            wfc,
         }
+    }
+
+    /// Jetty / eave overhang, including WFC guildhalls on civic lots.
+    #[must_use]
+    pub fn uses_overhang(&self) -> bool {
+        self.kind.uses_house_overhang()
+            || self.wfc.as_ref().is_some_and(|wfc| wfc.archetype.jetties())
+    }
+
+    /// Wall height used by the stamper and eave ring.
+    #[must_use]
+    pub fn wall_h(&self) -> i32 {
+        self.wfc
+            .as_ref()
+            .map_or(self.kind.wall_h(), |wfc| wfc.archetype.wall_h())
+    }
+
+    /// Storeys used by the stamper.
+    #[must_use]
+    pub fn stories(&self) -> i32 {
+        self.wfc
+            .as_ref()
+            .map_or(self.kind.stories(), |wfc| wfc.archetype.stories())
     }
 
     /// Roof form from the lot seed so neighbouring houses do not match.

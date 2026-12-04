@@ -19,6 +19,7 @@ use crate::geom::{Dir, Rect, bresenham, dist2_to_segment, isqrt};
 use crate::interior;
 use crate::palette::{Palette, PaletteKind, stair_state};
 use crate::plan::TownPlan;
+use crate::wfc::{ModuleRole, RoofPiece, WfcArchetype};
 
 /// Distinctive well-floor block used by tests and `/locatetown` checks.
 pub const MARKER_FLOOR: &Block = &Block::MOSSY_COBBLESTONE;
@@ -6148,6 +6149,25 @@ fn place_house_dormer(
     }
 }
 
+fn place_wfc_dormer(
+    sink: &mut impl BlockSink,
+    lot: &Lot,
+    x: i32,
+    eaves_y: i32,
+    z: i32,
+    palette: &Palette,
+    pitch: i32,
+) {
+    let rect = lot.rect;
+    if !rect.on_edge(x, z) || rect.is_corner(x, z) {
+        return;
+    }
+    let (roof_y, roof_dir) = house_roof_y(lot, x, z, eaves_y, pitch, false);
+    sink.put(x, roof_y, z, Block::GLASS_PANE.default_state);
+    sink.put(x, roof_y + 1, z, palette.log);
+    sink.put(x, roof_y + 2, z, stair_state(palette.roof, roof_dir));
+}
+
 fn house_stone_ground(lot: &Lot) -> bool {
     matches!(
         lot.kind,
@@ -6521,6 +6541,21 @@ fn place_building(
     palette: &Palette,
 ) {
     let floor = lot_stamp_floor(plan, lot, x, z);
+    if lot.wfc.is_some() {
+        place_house(sink, plan, lot, x, floor, ground, z, palette);
+        if lot
+            .wfc
+            .as_ref()
+            .is_some_and(|wfc| wfc.archetype == WfcArchetype::Workshop)
+            && x == lot.rect.center().0
+            && z == lot.rect.center().1
+        {
+            sink.put(x, floor + 1, z, Block::ANVIL.default_state);
+            sink.put(x, floor + 2, z, Block::CAMPFIRE.default_state);
+        }
+        widen_piling(sink, plan, x, floor, ground, z, palette);
+        return;
+    }
     match lot.kind {
         BuildingKind::Watermill => place_watermill(sink, plan, lot, x, floor, ground, z, palette),
         BuildingKind::Barn if lot.rect.width() <= 9 && lot.rect.depth() <= 8 => {
@@ -6598,6 +6633,16 @@ fn place_staddle_granary(
     }
 }
 
+fn wfc_role(lot: &Lot, x: i32, z: i32) -> Option<ModuleRole> {
+    lot.wfc.as_ref().and_then(|wfc| wfc.role_at(x, z, lot.rect))
+}
+
+fn house_pitch(lot: &Lot, palette: &Palette) -> i32 {
+    lot.wfc
+        .as_ref()
+        .map_or_else(|| roof_pitch(palette), |wfc| i32::from(wfc.pitch).max(1))
+}
+
 fn place_house(
     sink: &mut impl BlockSink,
     plan: &TownPlan,
@@ -6608,20 +6653,43 @@ fn place_house(
     z: i32,
     palette: &Palette,
 ) {
+    place_house_in(sink, Some(plan), lot, x, floor, ground, z, palette);
+}
+
+fn place_house_in(
+    sink: &mut impl BlockSink,
+    plan: Option<&TownPlan>,
+    lot: &Lot,
+    x: i32,
+    floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
     foundation(sink, x, floor, ground, z, palette);
     let r = lot.rect;
-    let wall_h = lot.kind.wall_h();
+    let wall_h = lot.wall_h();
     let eaves = floor + wall_h;
     let desert = palette.kind == PaletteKind::Sandstone;
-    let pitch = roof_pitch(palette);
+    let pitch = house_pitch(lot, palette);
     let (roof_y, _) = house_roof_y(lot, x, z, eaves, pitch, desert);
-    let timber = lot.kind.timber_frame() && !desert;
-    let stone_ground = house_stone_ground(lot);
+    let timber = (lot.kind.timber_frame() || lot.wfc.is_some()) && !desert;
+    let stone_ground = house_stone_ground(lot)
+        || wfc_role(lot, x, z).is_some_and(|role| {
+            matches!(
+                role,
+                ModuleRole::PlinthBay | ModuleRole::Chimney | ModuleRole::Corner
+            )
+        });
     let plaster = house_plaster(lot, palette);
     let mix = ((x.wrapping_mul(5) + z.wrapping_mul(11) + lot.id as i32) as u8).wrapping_add(3);
     let edge = r.on_edge(x, z);
     let front = is_front(lot, x, z);
-    let door = front && x == door_x(lot) && z == door_z(lot);
+    let role = wfc_role(lot, x, z);
+    let door = role.map_or_else(
+        || front && x == door_x(lot) && z == door_z(lot),
+        ModuleRole::is_door,
+    );
     let wall_top = if desert { eaves } else { roof_y };
     if edge {
         sink.put(x, floor, z, palette.house_stone(mix));
@@ -6636,20 +6704,32 @@ fn place_house(
             },
         );
         for y in floor + 2..=wall_top {
-            let storey_seam = !desert && (y - floor) % 4 == 0;
+            let dy = y - floor;
+            let storey_seam = !desert && dy % 4 == 0;
             let stud = match lot.facing {
                 Dir::North | Dir::South => (x - r.min_x) % 3 == 0,
                 Dir::East | Dir::West => (z - r.min_z) % 3 == 0,
             };
+            let window = role.map_or_else(
+                || window_here(lot, x, z, dy),
+                |role| role.is_window() && (dy == 3 || dy == 7 || dy == 10) && y < eaves,
+            );
             let b = if desert {
-                if window_here(lot, x, z, y - floor) && y < eaves {
+                if window {
                     Block::GLASS_PANE.default_state
                 } else {
                     palette.house_stone((mix.wrapping_add(y as u8)) % 8)
                 }
-            } else if r.is_corner(x, z) || storey_seam || (timber && stud) {
+            } else if role.is_some_and(ModuleRole::is_chimney) {
+                palette.cobble
+            } else if r.is_corner(x, z)
+                || role.is_some_and(ModuleRole::is_post)
+                || storey_seam
+                || (timber && stud)
+                || role.is_some_and(ModuleRole::is_beam) && stud
+            {
                 palette.log
-            } else if window_here(lot, x, z, y - floor) {
+            } else if window {
                 Block::GLASS_PANE.default_state
             } else if timber {
                 plaster
@@ -6679,20 +6759,26 @@ fn place_house(
                     palette.log
                 },
             );
-            if lot.kind == BuildingKind::Tavern {
+            if lot.kind == BuildingKind::Tavern
+                && let Some(plan) = plan
+            {
                 let sx = x + lot.facing.dx();
                 let sz = z + lot.facing.dz();
                 put_front_sign(sink, plan, sx, floor + 3, sz, palette);
             }
-        } else if front && !r.is_corner(x, z) && (x.wrapping_mul(7) + z + lot.id as i32) % 8 == 0 {
+        } else if front
+            && !r.is_corner(x, z)
+            && (x.wrapping_mul(7) + z + lot.id as i32) % 8 == 0
+            && let Some(plan) = plan
+        {
             let sx = x + lot.facing.dx();
             let sz = z + lot.facing.dz();
             put_front_sign(sink, plan, sx, floor + 2, sz, palette);
         }
-        if front && !door && (x + z) % 4 == 1 {
+        if (front && !door && (x + z) % 4 == 1) || role.is_some_and(ModuleRole::is_shutter) {
             sink.put(x, floor + 2, z, Block::OAK_TRAPDOOR.default_state);
         }
-        if r.is_corner(x, z) {
+        if r.is_corner(x, z) || role.is_some_and(ModuleRole::is_post) {
             for y in floor..=wall_top {
                 sink.put(
                     x,
@@ -6712,32 +6798,58 @@ fn place_house(
     } else {
         clear_above(sink, x, floor + 1, roof_y - 1, z);
         sink.put(x, floor, z, palette.planks);
-        for s in 1..lot.kind.stories() {
+        for s in 1..lot.stories() {
             let y = floor + s * 4;
             if y < roof_y {
                 sink.put(x, y, z, palette.planks);
             }
         }
-        interior::furnish_house(
-            sink,
-            lot.kind,
-            r,
-            x,
-            floor,
-            z,
-            roof_y,
-            lot.kind.stories(),
-            palette,
-        );
+        if let Some(role) = role {
+            interior::furnish_wfc_cell(
+                sink,
+                role,
+                x,
+                floor,
+                z,
+                roof_y,
+                lot.stories(),
+                palette,
+                lot.facing,
+            );
+        } else {
+            interior::furnish_house(
+                sink,
+                lot.kind,
+                r,
+                x,
+                floor,
+                z,
+                roof_y,
+                lot.stories(),
+                palette,
+            );
+        }
     }
     place_lot_roof(sink, lot, x, eaves, z, palette, pitch, desert);
     // Hillside cut must run before the dormer bump: it airs roof_y+1..ground,
     // which would otherwise strip the stair cap and leave a pane as the top.
-    clear_hill_above_roof(sink, x, roof_y, ground, z, r.is_corner(x, z) && !front);
+    let keep_chimney = (r.is_corner(x, z) && !front && lot.wfc.is_none())
+        || role.is_some_and(ModuleRole::is_chimney);
+    clear_hill_above_roof(sink, x, roof_y, ground, z, keep_chimney);
     if !desert {
-        place_house_dormer(sink, lot, x, eaves, z, palette, pitch, desert);
+        if lot
+            .wfc
+            .as_ref()
+            .is_some_and(|wfc| wfc.roof_at(x, z, lot.rect) == RoofPiece::Dormer)
+        {
+            place_wfc_dormer(sink, lot, x, eaves, z, palette, pitch);
+        } else if lot.wfc.is_none() {
+            place_house_dormer(sink, lot, x, eaves, z, palette, pitch, desert);
+        }
     }
-    if r.is_corner(x, z) && !front {
+    if role.is_some_and(ModuleRole::is_chimney)
+        || (lot.wfc.is_none() && r.is_corner(x, z) && !front)
+    {
         for y in roof_y..=roof_y + 3 {
             sink.put(x, y, z, palette.house_stone(mix));
         }
@@ -8515,7 +8627,7 @@ fn place_eave(
 ) {
     sink.put(x, ground, z, palette.grass);
     if let Some(lot) = nearest_eave_lot(plan, x, z) {
-        if !lot.kind.uses_house_overhang()
+        if !lot.uses_overhang()
             || (lot.kind == BuildingKind::Blacksmith
                 && plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold))
         {
@@ -8538,7 +8650,7 @@ fn place_eave(
             {
                 crate::scenes::WAR_TOWER_H
             } else {
-                lot.kind.wall_h()
+                lot.wall_h()
             };
         if palette.kind == PaletteKind::Sandstone {
             let arcade = (x + z) % 2 == 0;
@@ -8598,8 +8710,10 @@ fn place_eave(
             // A jetty into a one-block alley reads as a timber wall standing
             // on its own beside the neighbour.
             if !squeezed
-                && lot.kind.stories() >= 2
-                && (lot.kind.timber_frame() || lot.kind == BuildingKind::TownHall)
+                && lot.stories() >= 2
+                && (lot.kind.timber_frame()
+                    || lot.kind == BuildingKind::TownHall
+                    || lot.uses_overhang())
             {
                 place_jetty(sink, lot, x, lot_floor, z, palette);
             }
@@ -8646,7 +8760,7 @@ fn place_jetty(
     z: i32,
     palette: &Palette,
 ) {
-    let stories = lot.kind.stories().min(3);
+    let stories = lot.stories().min(3);
     for s in 1..stories {
         let y = floor + s * 4;
         sink.put(x, y, z, palette.log);
@@ -11026,6 +11140,99 @@ impl BlockSink for VolumeSink {
     fn floor_min(&self) -> i32 {
         self.min_y
     }
+}
+
+/// Stamps one WFC lot onto a sloped height function for tests and renders.
+#[must_use]
+pub fn stamp_wfc_preview(
+    lot: &Lot,
+    palette: &Palette,
+    height_at: impl Fn(i32, i32) -> i32,
+) -> VolumeSink {
+    let r = lot.rect.inflate(4);
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for z in r.min_z..=r.max_z {
+        for x in r.min_x..=r.max_x {
+            let h = height_at(x, z);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+    }
+    let mut volume = VolumeSink::for_bounds(r.min_x, r.min_z, r.max_x, r.max_z, lo - 16, hi + 40);
+    for z in r.min_z..=r.max_z {
+        for x in r.min_x..=r.max_x {
+            let surface = height_at(x, z);
+            let ground = surface - 1;
+            let bottom = (ground - 10).max(volume.min_y);
+            for y in bottom..=ground {
+                let block = if y == ground {
+                    palette.grass
+                } else if ground - y >= 3 {
+                    palette.andesite
+                } else {
+                    Block::DIRT.default_state
+                };
+                volume.put(x, y, z, block);
+            }
+        }
+    }
+    let mut sum = 0i32;
+    let mut n = 0i32;
+    for z in lot.rect.min_z..=lot.rect.max_z {
+        for x in lot.rect.min_x..=lot.rect.max_x {
+            sum += height_at(x, z);
+            n += 1;
+        }
+    }
+    let floor = (sum / n.max(1)).max(lo);
+    for z in lot.rect.min_z..=lot.rect.max_z {
+        for x in lot.rect.min_x..=lot.rect.max_x {
+            let ground = height_at(x, z) - 1;
+            place_house_in(&mut volume, None, lot, x, floor, ground, z, palette);
+        }
+    }
+    if lot.uses_overhang() {
+        for z in lot.rect.min_z - 1..=lot.rect.max_z + 1 {
+            for x in lot.rect.min_x - 1..=lot.rect.max_x + 1 {
+                if lot.rect.contains(x, z) {
+                    continue;
+                }
+                if !Dir::ALL
+                    .iter()
+                    .any(|dir| lot.rect.contains(x - dir.dx(), z - dir.dz()))
+                {
+                    continue;
+                }
+                let ground = height_at(x, z) - 1;
+                place_preview_eave(&mut volume, lot, x, floor, ground, z, palette);
+            }
+        }
+    }
+    volume
+}
+
+fn place_preview_eave(
+    sink: &mut impl BlockSink,
+    lot: &Lot,
+    x: i32,
+    floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    let eaves = floor + lot.wall_h();
+    let face = Dir::ALL
+        .iter()
+        .copied()
+        .find(|dir| lot.rect.contains(x - dir.dx(), z - dir.dz()))
+        .unwrap_or(Dir::South);
+    if lot.stories() >= 2 {
+        place_jetty(sink, lot, x, floor, z, palette);
+    }
+    sink.put(x, eaves - 1, z, stair_state(palette.stairs, face));
+    sink.put(x, eaves, z, stair_state(palette.stairs, face));
+    let _ = ground;
 }
 
 /// Fills terrain from the plan height grid, then stamps the town.
