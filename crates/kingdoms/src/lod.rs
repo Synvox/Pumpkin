@@ -2,8 +2,10 @@
 //!
 //! Far / idle combatants skip most ticks. Path searches are capped per tick.
 //! Target acquisition uses 16-block spatial buckets instead of scanning the
-//! whole town. Full-fidelity AI stays on for anyone inside client view
-//! ([`PLAYER_SIM_RANGE`]); LOD only applies outside that.
+//! whole town. Packed full-fidelity AI stays on inside [`PLAYER_SIM_RANGE`]
+//! (8 chunks). The live cylinder is 10 chunks
+//! ([`crate::abstract_combat::PLAYER_LIVE_RANGE`]). Ghosts exist only beyond
+//! [`PLAYER_CULL_RANGE`] (11 chunks) and rematerialise there as walking entities.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,11 +22,12 @@ pub const ACQUIRE_RANGE: f64 = 28.0;
 pub const ALARM_RANGE: f64 = 48.0;
 /// Idle civilians / guards farther than this from every player sleep.
 pub const CIVILIAN_SLEEP_RANGE: f64 = 64.0;
-/// Packed-siege client view (8-chunk tracking cylinder).
+/// Packed-siege full-AI cylinder (8 chunks).
 ///
 /// Soldiers inside this keep full-fidelity think; LOD only applies farther
 /// out. Used when [`crate::army::LARGE_ARMY`] is in the field. Default-size
-/// fights keep master's 64-block range ([`CIVILIAN_SLEEP_RANGE`]).
+/// fights keep master's 64-block range ([`CIVILIAN_SLEEP_RANGE`]). This is
+/// inside the 10-chunk live cylinder, not the rematerialise ring.
 pub const PLAYER_SIM_RANGE: f64 = 128.0;
 
 /// Sim range for the configured army. Default (24) matches master.
@@ -37,8 +40,10 @@ pub fn sim_range() -> f64 {
     }
 }
 /// Outside this, raid bodies despawn to a sliding ghost (back to LOD).
-/// Kept above [`crate::abstract_combat::PLAYER_LIVE_RANGE`] so a player at a
-/// town gate still sees the camp line as live bodies, not ghosts.
+///
+/// 11 chunks. Kept above [`crate::abstract_combat::PLAYER_LIVE_RANGE`] (10-chunk
+/// live cylinder, 160 blocks) so a ghost rematerialises 16 blocks outside that
+/// cylinder and walks in as a real entity.
 pub const PLAYER_CULL_RANGE: f64 = 176.0;
 
 /// How often a combatant should run AI this tick.
@@ -354,6 +359,10 @@ mod tests {
         assert_eq!(CIVILIAN_SLEEP_RANGE, 64.0);
         assert!((PLAYER_SIM_RANGE - 128.0).abs() < f64::EPSILON);
         assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
+        const {
+            assert!(PLAYER_CULL_RANGE > crate::abstract_combat::PLAYER_LIVE_RANGE);
+            assert!(crate::abstract_combat::PLAYER_LIVE_RANGE > PLAYER_SIM_RANGE);
+        }
     }
 
     #[test]

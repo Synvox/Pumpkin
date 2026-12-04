@@ -5,6 +5,10 @@
 //! within [`PLAYER_LIVE_RANGE`].
 
 /// Players closer than this (blocks) force a front to materialise.
+///
+/// Ten chunks. Raid ghosts rematerialise at [`crate::lod::PLAYER_CULL_RANGE`]
+/// (176), 16 blocks outside this live cylinder. The soak uses the shipped
+/// Java `view_distance` 16 / `simulation_distance` 10 (same as round 25).
 pub const PLAYER_LIVE_RANGE: f64 = 160.0;
 /// Start force-loading the battle line before the front goes live.
 pub const PLAYER_APPROACH_RANGE: f64 = 256.0;

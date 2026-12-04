@@ -891,9 +891,12 @@ pub fn bind_raider(
     _camp: ScenePost,
 ) {
     let entity = mob.get_entity();
+    // Vanilla raid mobs are persistent. Rematerialise is at 176, outside the
+    // 128-block monster despawn ring; without this the new body is removed
+    // and the ghost is already consumed.
     mob.get_mob_entity()
         .persistence_required
-        .store(false, Ordering::Relaxed);
+        .store(true, Ordering::Relaxed);
     mob.get_mob_entity().set_director_driven(true);
     tag(entity, TAG_RAIDER);
     tag(entity, TAG_WIRED);

@@ -4,8 +4,9 @@
 //! victory. Lines are rate-limited per town and event. `POST /lines` lets the
 //! Sails director override the default text without pausing the war clock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pumpkin_core::entity::player::Player;
 use pumpkin_core::world::World;
@@ -15,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 /// How close a player must be (blocks) to hear a captain.
 pub const CHAT_RANGE: f64 = 48.0;
+/// Lines kept for `GET /chat`.
+pub const RECENT_CAP: usize = 64;
 /// Minimum ticks between the same shout kind in one town (~10 s).
 pub const CHAT_COOLDOWN_TICKS: u32 = 200;
 /// Per-player gap for squad IC replies (~1 s). Town captain lines do not share this.
@@ -79,9 +82,66 @@ impl ShoutKind {
 }
 
 static LINES: OnceLock<Mutex<HashMap<ShoutKind, String>>> = OnceLock::new();
+static RECENT: OnceLock<Mutex<VecDeque<ChatLine>>> = OnceLock::new();
 
 fn line_store() -> &'static Mutex<HashMap<ShoutKind, String>> {
     LINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn recent_store() -> &'static Mutex<VecDeque<ChatLine>> {
+    RECENT.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// One line a Sails director can poll on `GET /chat`.
+#[derive(Clone, Debug)]
+pub struct ChatLine {
+    pub at: u64,
+    pub name: String,
+    pub message: String,
+    pub kind: &'static str,
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Append a line, dropping the oldest when over [`RECENT_CAP`].
+pub fn record(name: &str, message: &str, kind: &'static str) {
+    let name = name.trim();
+    let message = message.trim();
+    if name.is_empty() || message.is_empty() {
+        return;
+    }
+    let line = ChatLine {
+        at: unix_secs(),
+        name: name.chars().take(32).collect(),
+        message: message.chars().take(256).collect(),
+        kind,
+    };
+    let mut q = recent_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    push_recent(&mut q, line);
+}
+
+fn push_recent(q: &mut VecDeque<ChatLine>, line: ChatLine) {
+    if q.len() >= RECENT_CAP {
+        q.pop_front();
+    }
+    q.push_back(line);
+}
+
+/// Snapshot of the recent chat ring, oldest first.
+#[must_use]
+pub fn recent() -> Vec<ChatLine> {
+    recent_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect()
 }
 
 /// Override or clear the spoken line for `kind`. Empty text restores the default.
@@ -233,6 +293,7 @@ pub fn try_shout_as(
         heard = n,
         "kingdoms captain shout"
     );
+    record(speaker, &text, "captain");
     true
 }
 
@@ -379,6 +440,36 @@ mod tests {
         const { assert!(SQUAD_REPLY_COOLDOWN_TICKS < CHAT_COOLDOWN_TICKS) };
         // Follow then hold 4 s apart (soak bot) always prints.
         assert!(squad_reply_ready(Some(100), 180));
+    }
+
+    #[test]
+    fn recent_chat_caps_and_drops_oldest() {
+        let mut q = VecDeque::new();
+        for i in 0..RECENT_CAP + 4 {
+            push_recent(
+                &mut q,
+                ChatLine {
+                    at: i as u64,
+                    name: "Herald".to_owned(),
+                    message: format!("line {i}"),
+                    kind: "herald",
+                },
+            );
+        }
+        assert_eq!(q.len(), RECENT_CAP);
+        assert_eq!(q.front().unwrap().message, "line 4");
+        assert_eq!(
+            q.back().unwrap().message,
+            format!("line {}", RECENT_CAP + 3)
+        );
+        record("", "ignored", "player");
+        record("Herald", "", "herald");
+        record("Herald", "The gate is down", "herald");
+        assert!(
+            recent()
+                .iter()
+                .any(|l| l.name == "Herald" && l.message.contains("gate"))
+        );
     }
 
     #[test]
