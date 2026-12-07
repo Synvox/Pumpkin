@@ -395,7 +395,9 @@ async fn soak_loop(
     log: &mut Log,
 ) -> Value {
     let mut counts = SoakCounts::new();
+    let (raid_size, raid_defenders) = args.army.unwrap_or((args.size, args.defenders));
     if let Some((size, defenders)) = args.army {
+        // Branch HTTP. Master's overlay is `/kingdom army` from the soak bot.
         let _ = post_counted(
             client,
             base,
@@ -445,9 +447,9 @@ async fn soak_loop(
             .await;
             // Default soak: pillager `/raids` occupies (refill + plate).
             // Packed 200 vs 200: start the war-clock first front
-            // (raven-on-alder `/attacks`). Open-plate dest is the mast so
-            // the column is not parked at the outer blender. Still POST
-            // `/attacks` every minute: 409 once the raid is running.
+            // (raven-on-alder `/attacks`). Master's HTTP has no `/attacks`;
+            // fall back to `/raids` at the army size so that side still fights.
+            // Still POST `/attacks` every minute: 409 once the raid is running.
             if !capital_raid_active(&last_war) && args.army.is_none() {
                 let _ = post_counted(
                     client,
@@ -468,10 +470,31 @@ async fn soak_loop(
             let attack = json!({
                 "kingdom": soak_attack_kingdom(&last_war),
                 "town": "0,0",
-                "size": args.size,
-                "defenders": args.defenders,
+                "size": raid_size,
+                "defenders": raid_defenders,
             });
-            let _ = post_counted(client, base, "/attacks", auth, &attack, &mut counts, log).await;
+            let attack_status =
+                post_counted(client, base, "/attacks", auth, &attack, &mut counts, log).await;
+            if args.army.is_some()
+                && !capital_raid_active(&last_war)
+                && !matches!(attack_status, 200..=299 | 409)
+            {
+                let _ = post_counted(
+                    client,
+                    base,
+                    "/raids",
+                    auth,
+                    &json!({
+                        "town": "0,0",
+                        "size": raid_size,
+                        "defenders": raid_defenders,
+                        "side": "pillager",
+                    }),
+                    &mut counts,
+                    log,
+                )
+                .await;
+            }
             let _ = post_counted(
                 client,
                 base,
