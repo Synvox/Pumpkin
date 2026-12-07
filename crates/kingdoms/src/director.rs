@@ -38,8 +38,8 @@ use pumpkin_util::text::color::NamedColor;
 use uuid::Uuid;
 
 use crate::abstract_combat::{
-    ABSTRACT_MARCH_TICKS, ABSTRACT_PERIOD, AbstractState, PLAYER_APPROACH_RANGE, PLAYER_LIVE_RANGE,
-    hostile_raises_alarm, leftover_raid_body, near_camp, step_abstract,
+    ABSTRACT_MARCH_TICKS, ABSTRACT_PERIOD, AbstractState, CAMP_EXCLUDE, PLAYER_APPROACH_RANGE,
+    hostile_raises_alarm, leftover_raid_body, near_camp, player_live_range, step_abstract,
 };
 use crate::army;
 use crate::bounty::{self, BountyKind};
@@ -58,8 +58,8 @@ use crate::goals::{
 };
 use crate::info::{GateInfo, GateKind, TownInfo};
 use crate::lod::{
-    ACQUIRE_RANGE, ALARM_RANGE, CIVILIAN_SLEEP_RANGE, DEFAULT_PATH_CAP, LodTier, PLAYER_CULL_RANGE,
-    PLAYER_SIM_RANGE, PathBudget, SpatialBuckets, sim_range,
+    ACQUIRE_RANGE, ALARM_RANGE, CIVILIAN_SLEEP_RANGE, DEFAULT_PATH_CAP, LodTier, PathBudget,
+    SpatialBuckets, player_cull_range, player_sim_range, sim_range,
 };
 use crate::raid::{
     RaidSide, RaidSpec, WAVE_ADVANCE_REMAINING, WAVE_SPACING_TICKS, WaveMember, compose_wave_for,
@@ -71,8 +71,8 @@ use crate::scene::{ScenePost, TownInfoScene, TownScene};
 use crate::schedule::{self, CivilianPost};
 use crate::siege::{
     self, FLAG_MAST_FENCES, FLAG_PANEL_HEIGHT, FLAG_PANEL_WIDTH, FlagPresence, HOLD_TICKS,
-    MarchJob, TownOwner, WALL_WALK_LIFT, capture_need, flag_dist, hold_ticks, in_capture_zone,
-    in_courtyard, near_flag, on_flag_plate, owner_banner, owner_wool, tick_flag_hold,
+    MarchJob, TownOwner, WALL_WALK_LIFT, capture_need, flag_dist, hold_ticks, in_courtyard,
+    near_flag, on_flag_plate, owner_banner, owner_wool, tick_flag_hold,
 };
 use crate::sim::{SimSnapshot, write_named_snapshots_with_kills};
 use crate::tactics::{self, GateState, SiegeApproach};
@@ -176,8 +176,13 @@ const DROPS_PER_TICK: usize = 8;
 const HEAVY_TOWNS_PER_TICK: u32 = 1;
 /// Raiders within this range of a gate count as storming it.
 const STORMING_RANGE: f64 = 16.0;
-/// This many pillagers at the portcullis count as a breach even without the ram.
+/// Floor for a gate storm. Packed 200 needs [`capture_need`] (10) on the plate.
 const STORMING_COUNT: usize = 8;
+
+#[must_use]
+fn storming_count_for(raiders: u16) -> usize {
+    (capture_need(u32::from(raiders)) as usize).max(STORMING_COUNT)
+}
 /// Stuck columns breach if this many raiders are within [`STUCK_STORM_RANGE`].
 const STUCK_STORM_COUNT: usize = 3;
 const STUCK_STORM_RANGE: f64 = 24.0;
@@ -195,6 +200,12 @@ static HEAVY_THIS_TICK: AtomicU32 = AtomicU32::new(0);
 static REPAIR_SCAN_BUSY: AtomicBool = AtomicBool::new(false);
 static REPAIR_QUEUED_TOTAL: AtomicU32 = AtomicU32::new(0);
 static REPAIR_PLACED_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// Ghosts that spawned as real bodies while a player was inside view (160).
+static GHOST_POP_IN_VIEW: AtomicU32 = AtomicU32::new(0);
+/// Live bodies culled to ghosts while a player was inside view (160).
+static GHOST_VANISH_IN_VIEW: AtomicU32 = AtomicU32::new(0);
+/// Sliding or leftover ghosts that sat inside view (160) for a tick.
+static GHOST_IN_VIEW: AtomicU32 = AtomicU32::new(0);
 
 fn post_y_cache() -> &'static Mutex<HashMap<(i32, i32), i32>> {
     static CACHE: OnceLock<Mutex<HashMap<(i32, i32), i32>>> = OnceLock::new();
@@ -571,6 +582,9 @@ pub struct Director {
     morale: HashMap<String, crate::morale::KingdomShock>,
     supply: Vec<SupplyRun>,
     last_tnt_kit: HashMap<String, u32>,
+    /// Soak harness: after the capital falls, refuse another capital raid so a
+    /// minute-loop director cannot stack packed fronts on the resolved war.
+    capital_captured: bool,
 }
 
 struct SupplyRun {
@@ -787,6 +801,7 @@ impl Director {
             morale: HashMap::new(),
             supply: Vec::new(),
             last_tnt_kit: HashMap::new(),
+            capital_captured: false,
         }
     }
 
@@ -1012,6 +1027,9 @@ impl Director {
         spec: RaidSpec,
     ) -> Result<RaidId, String> {
         self.ensure_town(world, town_id)?;
+        if soak_blocks_new_capital_raid(soaking(), self.capital_captured, town_id) {
+            return Err(format!("capital already resolved on {town_id}"));
+        }
         if let Some(raid) = self.towns.get(town_id).and_then(|w| w.raid.as_ref()) {
             return Err(format!("raid {} already running on {town_id}", raid.id.0));
         }
@@ -1051,7 +1069,7 @@ impl Director {
         let near = player_near_posts(
             world,
             &[camp, keep, gate.unwrap_or(keep)],
-            PLAYER_LIVE_RANGE,
+            player_live_range(),
         );
         let repairing = self
             .towns
@@ -2825,10 +2843,13 @@ pub fn tick_world(world: &Arc<World>) {
         );
         let peak_mspt = f64::from(WORST_MSPT_CENTS.load(Ordering::Relaxed)) / 100.0;
         let peak_dir = f64::from(WORST_DIRECTOR_CENTS.load(Ordering::Relaxed)) / 100.0;
+        let ghost_pop = GHOST_POP_IN_VIEW.load(Ordering::Relaxed);
+        let ghost_vanish = GHOST_VANISH_IN_VIEW.load(Ordering::Relaxed);
+        let ghost_in_view = GHOST_IN_VIEW.load(Ordering::Relaxed);
         drop(dir);
         if raid_on {
             tracing::info!(
-                "kingdoms raid tick tick={tick} director_ms={ms:.2} tps={tps:.1} mspt={mspt:.2} peak_mspt={peak_mspt:.2} peak_director_ms={peak_dir:.2} defenders={def_n} raiders={raid_n} kills={def_k}/{raid_k} gate_dist={gate_d:.1}"
+                "kingdoms raid tick tick={tick} director_ms={ms:.2} tps={tps:.1} mspt={mspt:.2} peak_mspt={peak_mspt:.2} peak_director_ms={peak_dir:.2} defenders={def_n} raiders={raid_n} kills={def_k}/{raid_k} gate_dist={gate_d:.1} ghost_pop_in_view={ghost_pop} ghost_vanish_in_view={ghost_vanish} ghost_in_view={ghost_in_view}"
             );
         } else if ms > 1.0 {
             tracing::debug!(ms, tick, "kingdoms director tick");
@@ -2899,8 +2920,11 @@ fn maybe_soak_sample(world: &World, tick: u32, mspt: f64, director_ms: f64, town
     let rss_kb = process_rss_kb();
     let queued_total = REPAIR_QUEUED_TOTAL.load(Ordering::Relaxed);
     let placed_total = REPAIR_PLACED_TOTAL.load(Ordering::Relaxed);
+    let ghost_pop = GHOST_POP_IN_VIEW.load(Ordering::Relaxed);
+    let ghost_vanish = GHOST_VANISH_IN_VIEW.load(Ordering::Relaxed);
+    let ghost_in_view = GHOST_IN_VIEW.load(Ordering::Relaxed);
     let line = format!(
-        "{tick},{mspt:.2},{director_ms:.2},{entities},{tickets},{rss_kb},{raids},{bodies},{live_fronts},{abstract_fronts},{live_bodies},{towns_us},{repair_queued},{repair_placed},{queued_total},{placed_total},{},{ladders},{toppled},{ram_hits},{gate_breaks},{gate_repairs},{ram_gate_hp},{items},{arrows}\n",
+        "{tick},{mspt:.2},{director_ms:.2},{entities},{tickets},{rss_kb},{raids},{bodies},{live_fronts},{abstract_fronts},{live_bodies},{towns_us},{repair_queued},{repair_placed},{queued_total},{placed_total},{},{ladders},{toppled},{ram_hits},{gate_breaks},{gate_repairs},{ram_gate_hp},{items},{arrows},{ghost_pop},{ghost_vanish},{ghost_in_view}\n",
         u8::from(capital_lost)
     );
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -3347,10 +3371,10 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                     finished = false;
                     let snapshot_raiders = snapshots
                         .iter()
-                        .filter(|(_, faction)| matches!(faction, Faction::Pillager))
+                        .filter(|(_, faction)| raid_side_matches(raid.spec.side, faction))
                         .count();
                     let present = if raid.spec.raiders >= army::LARGE_ARMY {
-                        snapshot_raiders
+                        packed_raid_present(snapshot_raiders, &raid.ghosts, raid.camp)
                     } else {
                         snapshot_raiders + raid.ghosts.len()
                     };
@@ -3392,7 +3416,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             let keep = war.scene.keep();
             let mut closest = snapshots
                 .iter()
-                .filter(|(_, f)| matches!(f, Faction::Pillager))
+                .filter(|(entity, faction)| live_is_raider(entity.as_ref(), faction))
                 .map(|(e, _)| {
                     let p = e.get_entity().pos.load();
                     (p.x - f64::from(keep.x)).hypot(p.z - f64::from(keep.z))
@@ -3400,7 +3424,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 .fold(f64::INFINITY, f64::min);
             if let Some(raid) = &war.raid {
                 for ghost in &raid.ghosts {
-                    if matches!(ghost.faction, Faction::Pillager) {
+                    if ghost_is_raider(ghost) {
                         closest = closest
                             .min((ghost.x - f64::from(keep.x)).hypot(ghost.z - f64::from(keep.z)));
                     }
@@ -3764,7 +3788,9 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             {
                 defenders_in_keep += 1;
             }
-            if matches!(faction, Faction::Pillager) && in_courtyard(gatehouse_rect, pos.x, pos.z) {
+            if live_is_raider(entity.as_ref(), faction)
+                && in_courtyard(gatehouse_rect, pos.x, pos.z)
+            {
                 in_courtyard_n += 1;
             }
         }
@@ -3776,8 +3802,11 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             && tags.job != MarchJob::Ram
             && tags.job != MarchJob::Sapper
             && cull.len() < DESPAWNS_PER_TICK
-            && !player_near_list(&player_xz, pos.x, pos.z, PLAYER_CULL_RANGE)
+            && !player_near_list(&player_xz, pos.x, pos.z, player_cull_range())
         {
+            if player_near_list(&player_xz, pos.x, pos.z, player_live_range()) {
+                GHOST_VANISH_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             cull.push((
                 base.entity_id,
                 GhostSoldier {
@@ -3840,11 +3869,11 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 }
             } else {
                 match faction {
-                    Faction::Pillager => {
+                    _ if tags.raider || matches!(faction, Faction::Pillager) => {
                         let dest = overlay_flag_dest(
                             march_dest,
                             faction,
-                            tags.bearer,
+                            tags.bearer || tags.raider,
                             pos.x,
                             pos.z,
                             keep_rect,
@@ -4018,7 +4047,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         let dest = overlay_flag_dest(
             dest,
             faction,
-            tags.bearer,
+            tags.bearer || tags.raider,
             pos.x,
             pos.z,
             keep_rect,
@@ -4096,17 +4125,21 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         } else {
             dest
         };
-        if !routed && matches!(faction, Faction::Pillager) && ladders_placed {
-            let near_ladders =
-                (pos.x - f64::from(ladder_dest.x)).hypot(pos.z - f64::from(ladder_dest.z)) < 10.0;
-            if !climbed && near_ladders && !in_courtyard(keep_rect, pos.x, pos.z) {
-                let nx = f64::from(ladder_dest.x) + 0.5;
-                let ny = f64::from(ladder_dest.y);
-                let nz = f64::from(ladder_dest.z) + 0.5;
-                base.set_pos(Vector3::new(nx, ny, nz));
-                climbed = true;
-                curtain_cross.get_or_insert((id, nx, ny, nz));
-            }
+        if should_snap_ladder(
+            breached,
+            routed,
+            job,
+            ladders_placed,
+            (pos.x - f64::from(ladder_dest.x)).hypot(pos.z - f64::from(ladder_dest.z)) < 10.0,
+            in_courtyard(keep_rect, pos.x, pos.z),
+        ) && !climbed
+        {
+            let nx = f64::from(ladder_dest.x) + 0.5;
+            let ny = f64::from(ladder_dest.y);
+            let nz = f64::from(ladder_dest.z) + 0.5;
+            base.set_pos(Vector3::new(nx, ny, nz));
+            climbed = true;
+            curtain_cross.get_or_insert((id, nx, ny, nz));
         }
         if matches!(faction, Faction::Pillager)
             && (in_courtyard(keep_rect, pos.x, pos.z)
@@ -4338,18 +4371,20 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             .and_then(|w| w.raid.as_ref())
             .map_or_else(Vec::new, |r| r.ghosts.clone())
     };
-    let (approach, wave_tick, already_breached, last_progress) = {
+    let (approach, wave_tick, already_breached, last_progress, storm_n) = {
         let dir = lock();
-        dir.towns
-            .get(town_id)
-            .map_or((SiegeApproach::Ram, tick, false, tick), |w| {
+        dir.towns.get(town_id).map_or(
+            (SiegeApproach::Ram, tick, false, tick, STORMING_COUNT),
+            |w| {
                 (
                     w.approach,
                     w.raid.as_ref().map_or(tick, |r| r.last_wave_tick),
                     w.gate_breached,
                     w.last_progress_tick,
+                    storming_count_for(w.raid.as_ref().map_or(0, |r| r.spec.raiders)),
                 )
-            })
+            },
+        )
     };
     let hold_storm = matches!(approach, SiegeApproach::Ram | SiegeApproach::Ladder)
         && tick.saturating_sub(wave_tick) < SIEGE_STORM_DELAY
@@ -4357,13 +4392,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
     let mut stormed = if hold_storm {
         None
     } else {
-        packed_storm_gate(
-            &snapshots,
-            &ghosts,
-            &siege_gates,
-            STORMING_RANGE,
-            STORMING_COUNT,
-        )
+        packed_storm_gate(&snapshots, &ghosts, &siege_gates, STORMING_RANGE, storm_n)
     };
     if stormed.is_none() && tick.saturating_sub(last_progress) >= STUCK_TICKS && !hold_storm {
         stormed = packed_storm_gate(
@@ -4541,7 +4570,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             storming,
             snapshots
                 .iter()
-                .filter(|(_, f)| matches!(f, Faction::Pillager))
+                .filter(|(entity, faction)| live_is_raider(entity.as_ref(), faction))
                 .count() as u32
                 + ghost_n as u32,
             tick,
@@ -4756,7 +4785,7 @@ fn spawn_wave_batch(world: &Arc<World>, town_id: &str, tick: u32) {
             y,
             f64::from(origin.z) + 0.5,
         ));
-        if player_near(world, ram.x, ram.z, PLAYER_SIM_RANGE) {
+        if player_near(world, ram.x, ram.z, player_sim_range()) {
             crate::ram::append_ram_parts(world, &mut ram, crate::ram::RAM_PARTS_PER_TICK);
         }
         let mut dir = lock();
@@ -4791,7 +4820,7 @@ fn spawn_wave_batch(world: &Arc<World>, town_id: &str, tick: u32) {
             y,
             f64::from(origin.z) + 0.5,
         ));
-        if player_near(world, treb.x, treb.z, PLAYER_SIM_RANGE) {
+        if player_near(world, treb.x, treb.z, player_sim_range()) {
             engines::append_trebuchet_parts(world, &mut treb, engines::ENGINE_PARTS_PER_TICK);
         }
         let mut dir = lock();
@@ -4962,6 +4991,18 @@ pub fn spawn_citizen(
     golem: bool,
     pos: Vector3<f64>,
 ) -> Option<i32> {
+    spawn_citizen_kind(world, town_id, kingdom, role, golem, pos, None)
+}
+
+fn spawn_citizen_kind(
+    world: &Arc<World>,
+    town_id: &str,
+    kingdom: &KingdomId,
+    role: VillagerRole,
+    golem: bool,
+    pos: Vector3<f64>,
+    raid: Option<(bool, MarchJob, ScenePost)>,
+) -> Option<i32> {
     let base: Arc<dyn EntityBase> = if golem {
         let entity = Entity::new(world.clone(), pos, &EntityType::IRON_GOLEM);
         pumpkin_core::entity::passive::iron_golem::IronGolemEntity::new(entity)
@@ -4975,6 +5016,9 @@ pub fn spawn_citizen(
             bind_golem(mob, town_id, kingdom);
         } else {
             bind_citizen(mob, town_id, kingdom, role);
+        }
+        if let Some((captain, job, camp)) = raid {
+            bind_raider(mob, town_id, captain, job, world, camp);
         }
         add_to_team(world, kingdom, &base.get_scoreboard_name());
     }
@@ -6294,18 +6338,27 @@ fn spawn_retake_batch(
     raid_id: RaidId,
     tick: u32,
 ) {
-    let (kingdom, n, cursor) = {
+    let (kingdom, n, cursor, approach, raiders) = {
         let dir = lock();
         dir.towns.get(town_id).map_or_else(
-            || (KingdomId::new("alder"), 0u16, 0u16),
+            || {
+                (
+                    KingdomId::new("alder"),
+                    0u16,
+                    0u16,
+                    SiegeApproach::Ram,
+                    0u16,
+                )
+            },
             |w| {
                 let n = w.raid.as_ref().map_or(0, |r| r.pending_retake);
                 let cursor = w.raid.as_ref().map_or(0, |r| r.spawn_cursor);
+                let raiders = w.raid.as_ref().map_or(0, |r| r.spec.raiders);
                 let kingdom = w.raid.as_ref().map_or_else(
                     || w.kingdom.clone(),
                     |r| army_kingdom(r.spec.side, &w.kingdom),
                 );
-                (kingdom, n, cursor)
+                (kingdom, n, cursor, w.approach, raiders)
             },
         )
     };
@@ -6321,7 +6374,17 @@ fn spawn_retake_batch(
         let pos = spawn_offset(post, index, y);
         let golem = index % 6 == 5;
         let role = wave_combat_role(index);
-        if let Some(id) = spawn_citizen(world, town_id, &kingdom, role, golem, pos) {
+        let job = tactics::job_for_wave(usize::from(index), usize::from(raiders.max(1)), approach);
+        let captain = matches!(role, VillagerRole::Captain | VillagerRole::Bearer);
+        if let Some(id) = spawn_citizen_kind(
+            world,
+            town_id,
+            &kingdom,
+            role,
+            golem,
+            pos,
+            Some((captain, job, post)),
+        ) {
             spawned_ids.push(id);
         }
     }
@@ -6743,7 +6806,7 @@ fn continue_engine_spawns(world: &Arc<World>, town_id: &str) -> bool {
     if let Some(t) = tower.as_mut()
         && !engines::tower_complete(t)
     {
-        let n = if player_near(world, t.x, t.z, PLAYER_SIM_RANGE) {
+        let n = if player_near(world, t.x, t.z, player_sim_range()) {
             engines::append_tower_parts(world, t, engines::ENGINE_PARTS_PER_TICK)
         } else {
             0
@@ -6768,7 +6831,7 @@ fn continue_engine_spawns(world: &Arc<World>, town_id: &str) -> bool {
         && !r.destroyed
         && !crate::ram::ram_complete(r)
     {
-        let n = if player_near(world, r.x, r.z, PLAYER_SIM_RANGE) {
+        let n = if player_near(world, r.x, r.z, player_sim_range()) {
             crate::ram::append_ram_parts(world, r, crate::ram::RAM_PARTS_PER_TICK)
         } else {
             0
@@ -6793,7 +6856,7 @@ fn continue_engine_spawns(world: &Arc<World>, town_id: &str) -> bool {
         && !t.destroyed
         && !engines::trebuchet_complete(t)
     {
-        let n = if player_near(world, t.x, t.z, PLAYER_SIM_RANGE) {
+        let n = if player_near(world, t.x, t.z, player_sim_range()) {
             engines::append_trebuchet_parts(world, t, engines::ENGINE_PARTS_PER_TICK)
         } else {
             0
@@ -6874,7 +6937,7 @@ fn tick_siege_engines(world: &Arc<World>, town_id: &str, tick: u32, alarm: bool)
             y,
             f64::from(origin.z) + 0.5,
         ));
-        if player_near(world, tower.x, tower.z, PLAYER_SIM_RANGE) {
+        if player_near(world, tower.x, tower.z, player_sim_range()) {
             engines::append_tower_parts(world, &mut tower, engines::ENGINE_PARTS_PER_TICK);
         }
         let mut dir = lock();
@@ -6950,7 +7013,7 @@ fn tick_siege_engines(world: &Arc<World>, town_id: &str, tick: u32, alarm: bool)
             world,
             f64::from(origin.x),
             f64::from(origin.z),
-            PLAYER_SIM_RANGE,
+            player_sim_range(),
         );
         let fired = engines::fire_trebuchet_kind(
             world,
@@ -7001,7 +7064,7 @@ fn tick_siege_engines(world: &Arc<World>, town_id: &str, tick: u32, alarm: bool)
     }
 
     if let Some(mut moving) = tower {
-        let visible = player_near(world, moving.x, moving.z, PLAYER_SIM_RANGE);
+        let visible = player_near(world, moving.x, moving.z, player_sim_range());
         let arrived = engines::tick_tower(world, &mut moving, wall, visible);
         if arrived && !wrote {
             let n = raise_ladders(world, wall, camp, ladder_floor);
@@ -9353,7 +9416,7 @@ fn apply_morale(
 }
 
 fn overlay_origin(world: &World, x: f64, z: f64) -> (f64, f64) {
-    // Keep-to-front is farther than PLAYER_LIVE_RANGE. Snap to a watching
+    // Keep-to-front is farther than player_live_range(). Snap to a watching
     // player so the overlay is not shouted at an empty keep.
     const SNAP: f64 = 384.0;
     let mut best: Option<(f64, f64, f64)> = None;
@@ -10044,6 +10107,67 @@ fn dest_is_plate(dest: PostTarget, flag: PostTarget) -> bool {
     (dest.x - flag.x).abs() <= 1 && (dest.z - flag.z).abs() <= 1
 }
 
+/// Ladder snap is for the crew climbing before the hole. After a breach the
+/// column has to leave the outer wall for the plate; snapping every nearby
+/// pillager back onto the ladder is what parked 200 vs 200 at `occupy_hold` 0.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "mirrors the live snap flags (breach/rout/near/court)"
+)]
+const fn should_snap_ladder(
+    breached: bool,
+    routed: bool,
+    job: MarchJob,
+    ladders_placed: bool,
+    near_ladders: bool,
+    in_courtyard: bool,
+) -> bool {
+    !breached
+        && !routed
+        && matches!(job, MarchJob::Ladder)
+        && ladders_placed
+        && near_ladders
+        && !in_courtyard
+}
+
+fn live_is_raider(entity: &dyn EntityBase, faction: &Faction) -> bool {
+    matches!(faction, Faction::Pillager) || has_tag(entity.get_entity(), TAG_RAIDER)
+}
+
+fn ghost_is_raider(ghost: &GhostSoldier) -> bool {
+    ghost.raider || matches!(ghost.faction, Faction::Pillager)
+}
+
+/// Distance at which a sliding ghost turns into a walking entity.
+///
+/// Always the cull ring, which sits outside the client-visible entity cylinder
+/// so a ghost is never on camera.
+fn ghost_materialize_range() -> f64 {
+    player_cull_range()
+}
+
+fn dest_inside_player_cull(players: &[(f64, f64)], dest: PostTarget) -> bool {
+    player_near_list(
+        players,
+        f64::from(dest.x) + 0.5,
+        f64::from(dest.z) + 0.5,
+        player_cull_range(),
+    )
+}
+
+fn packed_raid_present(snapshot_raiders: usize, ghosts: &[GhostSoldier], camp: ScenePost) -> usize {
+    let camp_x = f64::from(camp.x);
+    let camp_z = f64::from(camp.z);
+    let left_camp = f64::from(CAMP_EXCLUDE);
+    snapshot_raiders
+        + ghosts
+            .iter()
+            .filter(|ghost| {
+                ghost_is_raider(ghost) && (ghost.x - camp_x).hypot(ghost.z - camp_z) > left_camp
+            })
+            .count()
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "mirrors the director tick flags (breach/capture/plate)"
@@ -10052,16 +10176,18 @@ fn overlay_flag_dest(
     dest: PostTarget,
     faction: &Faction,
     bearer: bool,
-    x: f64,
-    z: f64,
-    inner: Rect,
-    gatehouse: Rect,
+    _x: f64,
+    _z: f64,
+    _inner: Rect,
+    _gatehouse: Rect,
     gates: &[GateInfo],
-    breached: bool,
-    capturing: bool,
+    _breached: bool,
+    _capturing: bool,
     flag_dest: PostTarget,
     plate_open: bool,
 ) -> PostTarget {
+    // `bearer` is also true when the caller passes `tags.raider`, so a raven
+    // column uses the same plate walk as packed pillagers after the breach.
     let raider = bearer || matches!(faction, Faction::Pillager);
     if !raider {
         return dest;
@@ -10072,21 +10198,10 @@ fn overlay_flag_dest(
         }
         return dest;
     }
-    if in_capture_zone(inner, gatehouse, x, z) {
-        return flag_dest;
-    }
-    if in_courtyard(gatehouse, x, z) && (breached || capturing) {
-        return flag_dest;
-    }
-    if !gates.is_empty() && !breached && !capturing {
-        return outermost_gate_dest(gates, flag_dest);
-    }
-    // After the first hole, dest the mast. Next-ring waypoints parked the
-    // column at an inner gate far from the plate.
-    if breached || capturing {
-        return flag_dest;
-    }
-    dest
+    // Ladder (and ram after the hole): dest the mast. Sending an open-plate
+    // column to the outermost gate first is what parked 200 vs 200 in the
+    // wall blender with `occupy_hold` 0.
+    flag_dest
 }
 
 fn outermost_gate_dest(gates: &[GateInfo], flag: PostTarget) -> PostTarget {
@@ -10127,7 +10242,7 @@ fn packed_storm_gate(
         let live = snapshots
             .iter()
             .filter(|(entity, faction)| {
-                matches!(faction, Faction::Pillager) && {
+                live_is_raider(entity.as_ref(), faction) && {
                     let p = entity.get_entity().pos.load();
                     (p.x - gx).hypot(p.z - gz) <= range
                 }
@@ -10135,9 +10250,7 @@ fn packed_storm_gate(
             .count();
         let ghost_n = ghosts
             .iter()
-            .filter(|g| {
-                matches!(g.faction, Faction::Pillager) && (g.x - gx).hypot(g.z - gz) <= range
-            })
+            .filter(|g| ghost_is_raider(g) && (g.x - gx).hypot(g.z - gz) <= range)
             .count();
         let n = live + ghost_n;
         if n >= need && best.is_none_or(|(bn, _)| n >= bn) {
@@ -10156,7 +10269,7 @@ fn nearest_gate_to_raiders(
     let mut pz = 0.0;
     let mut n = 0u32;
     for (entity, faction) in snapshots {
-        if !matches!(faction, Faction::Pillager) {
+        if !live_is_raider(entity.as_ref(), faction) {
             continue;
         }
         let p = entity.get_entity().pos.load();
@@ -10165,7 +10278,7 @@ fn nearest_gate_to_raiders(
         n += 1;
     }
     for ghost in ghosts {
-        if !matches!(ghost.faction, Faction::Pillager) {
+        if !ghost_is_raider(ghost) {
             continue;
         }
         px += ghost.x;
@@ -10252,7 +10365,7 @@ fn count_ghost_presence(
             *defenders_in_keep += 1;
         }
     }
-    if matches!(ghost.faction, Faction::Pillager) && in_courtyard(gatehouse, ghost.x, ghost.z) {
+    if ghost_is_raider(ghost) && in_courtyard(gatehouse, ghost.x, ghost.z) {
         *in_courtyard_n += 1;
     }
 }
@@ -10305,13 +10418,18 @@ fn spawn_lod_body(world: &Arc<World>, town_id: &str, ghost: &GhostSoldier) -> Op
             let id = base.get_entity().entity_id;
             world.spawn_entity(base).then_some(id)
         }
-        Faction::Kingdom(kingdom) => spawn_citizen(
+        Faction::Kingdom(kingdom) => spawn_citizen_kind(
             world,
             town_id,
             kingdom,
             ghost.role.unwrap_or(VillagerRole::Guard),
             false,
             pos,
+            ghost.raider.then_some((
+                ghost.bearer,
+                ghost.job,
+                ScenePost::new(ghost.x.floor() as i32, ghost.z.floor() as i32),
+            )),
         ),
         Faction::Neutral => None,
     }
@@ -10356,30 +10474,39 @@ fn tick_ghosts(
         let mut keep = Vec::with_capacity(raid.ghosts.len());
         let mut respawn = Vec::new();
         for (i, mut ghost) in raid.ghosts.drain(..).enumerate() {
-            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_CULL_RANGE) {
+            let dest = overlay_flag_dest(
+                march_dest,
+                &ghost.faction,
+                ghost.bearer || ghost.raider,
+                ghost.x,
+                ghost.z,
+                keep_rect,
+                gatehouse_rect,
+                siege_gates,
+                breached,
+                capturing,
+                keep_dest,
+                plate_open,
+            );
+            let dest = if dest_is_plate(dest, keep_dest) {
+                plate_slot(i as i32, dest)
+            } else {
+                dest
+            };
+            // Become a body only when the walk is into the live cylinder. Dest
+            // the outer gate from the cull ring would spawn, walk back out, and
+            // cull; on the sim-distance edge that body vanishes instead of
+            // returning to a ghost.
+            if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range())
+                && dest_inside_player_cull(player_xz, dest)
+            {
                 respawn.push(ghost);
                 continue;
             }
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
+                GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             if far_tier.should_tick(i as i32, tick) {
-                let dest = overlay_flag_dest(
-                    march_dest,
-                    &ghost.faction,
-                    ghost.bearer,
-                    ghost.x,
-                    ghost.z,
-                    keep_rect,
-                    gatehouse_rect,
-                    siege_gates,
-                    breached,
-                    capturing,
-                    keep_dest,
-                    plate_open,
-                );
-                let dest = if dest_is_plate(dest, keep_dest) {
-                    plate_slot(i as i32, dest)
-                } else {
-                    dest
-                };
                 slide_ghost(&mut ghost, dest);
             }
             count_ghost_presence(
@@ -10404,15 +10531,24 @@ fn tick_ghosts(
     let mut leftover = Vec::new();
     for ghost in respawn {
         if spawned.len() >= GHOST_SPAWNS_PER_TICK {
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
+                GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             leftover.push(ghost);
             continue;
         }
         if let Some(id) = spawn_lod_body(world, town_id, &ghost) {
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
+                GHOST_POP_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             spawned.push((
                 id,
                 ghost.raider || matches!(ghost.faction, Faction::Pillager),
             ));
         } else {
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
+                GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
             leftover.push(ghost);
         }
     }
@@ -10582,7 +10718,7 @@ fn world_player_xz(world: &World) -> Vec<(f64, f64)> {
 }
 
 fn should_virtualize(players: &[(f64, f64)], x: f64, z: f64) -> bool {
-    !player_near_list(players, x, z, PLAYER_CULL_RANGE)
+    !player_near_list(players, x, z, player_cull_range())
 }
 
 fn apply_capture(
@@ -10858,6 +10994,9 @@ fn commit_capture(flip: PendingFlip) {
             // Occupier won: the other side wavers. `Some(true)` = pillagers rout.
             war.flag_shock = Some(matches!(flip.occupier, TownOwner::Kingdom(_)));
         }
+        if parse_town_id(&flip.town_id).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0) {
+            dir.capital_captured = true;
+        }
         drop(dir);
         credit_nearby(flip.keep, Some(&owner_name), 1, 0);
         swap_flag_banner(&flip.town_id, &flip.occupier);
@@ -10940,7 +11079,7 @@ fn player_near_posts(world: &World, posts: &[ScenePost], range: f64) -> bool {
 }
 
 fn town_has_nearby_player(world: &World, town_id: &str) -> bool {
-    town_has_player_within(world, town_id, PLAYER_LIVE_RANGE)
+    town_has_player_within(world, town_id, player_live_range())
 }
 
 fn town_has_player_within(world: &World, town_id: &str, range: f64) -> bool {
@@ -11272,6 +11411,27 @@ fn should_recycle_death(raid: &ActiveRaid, dist: f64) -> bool {
 /// Packed sieges wait until the field is under half so replacements arrive
 /// as a wave at camp instead of one-at-a-time dribbles that pull a
 /// storming column back from the keep.
+fn raid_side_matches(side: RaidSide, faction: &Faction) -> bool {
+    match side {
+        RaidSide::Pillager => matches!(faction, Faction::Pillager),
+        RaidSide::Alder => faction
+            .kingdom_id()
+            .is_some_and(|id| id.as_str().eq_ignore_ascii_case("alder")),
+        RaidSide::Raven => faction
+            .kingdom_id()
+            .is_some_and(|id| id.as_str().eq_ignore_ascii_case("raven")),
+        RaidSide::Kingdom => faction.is_kingdom(),
+    }
+}
+
+fn soak_queue_need(raid: &mut ActiveRaid, need: u16) {
+    if raid.spec.side.is_kingdom_army() {
+        raid.pending_retake = need;
+    } else {
+        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+    }
+}
+
 fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
     if !raid.pending_members.is_empty() || raid.pending_retake > 0 {
         return;
@@ -11281,6 +11441,14 @@ fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
     }
     if raid.spec.raiders >= army::LARGE_ARMY {
         if raid.reserve_raiders == 0 {
+            // Soak only: a wiped packed front still fields a plate party so
+            // occupy_hold can tick. Tests leave KINGDOMS_SOAK_LOG unset.
+            if soaking() {
+                let need = capture_need(u32::from(raid.spec.raiders)) as u16;
+                if present < usize::from(need) {
+                    soak_queue_need(raid, need);
+                }
+            }
             return;
         }
         let need = raid
@@ -11291,16 +11459,21 @@ fn soak_refill_raiders(raid: &mut ActiveRaid, present: usize) {
         if need == 0 {
             return;
         }
-        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+        soak_queue_need(raid, need);
         raid.reserve_raiders = raid.reserve_raiders.saturating_sub(need);
     } else {
         let need = raid.spec.raiders.saturating_sub(present as u16).max(40);
-        raid.pending_members = compose_wave_for(need, 0, raid.approach);
+        soak_queue_need(raid, need);
     }
 }
 
-fn soaking() -> bool {
+pub(crate) fn soaking() -> bool {
     std::env::var("KINGDOMS_SOAK_LOG").is_ok_and(|s| !s.is_empty())
+}
+
+#[must_use]
+pub(crate) fn soak_blocks_new_capital_raid(soaking: bool, captured: bool, town_id: &str) -> bool {
+    soaking && captured && parse_town_id(town_id).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0)
 }
 
 fn plot_dir() -> Option<PathBuf> {
@@ -11582,7 +11755,7 @@ fn raid_camp_post(war: &TownWar) -> ScenePost {
 }
 
 /// Stand on the camp–gate road, close enough that vanilla tracking shows the
-/// raiders and [`PLAYER_SIM_RANGE`] actually runs their AI.
+/// raiders and [`player_sim_range()`] actually runs their AI.
 fn front_watch_post(gate: ScenePost, camp: ScenePost) -> ScenePost {
     let dx = f64::from(gate.x - camp.x);
     let dz = f64::from(gate.z - camp.z);
@@ -12202,7 +12375,6 @@ mod tests {
         assert_eq!(SIEGE_STORM_DELAY, 1_600);
         assert_eq!(STUCK_STORM_COUNT, 3);
         assert!((STUCK_STORM_RANGE - 24.0).abs() < f64::EPSILON);
-        assert!((PLAYER_SIM_RANGE - 128.0).abs() < f64::EPSILON);
         assert_eq!(army::DEFAULT_ARMY, 24);
         assert_eq!(army::LARGE_ARMY, 100);
         assert_eq!(army::siege_reserve(24), 0);
@@ -12261,7 +12433,65 @@ mod tests {
         default_raid.reserve_raiders = 0;
         soak_refill_raiders(&mut default_raid, 10);
         assert!(default_raid.pending_members.is_empty());
-        assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
+        let mut raven = default_raid;
+        raven.spec = RaidSpec::new(24).with_side(RaidSide::Raven);
+        raven.pending_members.clear();
+        raven.pending_retake = 0;
+        soak_refill_raiders(&mut raven, 10);
+        assert!(raven.pending_members.is_empty());
+        assert_eq!(raven.pending_retake, 40);
+        assert!(raid_side_matches(
+            RaidSide::Raven,
+            &Faction::Kingdom(KingdomId::new("raven"))
+        ));
+        assert!(!raid_side_matches(RaidSide::Raven, &Faction::Pillager));
+        assert_eq!(storming_count_for(24), STORMING_COUNT);
+        assert_eq!(storming_count_for(200), 10);
+        assert!(should_snap_ladder(
+            false,
+            false,
+            MarchJob::Ladder,
+            true,
+            true,
+            false
+        ));
+        assert!(
+            !should_snap_ladder(true, false, MarchJob::Ladder, true, true, false),
+            "after a breach the ladder snap must not pin the column on the wall"
+        );
+        assert!(!should_snap_ladder(
+            false,
+            false,
+            MarchJob::Assault,
+            true,
+            true,
+            false
+        ));
+        let camp = ScenePost::new(1580, 457);
+        let marching = GhostSoldier {
+            faction: Faction::Kingdom(KingdomId::new("raven")),
+            x: 1400.0,
+            y: 80.0,
+            z: 560.0,
+            bearer: false,
+            raider: true,
+            job: MarchJob::Ladder,
+            role: Some(VillagerRole::Guard),
+        };
+        let at_camp = GhostSoldier {
+            x: 1580.0,
+            z: 457.0,
+            ..marching.clone()
+        };
+        assert_eq!(
+            packed_raid_present(8, std::slice::from_ref(&marching), camp),
+            9
+        );
+        assert_eq!(
+            packed_raid_present(8, std::slice::from_ref(&at_camp), camp),
+            8
+        );
+        assert_eq!(ghost_materialize_range(), player_cull_range());
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
         assert_eq!(resolve_stand_y(0, None, 63), 64);
@@ -12300,10 +12530,34 @@ mod tests {
         let front = dir.war_front();
         assert!(front.towns.iter().all(|t| !t.live));
         assert_eq!(crate::abstract_combat::DEFAULT_BODY_BUDGET, 240);
-        assert_eq!(crate::abstract_combat::PLAYER_LIVE_RANGE, 160.0);
         assert_eq!(crate::abstract_combat::PLAYER_APPROACH_RANGE, 256.0);
         assert_eq!(crate::lod::CIVILIAN_SLEEP_RANGE, 64.0);
-        assert_eq!(crate::lod::PLAYER_CULL_RANGE, 176.0);
+        assert!(crate::lod::player_cull_range() > crate::lod::player_live_range());
+        assert!(crate::lod::player_live_range() > crate::lod::player_sim_range());
+    }
+
+    #[test]
+    fn soak_does_not_stack_capital_raids_after_capture() {
+        assert!(soak_blocks_new_capital_raid(true, true, "20261025:0:0"));
+        assert!(!soak_blocks_new_capital_raid(false, true, "20261025:0:0"));
+        assert!(!soak_blocks_new_capital_raid(true, false, "20261025:0:0"));
+        assert!(!soak_blocks_new_capital_raid(true, true, "20261025:1:0"));
+    }
+
+    #[test]
+    fn raid_ghosts_materialize_outside_player_view() {
+        assert_eq!(ghost_materialize_range(), player_cull_range());
+        assert!(player_cull_range() > player_live_range());
+        assert!(player_live_range() > player_sim_range());
+        let player = [(0.0, 0.0)];
+        let mast = PostTarget { x: 0, y: 80, z: 0 };
+        let outer_gate = PostTarget {
+            x: 300,
+            y: 80,
+            z: 0,
+        };
+        assert!(dest_inside_player_cull(&player, mast));
+        assert!(!dest_inside_player_cull(&player, outer_gate));
     }
 
     #[test]
@@ -12317,7 +12571,7 @@ mod tests {
             (d_camp - FRONT_WATCH_FROM_CAMP).abs() < 1.5,
             "d_camp={d_camp}"
         );
-        assert!(d_camp < PLAYER_SIM_RANGE);
+        assert!(d_camp < player_sim_range());
         assert!(
             d_camp < 128.0 && d_gate > d_camp,
             "d_camp={d_camp} d_gate={d_gate}"
@@ -12428,6 +12682,25 @@ mod tests {
             6_000,
         );
         assert_eq!((dest.x, dest.z), (march.x, march.z));
+        let dest = overlay_flag_dest(
+            dest,
+            &Faction::Kingdom(KingdomId::new("raven")),
+            true,
+            20.5,
+            -3.5,
+            Rect::new(0, 0, 40, 40),
+            Rect::new(16, 0, 24, 8),
+            &[],
+            false,
+            false,
+            keep,
+            true,
+        );
+        assert_eq!(
+            (dest.x, dest.z),
+            (keep.x, keep.z),
+            "a tagged raven raider dests the mast on an open plate, not the outer gate"
+        );
         let dest = dest_for(
             &Faction::Kingdom(KingdomId::new("alder")),
             MarchJob::Assault,
@@ -12503,8 +12776,8 @@ mod tests {
         );
         assert_eq!(
             (dest.x, dest.z),
-            (march.x, march.z),
-            "bearer waits at the gate until it falls"
+            (flag.x, flag.z),
+            "an open plate dests the mast even before a ram hole"
         );
         let dest = overlay_flag_dest(
             march,
@@ -12842,8 +13115,8 @@ mod tests {
         );
         assert_eq!(
             (dest.x, dest.z),
-            (gates[0].x, gates[0].z),
-            "before any breach the column walks the outer town gate, not the castle"
+            (flag.x, flag.z),
+            "an open plate (ladder) dests the mast, not the outer blender"
         );
         let dest = overlay_flag_dest(
             march,
@@ -12946,6 +13219,57 @@ mod tests {
         assert_eq!(raid_outcome_reason(0, 0, false, 0, 100, 90), "repelled");
         assert_eq!(raid_outcome_reason(0, 0, false, 8, 400, 100), "stuck");
         assert_eq!(raid_outcome_reason(0, 0, false, 8, 150, 100), "marching");
+        let raven: Vec<GhostSoldier> = (0..8)
+            .map(|i| GhostSoldier {
+                faction: Faction::Kingdom(KingdomId::new("raven")),
+                x: 20.5,
+                y: 64.0,
+                z: -80.0 + f64::from(i) * 0.1,
+                bearer: false,
+                raider: true,
+                job: MarchJob::Assault,
+                role: None,
+            })
+            .collect();
+        assert_eq!(
+            packed_storm_gate(
+                &[],
+                &raven,
+                &[outer, castle],
+                STORMING_RANGE,
+                STORMING_COUNT
+            )
+            .map(|g| (g.x, g.z)),
+            Some((outer.x, outer.z)),
+            "a raven column must be able to storm the gate they are standing on"
+        );
+        let flag = PostTarget {
+            x: 11,
+            y: 64,
+            z: 22,
+        };
+        let march = PostTarget { x: 20, y: 64, z: 4 };
+        let inner = crate::geom::Rect::new(0, 0, 40, 40);
+        let gatehouse = crate::geom::Rect::new(16, 0, 24, 8);
+        let dest = overlay_flag_dest(
+            march,
+            &Faction::Kingdom(KingdomId::new("raven")),
+            true,
+            20.5,
+            22.5,
+            inner,
+            gatehouse,
+            &[],
+            true,
+            false,
+            flag,
+            true,
+        );
+        assert_eq!(
+            (dest.x, dest.z),
+            (flag.x, flag.z),
+            "kingdom raiders walk the plate after the breach"
+        );
     }
 
     #[test]

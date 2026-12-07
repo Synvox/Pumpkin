@@ -8,11 +8,13 @@ use pumpkin_core::plugin::api::events::block::block_break::BlockBreakEvent;
 use pumpkin_core::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent;
 use pumpkin_core::plugin::api::events::entity::entity_death::EntityDeathEvent;
 use pumpkin_core::plugin::api::events::entity::entity_explode::EntityExplodeEvent;
+use pumpkin_core::plugin::api::events::player::player_chat::PlayerChatEvent;
 use pumpkin_core::plugin::api::events::player::player_interact_entity_event::PlayerInteractEntityEvent;
 use pumpkin_core::plugin::api::events::player::player_interact_event::{
     InteractAction, PlayerInteractEvent,
 };
 use pumpkin_core::plugin::api::events::player::player_join::PlayerJoinEvent;
+use pumpkin_core::plugin::api::events::player::player_leave::PlayerLeaveEvent;
 use pumpkin_core::plugin::api::events::player::player_respawn::PlayerRespawnEvent;
 use pumpkin_core::plugin::api::events::player::player_spawn_location::PlayerSpawnLocationEvent;
 use pumpkin_core::plugin::api::events::server::ServerTickStartEvent;
@@ -73,6 +75,26 @@ pub fn register(server: &Server) {
         server,
         Arc::new(TypedEventHandler {
             handler: Arc::new(JoinHandler),
+            priority: EventPriority::Normal,
+            blocking: true,
+            source: Some("kingdoms".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push_handler(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(LeaveHandler),
+            priority: EventPriority::Normal,
+            blocking: true,
+            source: Some("kingdoms".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push_handler(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(ChatHandler),
             priority: EventPriority::Normal,
             blocking: true,
             source: Some("kingdoms".to_owned()),
@@ -235,7 +257,45 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
     ) -> PluginFuture<'a, ()> {
         let player = Arc::clone(&event.player);
         Box::pin(async move {
+            crate::http::notify_player_joined(
+                &player.gameprofile.name,
+                &player.gameprofile.id.to_string(),
+            );
             director::restore_player(&player);
+        })
+    }
+}
+
+struct LeaveHandler;
+
+impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut PlayerLeaveEvent,
+    ) -> PluginFuture<'a, ()> {
+        let player = Arc::clone(&event.player);
+        Box::pin(async move {
+            crate::http::notify_player_left(
+                &player.gameprofile.name,
+                &player.gameprofile.id.to_string(),
+            );
+        })
+    }
+}
+
+struct ChatHandler;
+
+impl EventHandler<PlayerChatEvent> for ChatHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut PlayerChatEvent,
+    ) -> PluginFuture<'a, ()> {
+        let name = event.player.gameprofile.name.clone();
+        let message = event.message.clone();
+        Box::pin(async move {
+            crate::http::notify_player_chat(&name, &message);
         })
     }
 }

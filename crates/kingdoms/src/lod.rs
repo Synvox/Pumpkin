@@ -2,16 +2,21 @@
 //!
 //! Far / idle combatants skip most ticks. Path searches are capped per tick.
 //! Target acquisition uses 16-block spatial buckets instead of scanning the
-//! whole town. Full-fidelity AI stays on for anyone inside client view
-//! ([`PLAYER_SIM_RANGE`]); LOD only applies outside that.
+//! whole town. Packed full-fidelity AI, the live cylinder, and the ghost
+//! rematerialise ring are derived at startup from the server's `view_distance`,
+//! `simulation_distance`, and raid-entity tracking range.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use pumpkin_data::entity::EntityType;
+
 use crate::faction::Faction;
 
-/// Block size of one spatial bucket.
+/// Block size of one spatial bucket, and of one chunk.
 pub const BUCKET: i32 = 16;
+/// Blocks along one chunk edge. Matches vanilla / Pumpkin entity tracking.
+pub const CHUNK_BLOCKS: f64 = 16.0;
 /// Max `navigator.set_progress` calls the director will start this tick.
 pub const DEFAULT_PATH_CAP: u32 = 48;
 /// Follow / acquire radius in blocks.
@@ -20,26 +25,121 @@ pub const ACQUIRE_RANGE: f64 = 28.0;
 pub const ALARM_RANGE: f64 = 48.0;
 /// Idle civilians / guards farther than this from every player sleep.
 pub const CIVILIAN_SLEEP_RANGE: f64 = 64.0;
-/// Packed-siege client view (8-chunk tracking cylinder).
+
+/// Shipped `JavaConfig` until [`configure`] runs.
+const DEFAULT_VIEW_CHUNKS: u32 = 16;
+const DEFAULT_SIM_CHUNKS: u32 = 10;
+
+static VIEW_CHUNKS: AtomicU32 = AtomicU32::new(DEFAULT_VIEW_CHUNKS);
+static SIM_CHUNKS: AtomicU32 = AtomicU32::new(DEFAULT_SIM_CHUNKS);
+static TRACK_CHUNKS: AtomicU32 = AtomicU32::new(0);
+
+/// Sim / live / cull distances in blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LodRanges {
+    /// Packed full-AI cylinder. Strictly inside [`Self::live`].
+    pub sim: f64,
+    /// Client-visible entity cylinder. Ghost-in-view is counted inside this.
+    pub live: f64,
+    /// Ghosts rematerialise and vanish here, outside [`Self::live`].
+    pub cull: f64,
+}
+
+/// Vanilla / Pumpkin tracker: a client gets a spawn packet only within
+/// `min(view_distance, client_tracking_range)` chunks.
+#[must_use]
+pub fn client_visible_entity_range(view_distance: u8, tracking_chunks: u32) -> f64 {
+    let view = u32::from(view_distance.max(1));
+    f64::from(view.min(tracking_chunks.max(1))) * CHUNK_BLOCKS
+}
+
+/// Tracking range of bodies a raid ghost can become, in chunks.
 ///
-/// Soldiers inside this keep full-fidelity think; LOD only applies farther
-/// out. Used when [`crate::army::LARGE_ARMY`] is in the field. Default-size
-/// fights keep master's 64-block range ([`CIVILIAN_SLEEP_RANGE`]).
-pub const PLAYER_SIM_RANGE: f64 = 128.0;
+/// Pumpkin's tracker uses this with the player's view distance:
+/// `visible_blocks = min(tracking, view_distance) * 16`.
+#[must_use]
+pub fn raid_entity_tracking_chunks() -> u32 {
+    [
+        EntityType::PILLAGER,
+        EntityType::VINDICATOR,
+        EntityType::EVOKER,
+        EntityType::RAVAGER,
+        EntityType::WITCH,
+        EntityType::VILLAGER,
+        EntityType::IRON_GOLEM,
+    ]
+    .iter()
+    .map(|ty| ty.client_tracking_range)
+    .max()
+    .unwrap_or(8)
+}
+
+/// Derive sim / live / cull from server view, simulation, and tracking.
+///
+/// Live is the client-visible entity range. Cull is one chunk past that, so a
+/// ghost never pops in or vanishes where a joined client can see it. Packed
+/// sim uses `simulation_distance`, kept strictly inside live.
+#[must_use]
+pub fn lod_ranges(view_distance: u8, simulation_distance: u8, tracking_chunks: u32) -> LodRanges {
+    let visible = client_visible_entity_range(view_distance, tracking_chunks);
+    let sim_cfg = f64::from(u32::from(simulation_distance.max(1))) * CHUNK_BLOCKS;
+    let live = visible;
+    let cull = live + CHUNK_BLOCKS;
+    let sim = sim_cfg.min(live - CHUNK_BLOCKS).max(CHUNK_BLOCKS);
+    LodRanges { sim, live, cull }
+}
+
+/// Install ranges from the running server's Java config and raid tracking.
+pub fn configure(view_distance: u8, simulation_distance: u8, tracking_chunks: u32) {
+    VIEW_CHUNKS.store(u32::from(view_distance.max(1)), Ordering::Relaxed);
+    SIM_CHUNKS.store(u32::from(simulation_distance.max(1)), Ordering::Relaxed);
+    TRACK_CHUNKS.store(tracking_chunks.max(1), Ordering::Relaxed);
+}
+
+fn configured_tracking() -> u32 {
+    let stored = TRACK_CHUNKS.load(Ordering::Relaxed);
+    if stored == 0 {
+        raid_entity_tracking_chunks()
+    } else {
+        stored
+    }
+}
+
+fn configured() -> LodRanges {
+    lod_ranges(
+        VIEW_CHUNKS.load(Ordering::Relaxed).min(u32::from(u8::MAX)) as u8,
+        SIM_CHUNKS.load(Ordering::Relaxed).min(u32::from(u8::MAX)) as u8,
+        configured_tracking(),
+    )
+}
+
+/// Packed full-AI cylinder from the configured server distances.
+#[must_use]
+pub fn player_sim_range() -> f64 {
+    configured().sim
+}
+
+/// Client-visible entity cylinder from the configured server distances.
+#[must_use]
+pub fn player_live_range() -> f64 {
+    configured().live
+}
+
+/// Ghost rematerialise / vanish ring from the configured server distances.
+#[must_use]
+pub fn player_cull_range() -> f64 {
+    configured().cull
+}
 
 /// Sim range for the configured army. Default (24) matches master.
 #[must_use]
 pub fn sim_range() -> f64 {
     if crate::army::army_size() >= crate::army::LARGE_ARMY {
-        PLAYER_SIM_RANGE
+        player_sim_range()
     } else {
         CIVILIAN_SLEEP_RANGE
     }
 }
-/// Outside this, raid bodies despawn to a sliding ghost (back to LOD).
-/// Kept above [`crate::abstract_combat::PLAYER_LIVE_RANGE`] so a player at a
-/// town gate still sees the camp line as live bodies, not ghosts.
-pub const PLAYER_CULL_RANGE: f64 = 176.0;
 
 /// How often a combatant should run AI this tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,8 +452,34 @@ mod tests {
         assert!(!LodTier::Alert.should_tick(2, 3));
         assert_eq!(LodTier::Far.period(), 40);
         assert_eq!(CIVILIAN_SLEEP_RANGE, 64.0);
-        assert!((PLAYER_SIM_RANGE - 128.0).abs() < f64::EPSILON);
-        assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn lod_ranges_sit_outside_client_visible_entities() {
+        let track = raid_entity_tracking_chunks();
+        assert!(track > 0);
+        for (view, sim) in [(16u8, 10u8), (10, 12), (32, 10)] {
+            let ranges = lod_ranges(view, sim, track);
+            let visible = client_visible_entity_range(view, track);
+            assert!(
+                ranges.cull > visible,
+                "view={view} sim={sim} cull={} visible={visible}",
+                ranges.cull
+            );
+            assert!(
+                ranges.sim < ranges.live && ranges.live < ranges.cull,
+                "view={view} sim={sim} sim={} live={} cull={}",
+                ranges.sim,
+                ranges.live,
+                ranges.cull
+            );
+            assert!((visible - f64::from(u32::from(view).min(track)) * CHUNK_BLOCKS).abs() < 1e-9);
+        }
+        let tight = lod_ranges(16, 10, 8);
+        let wide = lod_ranges(16, 10, 16);
+        assert!(wide.cull > tight.cull);
+        assert!(tight.cull > client_visible_entity_range(16, 8));
+        assert!(wide.cull > client_visible_entity_range(16, 16));
     }
 
     #[test]
