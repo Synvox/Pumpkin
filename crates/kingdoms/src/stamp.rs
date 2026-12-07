@@ -1077,6 +1077,15 @@ fn widen_piling(
     for y in foot..floor {
         sink.put(x, y, z, palette.foundation(y <= sea));
     }
+    // WFC houses keep every solid inside the lot, including stilts.
+    if plan
+        .lots
+        .iter()
+        .find(|lot| lot.id == plan.occ.lot(x, z))
+        .is_some_and(|lot| lot.wfc.is_some())
+    {
+        return;
+    }
     for dz in -1..=1 {
         for dx in -1..=1 {
             if dx == 0 && dz == 0 {
@@ -5934,11 +5943,81 @@ fn house_roof_y(lot: &Lot, x: i32, z: i32, eaves_y: i32, pitch: i32, desert: boo
     if desert {
         return (eaves_y, Dir::South);
     }
+    // WFC houses keep the roof on the wall top. An overhang of 1 would need a
+    // second column, which collides with the neighbour lot.
+    if lot.wfc.is_some() {
+        return wfc_roof_y(lot.rect, x, z, eaves_y, pitch, lot.roof_kind(false));
+    }
     match lot.roof_kind(desert) {
         HouseRoofKind::Gable => gable_roof_y_pitch(lot.rect, x, z, eaves_y, 1, pitch),
         HouseRoofKind::Hip => hip_roof_y(lot.rect, x, z, eaves_y, 1, pitch),
         HouseRoofKind::CrossGable => cross_gable_roof_y(lot.rect, x, z, eaves_y, 1, pitch),
     }
+}
+
+/// Distance-from-eave gable so both eaves sit on the wall top, even when the
+/// span is even (the midpoint formula otherwise leaves one eave a step higher).
+fn wfc_roof_y(
+    rect: Rect,
+    x: i32,
+    z: i32,
+    eaves_y: i32,
+    pitch: i32,
+    kind: HouseRoofKind,
+) -> (i32, Dir) {
+    let along_x = rect.width() >= rect.depth();
+    let dist_z = (z - rect.min_z).min(rect.max_z - z);
+    let dist_x = (x - rect.min_x).min(rect.max_x - x);
+    let (dist, roof_dir) = match kind {
+        HouseRoofKind::Hip => {
+            let dist = dist_x.min(dist_z);
+            let dir = if dist_x < dist_z {
+                if (x - rect.min_x) <= (rect.max_x - x) {
+                    Dir::West
+                } else {
+                    Dir::East
+                }
+            } else if (z - rect.min_z) <= (rect.max_z - z) {
+                Dir::North
+            } else {
+                Dir::South
+            };
+            (dist, dir)
+        }
+        HouseRoofKind::CrossGable => {
+            let main = if along_x { dist_z } else { dist_x };
+            let cross = if along_x { dist_x } else { dist_z };
+            let dist = main.max(cross);
+            let dir = if dist == dist_z {
+                if (z - rect.min_z) <= (rect.max_z - z) {
+                    Dir::North
+                } else {
+                    Dir::South
+                }
+            } else if (x - rect.min_x) <= (rect.max_x - x) {
+                Dir::West
+            } else {
+                Dir::East
+            };
+            (dist, dir)
+        }
+        HouseRoofKind::Gable => {
+            let dist = if along_x { dist_z } else { dist_x };
+            let dir = if along_x {
+                if (z - rect.min_z) <= (rect.max_z - z) {
+                    Dir::North
+                } else {
+                    Dir::South
+                }
+            } else if (x - rect.min_x) <= (rect.max_x - x) {
+                Dir::West
+            } else {
+                Dir::East
+            };
+            (dist, dir)
+        }
+    };
+    (eaves_y + 1 + dist.clamp(0, 10) * pitch.max(1), roof_dir)
 }
 
 fn place_roof(
@@ -6055,35 +6134,41 @@ fn place_lot_roof(
         return;
     }
     let (roof_y, roof_dir) = house_roof_y(lot, x, z, eaves_y, pitch, desert);
-    let ridge_dist = match lot.roof_kind(desert) {
-        HouseRoofKind::Hip => {
-            let pad = 1;
-            let dx = (x - (lot.rect.min_x - pad)).min((lot.rect.max_x + pad) - x);
-            let dz = (z - (lot.rect.min_z - pad)).min((lot.rect.max_z + pad) - z);
-            let rise = dx.min(dz).max(0);
-            let max_rise = lot.rect.width().min(lot.rect.depth()) / 2 + pad;
-            (max_rise - rise).max(0)
-        }
-        HouseRoofKind::CrossGable => {
-            let along_x = lot.rect.width() >= lot.rect.depth();
-            let main = if along_x {
-                (z - lot.rect.min_z.midpoint(lot.rect.max_z)).abs()
-            } else {
-                (x - lot.rect.min_x.midpoint(lot.rect.max_x)).abs()
-            };
-            let cross = if along_x {
-                (x - lot.rect.center().0).abs()
-            } else {
-                (z - lot.rect.center().1).abs()
-            };
-            main.min(cross)
-        }
-        HouseRoofKind::Gable => {
-            let along_x = lot.rect.width() >= lot.rect.depth();
-            if along_x {
-                (z - lot.rect.min_z.midpoint(lot.rect.max_z)).abs()
-            } else {
-                (x - lot.rect.min_x.midpoint(lot.rect.max_x)).abs()
+    let ridge_dist = if lot.wfc.is_some() {
+        let (cx, cz) = lot.rect.center();
+        let (ridge_y, _) = house_roof_y(lot, cx, cz, eaves_y, pitch, desert);
+        ((ridge_y - roof_y).abs() / pitch.max(1)).max(0)
+    } else {
+        match lot.roof_kind(desert) {
+            HouseRoofKind::Hip => {
+                let pad = 1;
+                let dx = (x - (lot.rect.min_x - pad)).min((lot.rect.max_x + pad) - x);
+                let dz = (z - (lot.rect.min_z - pad)).min((lot.rect.max_z + pad) - z);
+                let rise = dx.min(dz).max(0);
+                let max_rise = lot.rect.width().min(lot.rect.depth()) / 2 + pad;
+                (max_rise - rise).max(0)
+            }
+            HouseRoofKind::CrossGable => {
+                let along_x = lot.rect.width() >= lot.rect.depth();
+                let main = if along_x {
+                    (z - lot.rect.min_z.midpoint(lot.rect.max_z)).abs()
+                } else {
+                    (x - lot.rect.min_x.midpoint(lot.rect.max_x)).abs()
+                };
+                let cross = if along_x {
+                    (x - lot.rect.center().0).abs()
+                } else {
+                    (z - lot.rect.center().1).abs()
+                };
+                main.min(cross)
+            }
+            HouseRoofKind::Gable => {
+                let along_x = lot.rect.width() >= lot.rect.depth();
+                if along_x {
+                    (z - lot.rect.min_z.midpoint(lot.rect.max_z)).abs()
+                } else {
+                    (x - lot.rect.min_x.midpoint(lot.rect.max_x)).abs()
+                }
             }
         }
     };
@@ -6099,6 +6184,20 @@ fn place_lot_roof(
     write_roof_surface(
         sink, lot.rect, x, z, roof_y, roof_dir, ridge_dist, palette, roof, roof_slab, cap,
     );
+    if lot.wfc.is_some() && pitch > 1 {
+        let mut neighbor_hi = roof_y;
+        for dir in Dir::ALL {
+            let nx = x + dir.dx();
+            let nz = z + dir.dz();
+            if !lot.rect.contains(nx, nz) {
+                continue;
+            }
+            neighbor_hi = neighbor_hi.max(house_roof_y(lot, nx, nz, eaves_y, pitch, desert).0);
+        }
+        for y in roof_y + 1..neighbor_hi {
+            sink.put(x, y, z, stair_state(roof, roof_dir));
+        }
+    }
 }
 
 fn place_house_dormer(
@@ -6163,7 +6262,8 @@ fn place_wfc_dormer(
         return;
     }
     let (roof_y, roof_dir) = house_roof_y(lot, x, z, eaves_y, pitch, false);
-    sink.put(x, roof_y, z, Block::GLASS_PANE.default_state);
+    // Keep the roof surface; the cap sits on it so the dormer cannot open a
+    // hole or float beside the wall.
     sink.put(x, roof_y + 1, z, palette.log);
     sink.put(x, roof_y + 2, z, stair_state(palette.roof, roof_dir));
 }
@@ -6766,7 +6866,8 @@ fn place_house_in(
                 let sz = z + lot.facing.dz();
                 put_front_sign(sink, plan, sx, floor + 3, sz, palette);
             }
-        } else if front
+        } else if lot.wfc.is_none()
+            && front
             && !r.is_corner(x, z)
             && (x.wrapping_mul(7) + z + lot.id as i32) % 8 == 0
             && let Some(plan) = plan
@@ -8627,7 +8728,8 @@ fn place_eave(
 ) {
     sink.put(x, ground, z, palette.grass);
     if let Some(lot) = nearest_eave_lot(plan, x, z) {
-        if !lot.uses_overhang()
+        if lot.wfc.is_some()
+            || !lot.uses_overhang()
             || (lot.kind == BuildingKind::Blacksmith
                 && plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold))
         {
@@ -11192,47 +11294,7 @@ pub fn stamp_wfc_preview(
             place_house_in(&mut volume, None, lot, x, floor, ground, z, palette);
         }
     }
-    if lot.uses_overhang() {
-        for z in lot.rect.min_z - 1..=lot.rect.max_z + 1 {
-            for x in lot.rect.min_x - 1..=lot.rect.max_x + 1 {
-                if lot.rect.contains(x, z) {
-                    continue;
-                }
-                if !Dir::ALL
-                    .iter()
-                    .any(|dir| lot.rect.contains(x - dir.dx(), z - dir.dz()))
-                {
-                    continue;
-                }
-                let ground = height_at(x, z) - 1;
-                place_preview_eave(&mut volume, lot, x, floor, ground, z, palette);
-            }
-        }
-    }
     volume
-}
-
-fn place_preview_eave(
-    sink: &mut impl BlockSink,
-    lot: &Lot,
-    x: i32,
-    floor: i32,
-    ground: i32,
-    z: i32,
-    palette: &Palette,
-) {
-    let eaves = floor + lot.wall_h();
-    let face = Dir::ALL
-        .iter()
-        .copied()
-        .find(|dir| lot.rect.contains(x - dir.dx(), z - dir.dz()))
-        .unwrap_or(Dir::South);
-    if lot.stories() >= 2 {
-        place_jetty(sink, lot, x, floor, z, palette);
-    }
-    sink.put(x, eaves - 1, z, stair_state(palette.stairs, face));
-    sink.put(x, eaves, z, stair_state(palette.stairs, face));
-    let _ = ground;
 }
 
 /// Fills terrain from the plan height grid, then stamps the town.

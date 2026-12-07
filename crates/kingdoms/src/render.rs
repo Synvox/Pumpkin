@@ -756,12 +756,12 @@ pub fn write_round41_renders(
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(out_dir)?;
     let wfc_lots: Vec<&Lot> = plan.lots.iter().filter(|lot| lot.wfc.is_some()).collect();
-    let crop = wfc_cluster_rect(plan, &wfc_lots);
+    let (eye_x, eye_z) = wfc_street_stand(plan, &wfc_lots);
+    let crop = Rect::new(eye_x - 22, eye_z - 22, eye_x + 22, eye_z + 22);
     save(
         &out_dir.join(format!("{stem}-iso.png")),
         &render_iso(volume, crop.min_x, crop.min_z, crop.max_x, crop.max_z, 6, 1),
     )?;
-    let (eye_x, eye_z) = wfc_street_stand(plan, &wfc_lots);
     write_eye_level_road(
         plan,
         volume,
@@ -776,49 +776,103 @@ pub fn write_round41_renders(
     Ok(())
 }
 
-fn wfc_cluster_rect(plan: &TownPlan, lots: &[&Lot]) -> Rect {
-    if lots.is_empty() {
-        let (mx, mz) = plan.market.center();
-        return Rect::new(mx - 36, mz - 36, mx + 36, mz + 36);
+fn wfc_lot_against_curtain(plan: &TownPlan, lot: &Lot) -> bool {
+    for z in lot.rect.min_z - 1..=lot.rect.max_z + 1 {
+        for x in lot.rect.min_x - 1..=lot.rect.max_x + 1 {
+            if lot.rect.contains(x, z) {
+                continue;
+            }
+            let kind = plan.occ.kind(x, z);
+            if kind.is_castle()
+                || matches!(
+                    kind,
+                    CellKind::TownWall | CellKind::TownTower | CellKind::TownGate
+                )
+            {
+                return true;
+            }
+        }
     }
-    let mut min_x = i32::MAX;
-    let mut min_z = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_z = i32::MIN;
-    for lot in lots.iter().take(12) {
-        min_x = min_x.min(lot.rect.min_x);
-        min_z = min_z.min(lot.rect.min_z);
-        max_x = max_x.max(lot.rect.max_x);
-        max_z = max_z.max(lot.rect.max_z);
+    false
+}
+
+fn road_run_len(plan: &TownPlan, x: i32, z: i32) -> i32 {
+    let mut best = 1;
+    for dir in Dir::ALL {
+        let mut n = 1;
+        let mut cx = x + dir.dx();
+        let mut cz = z + dir.dz();
+        while n < 24 && plan.occ.kind(cx, cz).is_road_surface() {
+            n += 1;
+            cx += dir.dx();
+            cz += dir.dz();
+        }
+        best = best.max(n);
     }
-    Rect::new(min_x - 8, min_z - 8, max_x + 8, max_z + 8)
+    best
 }
 
 fn wfc_street_stand(plan: &TownPlan, lots: &[&Lot]) -> (i32, i32) {
-    for lot in lots {
-        let (lx, lz) = lot
-            .wfc
-            .as_ref()
-            .and_then(WfcCollapse::door_local)
-            .unwrap_or((lot.rect.width() as usize / 2, lot.rect.depth() as usize / 2));
-        let door_x = lot.rect.min_x + lx as i32;
-        let door_z = lot.rect.min_z + lz as i32;
-        let dx = lot.facing.dx();
-        let dz = lot.facing.dz();
-        for dist in 4..=12 {
-            let x = door_x + dx * dist;
-            let z = door_z + dz * dist;
-            if plan.occ.kind(x, z).is_road_surface() {
-                return (x, z);
+    let mut best: Option<(i32, i32, i32)> = None;
+    for open_street in [true, false] {
+        for lot in lots {
+            if open_street && wfc_lot_against_curtain(plan, lot) {
+                continue;
+            }
+            let (lx, lz) = lot
+                .wfc
+                .as_ref()
+                .and_then(WfcCollapse::door_local)
+                .unwrap_or((lot.rect.width() as usize / 2, lot.rect.depth() as usize / 2));
+            let door_x = lot.rect.min_x + lx as i32;
+            let door_z = lot.rect.min_z + lz as i32;
+            let dx = lot.facing.dx();
+            let dz = lot.facing.dz();
+            for dist in [3, 2, 4, 5, 1, 6, 7, 8] {
+                let x = door_x + dx * dist;
+                let z = door_z + dz * dist;
+                if !plan.occ.kind(x, z).is_road_surface() {
+                    continue;
+                }
+                let mut neighbours = 0;
+                for other in lots {
+                    if other.id != lot.id && other.rect.inflate(6).intersects(lot.rect) {
+                        neighbours += 1;
+                    }
+                }
+                let score = road_run_len(plan, x, z) * 10 + neighbours * 8 - dist;
+                match best {
+                    Some((best_score, _, _)) if score <= best_score => {}
+                    _ => best = Some((score, x, z)),
+                }
             }
         }
-        for dist in 3..=12 {
-            let x = door_x + dx * dist;
-            let z = door_z + dz * dist;
-            if matches!(
-                plan.occ.kind(x, z),
-                CellKind::Plaza | CellKind::Green | CellKind::Empty | CellKind::Eave
-            ) {
+        if best.is_some() {
+            break;
+        }
+    }
+    if let Some((_, x, z)) = best {
+        return (x, z);
+    }
+    for lot in lots {
+        for z in lot.rect.min_z - 1..=lot.rect.max_z + 1 {
+            for x in lot.rect.min_x - 1..=lot.rect.max_x + 1 {
+                if lot.rect.contains(x, z) {
+                    continue;
+                }
+                if plan.occ.kind(x, z).is_road_surface()
+                    && Dir::ALL
+                        .iter()
+                        .any(|dir| lot.rect.contains(x - dir.dx(), z - dir.dz()))
+                {
+                    return (x, z);
+                }
+            }
+        }
+    }
+    for z in plan.town.min_z..=plan.town.max_z {
+        for x in plan.town.min_x..=plan.town.max_x {
+            if plan.occ.kind(x, z).is_road_surface() {
                 return (x, z);
             }
         }
@@ -841,7 +895,7 @@ fn write_wfc_cutaways(out_dir: &std::path::Path, stem: &str) -> std::io::Result<
                 &volume,
                 lot.rect,
                 floor,
-                floor + lot.wall_h() + 4,
+                floor + lot.wall_h() + lot.rect.width().max(lot.rect.depth()) + 6,
                 &format!("WFC {} · furnished interior", arch.label()),
             ),
         )?;

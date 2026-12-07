@@ -1386,11 +1386,12 @@ pub fn mix_wfc(seed: u64) -> bool {
 mod tests {
     use super::*;
     use crate::buildings::{BuildingKind, Lot};
+    use crate::cells::CellKind;
     use crate::geom::Rect;
     use crate::height::HeightGrid;
     use crate::palette::{Palette, PaletteKind};
     use crate::plan::build_plan;
-    use crate::stamp::{VolumeSink, stamp_wfc_preview};
+    use crate::stamp::{VolumeSink, fill_volume, stamp_wfc_preview};
     use crate::town::town_in_cell;
     use pumpkin_data::{Block, BlockState};
     use std::collections::{HashSet, VecDeque};
@@ -1677,6 +1678,126 @@ mod tests {
         (bed, table, light, storage)
     }
 
+    fn is_roof_cap(id: pumpkin_data::BlockId) -> bool {
+        id == Block::OAK_STAIRS.id
+            || id == Block::SPRUCE_STAIRS.id
+            || id == Block::BIRCH_STAIRS.id
+            || id == Block::DARK_OAK_STAIRS.id
+            || id == Block::BRICK_STAIRS.id
+            || id == Block::SANDSTONE_STAIRS.id
+            || id == Block::RED_SANDSTONE_STAIRS.id
+            || id == Block::OAK_SLAB.id
+            || id == Block::SPRUCE_SLAB.id
+            || id == Block::DARK_OAK_SLAB.id
+            || id == Block::BRICK_SLAB.id
+            || id == Block::SANDSTONE_SLAB.id
+            || id == Block::SMOOTH_SANDSTONE_SLAB.id
+            || id == Block::SNOW.id
+            || id == Block::OAK_PLANKS.id
+            || id == Block::SPRUCE_PLANKS.id
+            || id == Block::DARK_OAK_PLANKS.id
+            || id == Block::BRICKS.id
+            || id == Block::SANDSTONE.id
+            || id == Block::CUT_SANDSTONE.id
+            || id == Block::SMOOTH_SANDSTONE.id
+    }
+
+    fn is_roof_deco(id: pumpkin_data::BlockId) -> bool {
+        id == Block::LANTERN.id
+            || id == Block::CAMPFIRE.id
+            || id == Block::SNOW.id
+            || id == Block::IRON_CHAIN.id
+    }
+
+    fn is_parapet(id: pumpkin_data::BlockId) -> bool {
+        id == Block::SANDSTONE_WALL.id
+            || id == Block::STONE_BRICK_WALL.id
+            || id == Block::COBBLESTONE_WALL.id
+            || id == Block::BRICK_WALL.id
+    }
+
+    fn roof_meets_walls(lot: &Lot, volume: &VolumeSink, floor: i32) -> Result<(), String> {
+        let r = lot.rect;
+        let mut gaps = 0;
+        for z in r.min_z..=r.max_z {
+            for x in r.min_x..=r.max_x {
+                if !r.on_edge(x, z) {
+                    continue;
+                }
+                if lot
+                    .wfc
+                    .as_ref()
+                    .and_then(|wfc| wfc.role_at(x, z, r))
+                    .is_some_and(ModuleRole::is_chimney)
+                {
+                    continue;
+                }
+                let Some((mut y, _)) = volume.top(x, z) else {
+                    gaps += 1;
+                    continue;
+                };
+                while y > floor {
+                    let Some(state) = volume.get(x, y, z) else {
+                        break;
+                    };
+                    let id = Block::from_state_id(state.id).id;
+                    if state.is_air() || is_roof_deco(id) || is_parapet(id) {
+                        y -= 1;
+                        continue;
+                    }
+                    break;
+                }
+                let Some(state) = volume.get(x, y, z) else {
+                    gaps += 1;
+                    continue;
+                };
+                let id = Block::from_state_id(state.id).id;
+                if !is_roof_cap(id) {
+                    gaps += 1;
+                    continue;
+                }
+                while y > floor {
+                    if is_air(volume, x, y - 1, z) {
+                        gaps += 1;
+                        break;
+                    }
+                    let Some(below) = volume.get(x, y - 1, z) else {
+                        gaps += 1;
+                        break;
+                    };
+                    let below_id = Block::from_state_id(below.id).id;
+                    if is_roof_cap(below_id) || is_roof_deco(below_id) || is_parapet(below_id) {
+                        y -= 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if gaps > 0 {
+            return Err(format!("roof not seated on walls ({gaps} columns)"));
+        }
+        Ok(())
+    }
+
+    fn house_stays_in_lot(lot: &Lot, volume: &VolumeSink) -> Result<(), String> {
+        let r = lot.rect;
+        for z in r.min_z - 2..=r.max_z + 2 {
+            for x in r.min_x - 2..=r.max_x + 2 {
+                if r.contains(x, z) {
+                    continue;
+                }
+                let ground = height_slope(x, z) - 1;
+                for y in ground + 1..ground + 32 {
+                    if volume.get(x, y, z).is_some_and(|s| !s.is_air()) {
+                        return Err(format!("WFC house wrote outside lot at {x},{y},{z}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn floating(lot: &Lot, volume: &VolumeSink) -> usize {
         let r = lot.rect.inflate(1);
         let mut n = 0;
@@ -1710,32 +1831,39 @@ mod tests {
 
     #[test]
     fn every_archetype_is_enclosed_furnished_and_grounded() {
-        for (arch, seed) in [
-            (WfcArchetype::Cottage, 11u64),
-            (WfcArchetype::Longhouse, 22),
-            (WfcArchetype::Townhouse, 33),
-            (WfcArchetype::Workshop, 44),
-            (WfcArchetype::Guildhall, 55),
-        ] {
-            let (lot, volume, floor) = stamp_arch(arch, seed, PaletteKind::Oak);
-            enclosed(&lot, &volume, floor).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
-            assert!(has_door(&lot, &volume, floor), "{arch:?} missing door");
-            let (bed, table, light, storage) = furniture(&lot, &volume, floor);
-            assert!(bed, "{arch:?} missing bed");
-            assert!(table, "{arch:?} missing table");
-            assert!(light, "{arch:?} missing light");
-            assert!(storage, "{arch:?} missing storage");
-            let float = floating(&lot, &volume);
-            assert_eq!(float, 0, "{arch:?} floating blocks {float}");
-            let outside = height_slope(lot.rect.min_x - 3, lot.rect.min_z - 3);
-            let inside_edge = height_slope(lot.rect.min_x, lot.rect.min_z);
-            assert_ne!(outside, 0, "terrain function is live");
-            let _ = inside_edge;
-            let collapse = lot.wfc.as_ref().expect("wfc");
-            assert_eq!(
-                collapse.cells.len(),
-                collapse.width as usize * collapse.depth as usize
-            );
+        let arches = [
+            WfcArchetype::Cottage,
+            WfcArchetype::Longhouse,
+            WfcArchetype::Townhouse,
+            WfcArchetype::Workshop,
+            WfcArchetype::Guildhall,
+        ];
+        for arch in arches {
+            for seed in 0..12u64 {
+                let (lot, volume, floor) = stamp_arch(arch, seed, PaletteKind::Oak);
+                enclosed(&lot, &volume, floor)
+                    .unwrap_or_else(|e| panic!("{arch:?} seed {seed}: {e}"));
+                assert!(
+                    has_door(&lot, &volume, floor),
+                    "{arch:?} seed {seed} missing door"
+                );
+                let (bed, table, light, storage) = furniture(&lot, &volume, floor);
+                assert!(bed, "{arch:?} seed {seed} missing bed");
+                assert!(table, "{arch:?} seed {seed} missing table");
+                assert!(light, "{arch:?} seed {seed} missing light");
+                assert!(storage, "{arch:?} seed {seed} missing storage");
+                let float = floating(&lot, &volume);
+                assert_eq!(float, 0, "{arch:?} seed {seed} floating blocks {float}");
+                roof_meets_walls(&lot, &volume, floor)
+                    .unwrap_or_else(|e| panic!("{arch:?} seed {seed}: {e}"));
+                house_stays_in_lot(&lot, &volume)
+                    .unwrap_or_else(|e| panic!("{arch:?} seed {seed}: {e}"));
+                let collapse = lot.wfc.as_ref().expect("wfc");
+                assert_eq!(
+                    collapse.cells.len(),
+                    collapse.width as usize * collapse.depth as usize
+                );
+            }
         }
     }
 
@@ -1839,6 +1967,87 @@ mod tests {
     }
 
     #[test]
+    fn wfc_settlement_buildings_do_not_overlap() {
+        let cases = [
+            (20_261_025u64, 0, 0, PaletteKind::Oak),
+            (7, 0, 0, PaletteKind::Spruce),
+            (42, 0, 0, PaletteKind::Sandstone),
+            (11, 1, 0, PaletteKind::Oak),
+            (19, 0, 1, PaletteKind::Spruce),
+            (314_159, 1, 1, PaletteKind::Sandstone),
+        ];
+        for (seed, cell_x, cell_z, palette) in cases {
+            let origin = town_in_cell(seed, cell_x, cell_z);
+            let grid = HeightGrid::synthetic_slope(
+                origin.x - 360,
+                origin.z - 360,
+                origin.x + 360,
+                origin.z + 360,
+                8,
+                80,
+                18,
+                6,
+            );
+            let plan = build_plan(seed, origin, grid, palette);
+            for (i, a) in plan.lots.iter().enumerate() {
+                for b in plan.lots.iter().skip(i + 1) {
+                    assert!(
+                        !a.rect.intersects(b.rect),
+                        "{palette:?} seed {seed} cell {cell_x},{cell_z} lots {} and {} share a column",
+                        a.id,
+                        b.id
+                    );
+                }
+            }
+            let wfc_n = plan.lots.iter().filter(|lot| lot.wfc.is_some()).count();
+            assert!(
+                wfc_n > 0,
+                "{palette:?} seed {seed} cell {cell_x},{cell_z} expected WFC houses"
+            );
+            if seed != 20_261_025 {
+                continue;
+            }
+            let volume = fill_volume(&plan);
+            for lot in plan.lots.iter().filter(|lot| lot.wfc.is_some()) {
+                for z in lot.rect.min_z - 1..=lot.rect.max_z + 1 {
+                    for x in lot.rect.min_x - 1..=lot.rect.max_x + 1 {
+                        if lot.rect.contains(x, z) {
+                            continue;
+                        }
+                        let kind = plan.occ.kind(x, z);
+                        if kind == CellKind::Building {
+                            continue;
+                        }
+                        if kind == CellKind::Eave
+                            && crate::stamp::nearest_eave_lot(&plan, x, z)
+                                .is_some_and(|owner| owner.id != lot.id)
+                        {
+                            continue;
+                        }
+                        if !matches!(
+                            kind,
+                            CellKind::Eave | CellKind::Empty | CellKind::Green | CellKind::Plaza
+                        ) {
+                            continue;
+                        }
+                        let ground = plan.heights.height(x, z) - 1;
+                        for y in ground + 1..ground + 28 {
+                            if let Some(state) = volume.get(x, y, z).filter(|s| !s.is_air()) {
+                                panic!(
+                                    "WFC lot {} wrote outside its lot at {x},{y},{z} kind={:?} block={}",
+                                    lot.id,
+                                    plan.occ.kind(x, z),
+                                    Block::from_state_id(state.id).name
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn biome_palettes_stay_on_wfc_houses() {
         for palette in [
             PaletteKind::Oak,
@@ -1847,6 +2056,8 @@ mod tests {
         ] {
             let (lot, volume, floor) = stamp_arch(WfcArchetype::Townhouse, 101, palette);
             enclosed(&lot, &volume, floor).unwrap_or_else(|e| panic!("{palette:?}: {e}"));
+            roof_meets_walls(&lot, &volume, floor).unwrap_or_else(|e| panic!("{palette:?}: {e}"));
+            house_stays_in_lot(&lot, &volume).unwrap_or_else(|e| panic!("{palette:?}: {e}"));
             assert!(has_door(&lot, &volume, floor), "{palette:?} door");
         }
     }
