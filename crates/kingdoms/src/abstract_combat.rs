@@ -2,14 +2,15 @@
 //!
 //! Remote fronts keep virtual raider and defender counts and resolve a
 //! Lanchester-style fight on a timer. Entities spawn only when a player is
-//! within [`PLAYER_LIVE_RANGE`].
+//! within [`player_live_range`].
 
 /// Players closer than this (blocks) force a front to materialise.
 ///
-/// Ten chunks. Raid ghosts rematerialise at [`crate::lod::PLAYER_CULL_RANGE`]
-/// (176), 16 blocks outside this live cylinder. The soak uses the shipped
-/// Java `view_distance` 16 / `simulation_distance` 10 (same as round 25).
-pub const PLAYER_LIVE_RANGE: f64 = 160.0;
+/// Derived from the server's view distance and raid-entity tracking range.
+#[must_use]
+pub fn player_live_range() -> f64 {
+    crate::lod::player_live_range()
+}
 /// Start force-loading the battle line before the front goes live.
 pub const PLAYER_APPROACH_RANGE: f64 = 256.0;
 /// How often an abstract front steps.

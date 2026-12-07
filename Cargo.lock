@@ -3210,6 +3210,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "image",
+ "pumpkin-config",
  "pumpkin-core",
  "pumpkin-data",
  "pumpkin-inventory",

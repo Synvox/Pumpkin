@@ -117,6 +117,12 @@ use marker::register_hooks;
 pub fn install(server: &Server) {
     pumpkin_core::server::KINGDOMS_TICK_WORLDS_INLINE
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    let java = &server.advanced_config.networking.java;
+    lod::configure(
+        java.view_distance.get(),
+        java.simulation_distance.get(),
+        lod::raid_entity_tracking_chunks(),
+    );
     server.command_dispatcher.rcu(|dispatcher| {
         let mut next = (**dispatcher).clone();
         command::register(&mut next, &server.permission_manager);

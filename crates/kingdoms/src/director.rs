@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use crate::abstract_combat::{
     ABSTRACT_MARCH_TICKS, ABSTRACT_PERIOD, AbstractState, CAMP_EXCLUDE, PLAYER_APPROACH_RANGE,
-    PLAYER_LIVE_RANGE, hostile_raises_alarm, leftover_raid_body, near_camp, step_abstract,
+    hostile_raises_alarm, leftover_raid_body, near_camp, player_live_range, step_abstract,
 };
 use crate::army;
 use crate::bounty::{self, BountyKind};
@@ -58,8 +58,8 @@ use crate::goals::{
 };
 use crate::info::{GateInfo, GateKind, TownInfo};
 use crate::lod::{
-    ACQUIRE_RANGE, ALARM_RANGE, CIVILIAN_SLEEP_RANGE, DEFAULT_PATH_CAP, LodTier, PLAYER_CULL_RANGE,
-    PLAYER_SIM_RANGE, PathBudget, SpatialBuckets, sim_range,
+    ACQUIRE_RANGE, ALARM_RANGE, CIVILIAN_SLEEP_RANGE, DEFAULT_PATH_CAP, LodTier, PathBudget,
+    SpatialBuckets, player_cull_range, player_sim_range, sim_range,
 };
 use crate::raid::{
     RaidSide, RaidSpec, WAVE_ADVANCE_REMAINING, WAVE_SPACING_TICKS, WaveMember, compose_wave_for,
@@ -1069,7 +1069,7 @@ impl Director {
         let near = player_near_posts(
             world,
             &[camp, keep, gate.unwrap_or(keep)],
-            PLAYER_LIVE_RANGE,
+            player_live_range(),
         );
         let repairing = self
             .towns
@@ -3802,9 +3802,9 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             && tags.job != MarchJob::Ram
             && tags.job != MarchJob::Sapper
             && cull.len() < DESPAWNS_PER_TICK
-            && !player_near_list(&player_xz, pos.x, pos.z, PLAYER_CULL_RANGE)
+            && !player_near_list(&player_xz, pos.x, pos.z, player_cull_range())
         {
-            if player_near_list(&player_xz, pos.x, pos.z, PLAYER_LIVE_RANGE) {
+            if player_near_list(&player_xz, pos.x, pos.z, player_live_range()) {
                 GHOST_VANISH_IN_VIEW.fetch_add(1, Ordering::Relaxed);
             }
             cull.push((
@@ -4785,7 +4785,7 @@ fn spawn_wave_batch(world: &Arc<World>, town_id: &str, tick: u32) {
             y,
             f64::from(origin.z) + 0.5,
         ));
-        if player_near(world, ram.x, ram.z, PLAYER_SIM_RANGE) {
+        if player_near(world, ram.x, ram.z, player_sim_range()) {
             crate::ram::append_ram_parts(world, &mut ram, crate::ram::RAM_PARTS_PER_TICK);
         }
         let mut dir = lock();
@@ -4820,7 +4820,7 @@ fn spawn_wave_batch(world: &Arc<World>, town_id: &str, tick: u32) {
             y,
             f64::from(origin.z) + 0.5,
         ));
-        if player_near(world, treb.x, treb.z, PLAYER_SIM_RANGE) {
+        if player_near(world, treb.x, treb.z, player_sim_range()) {
             engines::append_trebuchet_parts(world, &mut treb, engines::ENGINE_PARTS_PER_TICK);
         }
         let mut dir = lock();
@@ -6806,7 +6806,7 @@ fn continue_engine_spawns(world: &Arc<World>, town_id: &str) -> bool {
     if let Some(t) = tower.as_mut()
         && !engines::tower_complete(t)
     {
-        let n = if player_near(world, t.x, t.z, PLAYER_SIM_RANGE) {
+        let n = if player_near(world, t.x, t.z, player_sim_range()) {
             engines::append_tower_parts(world, t, engines::ENGINE_PARTS_PER_TICK)
         } else {
             0
@@ -6831,7 +6831,7 @@ fn continue_engine_spawns(world: &Arc<World>, town_id: &str) -> bool {
         && !r.destroyed
         && !crate::ram::ram_complete(r)
     {
-        let n = if player_near(world, r.x, r.z, PLAYER_SIM_RANGE) {
+        let n = if player_near(world, r.x, r.z, player_sim_range()) {
             crate::ram::append_ram_parts(world, r, crate::ram::RAM_PARTS_PER_TICK)
         } else {
             0
@@ -6856,7 +6856,7 @@ fn continue_engine_spawns(world: &Arc<World>, town_id: &str) -> bool {
         && !t.destroyed
         && !engines::trebuchet_complete(t)
     {
-        let n = if player_near(world, t.x, t.z, PLAYER_SIM_RANGE) {
+        let n = if player_near(world, t.x, t.z, player_sim_range()) {
             engines::append_trebuchet_parts(world, t, engines::ENGINE_PARTS_PER_TICK)
         } else {
             0
@@ -6937,7 +6937,7 @@ fn tick_siege_engines(world: &Arc<World>, town_id: &str, tick: u32, alarm: bool)
             y,
             f64::from(origin.z) + 0.5,
         ));
-        if player_near(world, tower.x, tower.z, PLAYER_SIM_RANGE) {
+        if player_near(world, tower.x, tower.z, player_sim_range()) {
             engines::append_tower_parts(world, &mut tower, engines::ENGINE_PARTS_PER_TICK);
         }
         let mut dir = lock();
@@ -7013,7 +7013,7 @@ fn tick_siege_engines(world: &Arc<World>, town_id: &str, tick: u32, alarm: bool)
             world,
             f64::from(origin.x),
             f64::from(origin.z),
-            PLAYER_SIM_RANGE,
+            player_sim_range(),
         );
         let fired = engines::fire_trebuchet_kind(
             world,
@@ -7064,7 +7064,7 @@ fn tick_siege_engines(world: &Arc<World>, town_id: &str, tick: u32, alarm: bool)
     }
 
     if let Some(mut moving) = tower {
-        let visible = player_near(world, moving.x, moving.z, PLAYER_SIM_RANGE);
+        let visible = player_near(world, moving.x, moving.z, player_sim_range());
         let arrived = engines::tick_tower(world, &mut moving, wall, visible);
         if arrived && !wrote {
             let n = raise_ladders(world, wall, camp, ladder_floor);
@@ -9416,7 +9416,7 @@ fn apply_morale(
 }
 
 fn overlay_origin(world: &World, x: f64, z: f64) -> (f64, f64) {
-    // Keep-to-front is farther than PLAYER_LIVE_RANGE. Snap to a watching
+    // Keep-to-front is farther than player_live_range(). Snap to a watching
     // player so the overlay is not shouted at an empty keep.
     const SNAP: f64 = 384.0;
     let mut best: Option<(f64, f64, f64)> = None;
@@ -10140,10 +10140,10 @@ fn ghost_is_raider(ghost: &GhostSoldier) -> bool {
 
 /// Distance at which a sliding ghost turns into a walking entity.
 ///
-/// Always the cull ring. That ring sits outside [`PLAYER_LIVE_RANGE`] (10-chunk
-/// view), so a ghost is never on camera: it rematerialises at 176 and walks in.
-const fn ghost_materialize_range() -> f64 {
-    PLAYER_CULL_RANGE
+/// Always the cull ring, which sits outside the client-visible entity cylinder
+/// so a ghost is never on camera.
+fn ghost_materialize_range() -> f64 {
+    player_cull_range()
 }
 
 fn dest_inside_player_cull(players: &[(f64, f64)], dest: PostTarget) -> bool {
@@ -10151,7 +10151,7 @@ fn dest_inside_player_cull(players: &[(f64, f64)], dest: PostTarget) -> bool {
         players,
         f64::from(dest.x) + 0.5,
         f64::from(dest.z) + 0.5,
-        PLAYER_CULL_RANGE,
+        player_cull_range(),
     )
 }
 
@@ -10494,8 +10494,8 @@ fn tick_ghosts(
                 dest
             };
             // Become a body only when the walk is into the live cylinder. Dest
-            // the outer gate from the 176 ring would spawn, walk back out, and
-            // cull; on the shipped sim-10 edge that body vanishes instead of
+            // the outer gate from the cull ring would spawn, walk back out, and
+            // cull; on the sim-distance edge that body vanishes instead of
             // returning to a ghost.
             if player_near_list(player_xz, ghost.x, ghost.z, ghost_materialize_range())
                 && dest_inside_player_cull(player_xz, dest)
@@ -10503,7 +10503,7 @@ fn tick_ghosts(
                 respawn.push(ghost);
                 continue;
             }
-            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
                 GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
             }
             if far_tier.should_tick(i as i32, tick) {
@@ -10531,14 +10531,14 @@ fn tick_ghosts(
     let mut leftover = Vec::new();
     for ghost in respawn {
         if spawned.len() >= GHOST_SPAWNS_PER_TICK {
-            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
                 GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
             }
             leftover.push(ghost);
             continue;
         }
         if let Some(id) = spawn_lod_body(world, town_id, &ghost) {
-            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
                 GHOST_POP_IN_VIEW.fetch_add(1, Ordering::Relaxed);
             }
             spawned.push((
@@ -10546,7 +10546,7 @@ fn tick_ghosts(
                 ghost.raider || matches!(ghost.faction, Faction::Pillager),
             ));
         } else {
-            if player_near_list(player_xz, ghost.x, ghost.z, PLAYER_LIVE_RANGE) {
+            if player_near_list(player_xz, ghost.x, ghost.z, player_live_range()) {
                 GHOST_IN_VIEW.fetch_add(1, Ordering::Relaxed);
             }
             leftover.push(ghost);
@@ -10718,7 +10718,7 @@ fn world_player_xz(world: &World) -> Vec<(f64, f64)> {
 }
 
 fn should_virtualize(players: &[(f64, f64)], x: f64, z: f64) -> bool {
-    !player_near_list(players, x, z, PLAYER_CULL_RANGE)
+    !player_near_list(players, x, z, player_cull_range())
 }
 
 fn apply_capture(
@@ -11079,7 +11079,7 @@ fn player_near_posts(world: &World, posts: &[ScenePost], range: f64) -> bool {
 }
 
 fn town_has_nearby_player(world: &World, town_id: &str) -> bool {
-    town_has_player_within(world, town_id, PLAYER_LIVE_RANGE)
+    town_has_player_within(world, town_id, player_live_range())
 }
 
 fn town_has_player_within(world: &World, town_id: &str, range: f64) -> bool {
@@ -11755,7 +11755,7 @@ fn raid_camp_post(war: &TownWar) -> ScenePost {
 }
 
 /// Stand on the camp–gate road, close enough that vanilla tracking shows the
-/// raiders and [`PLAYER_SIM_RANGE`] actually runs their AI.
+/// raiders and [`player_sim_range()`] actually runs their AI.
 fn front_watch_post(gate: ScenePost, camp: ScenePost) -> ScenePost {
     let dx = f64::from(gate.x - camp.x);
     let dz = f64::from(gate.z - camp.z);
@@ -12375,7 +12375,6 @@ mod tests {
         assert_eq!(SIEGE_STORM_DELAY, 1_600);
         assert_eq!(STUCK_STORM_COUNT, 3);
         assert!((STUCK_STORM_RANGE - 24.0).abs() < f64::EPSILON);
-        assert!((PLAYER_SIM_RANGE - 128.0).abs() < f64::EPSILON);
         assert_eq!(army::DEFAULT_ARMY, 24);
         assert_eq!(army::LARGE_ARMY, 100);
         assert_eq!(army::siege_reserve(24), 0);
@@ -12492,8 +12491,7 @@ mod tests {
             packed_raid_present(8, std::slice::from_ref(&at_camp), camp),
             8
         );
-        assert_eq!(ghost_materialize_range(), PLAYER_CULL_RANGE);
-        assert!((PLAYER_CULL_RANGE - 176.0).abs() < f64::EPSILON);
+        assert_eq!(ghost_materialize_range(), player_cull_range());
         assert_eq!(resolve_stand_y(80, Some(70), 63), 80);
         assert_eq!(resolve_stand_y(0, Some(70), 63), 70);
         assert_eq!(resolve_stand_y(0, None, 63), 64);
@@ -12532,10 +12530,10 @@ mod tests {
         let front = dir.war_front();
         assert!(front.towns.iter().all(|t| !t.live));
         assert_eq!(crate::abstract_combat::DEFAULT_BODY_BUDGET, 240);
-        assert_eq!(crate::abstract_combat::PLAYER_LIVE_RANGE, 160.0);
         assert_eq!(crate::abstract_combat::PLAYER_APPROACH_RANGE, 256.0);
         assert_eq!(crate::lod::CIVILIAN_SLEEP_RANGE, 64.0);
-        assert_eq!(crate::lod::PLAYER_CULL_RANGE, 176.0);
+        assert!(crate::lod::player_cull_range() > crate::lod::player_live_range());
+        assert!(crate::lod::player_live_range() > crate::lod::player_sim_range());
     }
 
     #[test]
@@ -12548,18 +12546,9 @@ mod tests {
 
     #[test]
     fn raid_ghosts_materialize_outside_player_view() {
-        // Live cylinder is 10 chunks (160). Cull at 11 chunks. Packed
-        // full-AI (8 chunks) is inside that cylinder, not the rematerialise
-        // ring. Soak bot view_distance is the shipped 16, same as round 25.
-        assert_eq!(ghost_materialize_range(), PLAYER_CULL_RANGE);
-        assert!(
-            (PLAYER_CULL_RANGE - crate::abstract_combat::PLAYER_LIVE_RANGE - 16.0).abs()
-                < f64::EPSILON
-        );
-        const {
-            assert!(PLAYER_CULL_RANGE > crate::abstract_combat::PLAYER_LIVE_RANGE);
-            assert!(crate::abstract_combat::PLAYER_LIVE_RANGE > PLAYER_SIM_RANGE);
-        }
+        assert_eq!(ghost_materialize_range(), player_cull_range());
+        assert!(player_cull_range() > player_live_range());
+        assert!(player_live_range() > player_sim_range());
         let player = [(0.0, 0.0)];
         let mast = PostTarget { x: 0, y: 80, z: 0 };
         let outer_gate = PostTarget {
@@ -12582,7 +12571,7 @@ mod tests {
             (d_camp - FRONT_WATCH_FROM_CAMP).abs() < 1.5,
             "d_camp={d_camp}"
         );
-        assert!(d_camp < PLAYER_SIM_RANGE);
+        assert!(d_camp < player_sim_range());
         assert!(
             d_camp < 128.0 && d_gate > d_camp,
             "d_camp={d_camp} d_gate={d_gate}"

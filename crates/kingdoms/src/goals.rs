@@ -891,9 +891,9 @@ pub fn bind_raider(
     _camp: ScenePost,
 ) {
     let entity = mob.get_entity();
-    // Vanilla raid mobs are persistent. Rematerialise is at 176, outside the
-    // 128-block monster despawn ring; without this the new body is removed
-    // and the ghost is already consumed.
+    // Vanilla raid mobs are persistent. Rematerialise is at the cull ring,
+    // which can sit outside vanilla's 128-block monster despawn; without this
+    // the new body is removed and the ghost is already consumed.
     mob.get_mob_entity()
         .persistence_required
         .store(true, Ordering::Relaxed);
