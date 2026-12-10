@@ -257,7 +257,11 @@ fn collect_spawns(plan: &TownPlan) -> Vec<SpawnPoint> {
             | BuildingKind::ChapterHouse
             | BuildingKind::Scriptorium
             | BuildingKind::HuntingLodge
-            | BuildingKind::Chapel => spawns.push(at(SpawnRole::Workstation, cx, cz)),
+            | BuildingKind::Chapel
+            | BuildingKind::Smokehouse
+            | BuildingKind::Bazaar
+            | BuildingKind::StiltHouse
+            | BuildingKind::FishMarket => spawns.push(at(SpawnRole::Workstation, cx, cz)),
             BuildingKind::Watchtower
             | BuildingKind::Outpost
             | BuildingKind::BellTower

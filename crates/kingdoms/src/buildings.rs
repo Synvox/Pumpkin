@@ -6,8 +6,27 @@
 use crate::geom::{Dir, Rect};
 use crate::rng::TownRng;
 use crate::wfc::{
-    BuildingSpec, WfcArchetype, WfcCollapse, collapse_building, collapse_facade, mix_wfc,
+    BuildingSpec, WfcArchetype, WfcCollapse, WfcTheme, collapse_building, collapse_facade_themed,
+    mix_wfc,
 };
+
+thread_local! {
+    static LOT_THEME: std::cell::Cell<WfcTheme> = const { std::cell::Cell::new(WfcTheme::Timber) };
+}
+
+/// Runs `f` with civilian lots collapsing against `theme`.
+pub fn with_lot_theme<R>(theme: WfcTheme, f: impl FnOnce() -> R) -> R {
+    LOT_THEME.with(|cell| {
+        let prev = cell.replace(theme);
+        let out = f();
+        cell.set(prev);
+        out
+    })
+}
+
+fn current_theme() -> WfcTheme {
+    LOT_THEME.with(std::cell::Cell::get)
+}
 
 /// Kind of civilian building.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,6 +61,14 @@ pub enum BuildingKind {
     HuntingLodge,
     /// Wayside pilgrim chapel with a furnished nave.
     Chapel,
+    /// Taiga smokehouse with hanging racks and a smoker.
+    Smokehouse,
+    /// Covered medieval bazaar hall (no minaret).
+    Bazaar,
+    /// Mangrove / swamp house on posts.
+    StiltHouse,
+    /// Fish stalls on a walkable pier.
+    FishMarket,
 }
 
 impl BuildingKind {
@@ -72,6 +99,10 @@ impl BuildingKind {
             Self::Scriptorium => (9, 7),
             Self::HuntingLodge => (12, 9),
             Self::Chapel => (11, 8),
+            Self::Smokehouse => (8, 7),
+            Self::Bazaar => (16, 12),
+            Self::StiltHouse => (10, 8),
+            Self::FishMarket => (9, 7),
         }
     }
 
@@ -90,7 +121,10 @@ impl BuildingKind {
             | Self::ChapterHouse
             | Self::Scriptorium
             | Self::HuntingLodge
-            | Self::Chapel => 1,
+            | Self::Chapel
+            | Self::Smokehouse
+            | Self::StiltHouse
+            | Self::FishMarket => 1,
             Self::Longhouse | Self::Blacksmith | Self::Cathedral => 1,
             Self::Tavern | Self::Church => 2,
             Self::Timber
@@ -98,7 +132,8 @@ impl BuildingKind {
             | Self::Watchtower
             | Self::Outpost
             | Self::BellTower
-            | Self::TownHall => 3,
+            | Self::TownHall
+            | Self::Bazaar => 3,
         }
     }
 
@@ -127,6 +162,10 @@ impl BuildingKind {
             Self::Scriptorium => 5,
             Self::HuntingLodge => 7,
             Self::Chapel => 7,
+            Self::Smokehouse => 5,
+            Self::Bazaar => 10,
+            Self::StiltHouse => 6,
+            Self::FishMarket => 4,
         }
     }
 
@@ -143,6 +182,8 @@ impl BuildingKind {
                 | Self::Watermill
                 | Self::Scriptorium
                 | Self::HuntingLodge
+                | Self::Smokehouse
+                | Self::StiltHouse
         )
     }
 
@@ -163,6 +204,8 @@ impl BuildingKind {
                 | Self::ChapterHouse
                 | Self::Winepress
                 | Self::Chapel
+                | Self::Smokehouse
+                | Self::StiltHouse
         )
     }
 
@@ -180,6 +223,9 @@ impl BuildingKind {
                 | Self::HuntingLodge
                 | Self::Scriptorium
                 | Self::Blacksmith
+                | Self::Smokehouse
+                | Self::StiltHouse
+                | Self::Bazaar
         )
     }
 }
@@ -191,22 +237,27 @@ impl BuildingKind {
 /// so [`crate::plan::PLAN_CACHE_VERSION`] stays put.
 #[must_use]
 pub fn wfc_archetype_for(kind: BuildingKind, seed: u64) -> Option<WfcArchetype> {
-    if !matches!(
-        kind,
+    match kind {
+        BuildingKind::Smokehouse => return Some(WfcArchetype::Smokehouse),
+        BuildingKind::Bazaar => return Some(WfcArchetype::Bazaar),
+        BuildingKind::StiltHouse => return Some(WfcArchetype::StiltHouse),
+        BuildingKind::FishMarket => return Some(WfcArchetype::FishMarket),
         BuildingKind::Cottage
-            | BuildingKind::Timber
-            | BuildingKind::Townhouse
-            | BuildingKind::Longhouse
-            | BuildingKind::Blacksmith
-    ) {
-        return None;
+        | BuildingKind::Timber
+        | BuildingKind::Townhouse
+        | BuildingKind::Longhouse
+        | BuildingKind::Blacksmith => {}
+        _ => return None,
     }
-    if !mix_wfc(seed) {
+    let theme = current_theme();
+    if theme == WfcTheme::Timber && !mix_wfc(seed) {
         return None;
     }
     Some(match kind {
         BuildingKind::Blacksmith => WfcArchetype::Workshop,
-        BuildingKind::Longhouse if seed % 7 == 0 => WfcArchetype::Guildhall,
+        BuildingKind::Longhouse if seed % 7 == 0 && theme == WfcTheme::Timber => {
+            WfcArchetype::Guildhall
+        }
         BuildingKind::Longhouse => WfcArchetype::Longhouse,
         BuildingKind::Townhouse | BuildingKind::Timber => WfcArchetype::Townhouse,
         BuildingKind::Cottage => WfcArchetype::Cottage,
@@ -270,11 +321,19 @@ impl Lot {
             Dir::East | Dir::West => rect.depth(),
         } as usize;
         let door = width / 2;
-        let facade = collapse_facade(&mut rng, width.max(3), 3, Some(door));
+        let theme = current_theme();
+        let facade = collapse_facade_themed(&mut rng, width.max(3), 3, Some(door), theme);
         let wfc = archetype.map(|arch| {
             let mut wrng = TownRng::salted(seed, 0x051F_CB1D, u64::from(id));
-            let pitch = if (seed >> 3) % 3 == 0 { 2 } else { 1 };
-            collapse_building(&mut wrng, BuildingSpec::for_rect(arch, rect, facing, pitch))
+            let pitch = if theme == WfcTheme::Nordic || (seed >> 3) % 3 == 0 {
+                2
+            } else {
+                1
+            };
+            collapse_building(
+                &mut wrng,
+                BuildingSpec::for_theme(arch, rect, facing, pitch, theme),
+            )
         });
         Self {
             id,

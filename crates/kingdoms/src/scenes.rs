@@ -8262,7 +8262,7 @@ fn place_hamlet(
                 yard.min_x + 10,
                 yard.min_z + 19,
             ),
-            PaletteKind::Oak => Rect::new(
+            PaletteKind::Oak | PaletteKind::Mangrove => Rect::new(
                 yard.min_x + 2,
                 yard.min_z + 12,
                 yard.min_x + 11,
@@ -8278,6 +8278,7 @@ fn place_hamlet(
                 PaletteKind::Spruce => BuildingKind::Longhouse,
                 PaletteKind::Sandstone => BuildingKind::Townhouse,
                 PaletteKind::Oak => BuildingKind::Cottage,
+                PaletteKind::Mangrove => BuildingKind::StiltHouse,
             }
         } else {
             BuildingKind::Cottage
@@ -10624,7 +10625,7 @@ fn place_cathedral_district(
     match palette {
         PaletteKind::Sandstone => paint_sandstone_basilica(occ, yard),
         PaletteKind::Spruce => paint_romanesque_church(occ, yard),
-        PaletteKind::Oak => paint_gothic_cathedral(occ, yard, seed),
+        PaletteKind::Oak | PaletteKind::Mangrove => paint_gothic_cathedral(occ, yard, seed),
     }
     scenes.push(Scene {
         kind: SceneKind::Cathedral,
@@ -10670,7 +10671,7 @@ fn place_cathedral_city(
     match palette {
         PaletteKind::Sandstone => paint_sandstone_basilica(occ, cat_yard),
         PaletteKind::Spruce => paint_romanesque_church(occ, cat_yard),
-        PaletteKind::Oak => paint_gothic_cathedral(occ, cat_yard, seed),
+        PaletteKind::Oak | PaletteKind::Mangrove => paint_gothic_cathedral(occ, cat_yard, seed),
     }
     paint_cathedral_city_market(occ, inner, cat_yard);
     paint_cathedral_city_lots(
@@ -11075,6 +11076,13 @@ fn paint_cathedral_city_lots(
         PaletteKind::Oak => &[
             BuildingKind::Townhouse,
             BuildingKind::Timber,
+            BuildingKind::Cottage,
+            BuildingKind::Tavern,
+            BuildingKind::Blacksmith,
+        ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::StiltHouse,
+            BuildingKind::FishMarket,
             BuildingKind::Cottage,
             BuildingKind::Tavern,
             BuildingKind::Blacksmith,
@@ -12529,6 +12537,13 @@ pub(crate) fn try_lot(
         if !grid.rect_is_dry(rect) {
             return None;
         }
+    } else if matches!(
+        kind,
+        BuildingKind::StiltHouse | BuildingKind::FishMarket | BuildingKind::Smokehouse
+    ) {
+        if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
+            return None;
+        }
     } else if !grid.rect_is_buildable(rect) {
         return None;
     }
@@ -12632,6 +12647,13 @@ pub(crate) fn force_lot(
     }
     if kind == BuildingKind::Watermill || kind == BuildingKind::Stall {
         if !grid.rect_is_dry(rect) {
+            return None;
+        }
+    } else if matches!(
+        kind,
+        BuildingKind::StiltHouse | BuildingKind::FishMarket | BuildingKind::Smokehouse
+    ) {
+        if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
             return None;
         }
     } else if !grid.rect_is_buildable(rect) {

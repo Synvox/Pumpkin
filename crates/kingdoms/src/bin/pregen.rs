@@ -27,7 +27,7 @@ use pumpkin_kingdoms::plan::{TownPlan, plan_for, plan_from_cache};
 use pumpkin_kingdoms::render::{
     overview_bounds, write_planner_renders, write_region_renders, write_renders,
     write_round37b_renders, write_round38_renders, write_round39_renders, write_round40_renders,
-    write_round41_renders,
+    write_round41_renders, write_round42_renders, write_round42_theme_extras,
 };
 use pumpkin_kingdoms::scenes::SceneKind;
 use pumpkin_kingdoms::stamp::{MARKER_FLOOR, VolumeSink, fill_volume};
@@ -238,6 +238,14 @@ fn render_one(
         }
         if let Err(error) = write_round41_renders(&plan_a, &vol_a, out_dir, "round41") {
             eprintln!("round41 render failed: {error}");
+            return false;
+        }
+        if let Err(error) = write_round42_renders(&plan_a, &vol_a, out_dir, "round42") {
+            eprintln!("round42 render failed: {error}");
+            return false;
+        }
+        if let Err(error) = write_round42_theme_extras(out_dir, "round42") {
+            eprintln!("round42 extras failed: {error}");
             return false;
         }
     }

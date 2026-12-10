@@ -4,7 +4,7 @@ use image::{ImageBuffer, Rgb, RgbImage};
 use pumpkin_data::map_color::MapColor;
 use pumpkin_data::{Block, BlockState};
 
-use crate::buildings::{BuildingKind, Lot};
+use crate::buildings::{BuildingKind, Lot, with_lot_theme};
 use crate::castle::RoofKind;
 use crate::cells::CellKind;
 use crate::geom::{Dir, Rect, bresenham, isqrt};
@@ -906,17 +906,27 @@ fn write_wfc_cutaways(out_dir: &std::path::Path, stem: &str) -> std::io::Result<
 fn stamp_wfc_lot(arch: WfcArchetype, seed: u64, palette: PaletteKind) -> (Lot, VolumeSink) {
     let (w, d) = arch.size();
     let rect = Rect::new(4, 4, 4 + w - 1, 4 + d - 1);
-    let kind = match arch {
+    let kind = arch_building_kind(arch);
+    let lot = with_lot_theme(palette.wfc_theme(), || {
+        Lot::wfc_new(1, kind, rect, Dir::South, seed, arch)
+    });
+    let pal = Palette::new(palette);
+    let volume = stamp_wfc_preview(&lot, &pal, |x, z| 72 + (x - 4) / 3 + (z - 4) / 4);
+    (lot, volume)
+}
+
+fn arch_building_kind(arch: WfcArchetype) -> BuildingKind {
+    match arch {
         WfcArchetype::Cottage => BuildingKind::Cottage,
         WfcArchetype::Longhouse => BuildingKind::Longhouse,
         WfcArchetype::Townhouse => BuildingKind::Townhouse,
         WfcArchetype::Workshop => BuildingKind::Blacksmith,
         WfcArchetype::Guildhall => BuildingKind::TownHall,
-    };
-    let lot = Lot::wfc_new(1, kind, rect, Dir::South, seed, arch);
-    let pal = Palette::new(palette);
-    let volume = stamp_wfc_preview(&lot, &pal, |x, z| 72 + (x - 4) / 3 + (z - 4) / 4);
-    (lot, volume)
+        WfcArchetype::Smokehouse => BuildingKind::Smokehouse,
+        WfcArchetype::Bazaar => BuildingKind::Bazaar,
+        WfcArchetype::StiltHouse => BuildingKind::StiltHouse,
+        WfcArchetype::FishMarket => BuildingKind::FishMarket,
+    }
 }
 
 fn preview_lot_floor(lot: &Lot) -> i32 {
@@ -929,6 +939,138 @@ fn preview_lot_floor(lot: &Lot) -> i32 {
         }
     }
     (sum / n.max(1)).max(64)
+}
+
+/// Round 42 review set: one iso and street view per biome theme, interiors, contact sheets.
+pub fn write_round42_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let theme = plan.palette.label();
+    let lots: Vec<&Lot> = plan.lots.iter().collect();
+    let (eye_x, eye_z) = wfc_street_stand(plan, &lots);
+    let crop = Rect::new(eye_x - 28, eye_z - 28, eye_x + 28, eye_z + 28);
+    save(
+        &out_dir.join(format!("{stem}-{theme}-iso.png")),
+        &render_iso(volume, crop.min_x, crop.min_z, crop.max_x, crop.max_z, 6, 1),
+    )?;
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-{theme}-street"),
+        eye_x,
+        eye_z,
+        &format!("Street · {theme} town"),
+    )?;
+    Ok(())
+}
+
+pub fn write_round42_theme_extras(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let interiors = [
+        (
+            WfcArchetype::Longhouse,
+            PaletteKind::Spruce,
+            44u64,
+            "Nordic longhouse · furnished stave hall",
+        ),
+        (
+            WfcArchetype::Bazaar,
+            PaletteKind::Sandstone,
+            66,
+            "Moorish bazaar · stalls and well",
+        ),
+        (
+            WfcArchetype::StiltHouse,
+            PaletteKind::Mangrove,
+            88,
+            "Stilt house · mangrove interior",
+        ),
+    ];
+    for (i, &(arch, palette, seed, title)) in interiors.iter().enumerate() {
+        let (lot, volume) = stamp_wfc_lot(arch, seed, palette);
+        let floor = preview_lot_floor(&lot);
+        save(
+            &out_dir.join(format!("{stem}-cutaway-{}.png", i + 1)),
+            &render_room(
+                &volume,
+                lot.rect,
+                floor,
+                floor + lot.wall_h() + lot.rect.width().max(lot.rect.depth()) + 6,
+                title,
+            ),
+        )?;
+    }
+    write_round42_contact_sheets(out_dir, stem)
+}
+
+fn write_round42_contact_sheets(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
+    let themes = [
+        (
+            "timber",
+            PaletteKind::Oak,
+            [
+                WfcArchetype::Cottage,
+                WfcArchetype::Townhouse,
+                WfcArchetype::Longhouse,
+                WfcArchetype::Workshop,
+                WfcArchetype::Guildhall,
+                WfcArchetype::Cottage,
+            ],
+        ),
+        (
+            "nordic",
+            PaletteKind::Spruce,
+            [
+                WfcArchetype::Longhouse,
+                WfcArchetype::Smokehouse,
+                WfcArchetype::Cottage,
+                WfcArchetype::Workshop,
+                WfcArchetype::Townhouse,
+                WfcArchetype::Guildhall,
+            ],
+        ),
+        (
+            "moorish",
+            PaletteKind::Sandstone,
+            [
+                WfcArchetype::Townhouse,
+                WfcArchetype::Bazaar,
+                WfcArchetype::Cottage,
+                WfcArchetype::Workshop,
+                WfcArchetype::Guildhall,
+                WfcArchetype::Townhouse,
+            ],
+        ),
+        (
+            "stilt",
+            PaletteKind::Mangrove,
+            [
+                WfcArchetype::StiltHouse,
+                WfcArchetype::FishMarket,
+                WfcArchetype::Cottage,
+                WfcArchetype::Workshop,
+                WfcArchetype::Townhouse,
+                WfcArchetype::StiltHouse,
+            ],
+        ),
+    ];
+    for (name, palette, arches) in themes {
+        let mut frames = Vec::new();
+        for (i, arch) in arches.iter().enumerate() {
+            let seed = 17u64.wrapping_mul(i as u64 + 3);
+            let (lot, volume) = stamp_wfc_lot(*arch, seed, palette);
+            let title = format!("{} · {}", palette.label(), arch.label());
+            frames.push(render_exterior(&volume, lot.rect, 3, &title));
+        }
+        let sheet = stitch_contact(&frames, 3, 8);
+        save(&out_dir.join(format!("{stem}-{name}-contact.png")), &sheet)?;
+    }
+    Ok(())
 }
 
 fn write_round41_contact_sheet(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
@@ -1657,6 +1799,7 @@ fn write_scene_renders(
                         }
                         PaletteKind::Spruce => "Cathedral · Romanesque spruce and stone",
                         PaletteKind::Oak => "Cathedral · gothic towers and spires",
+                        PaletteKind::Mangrove => "Cathedral · timber nave on stilts",
                     },
                 ),
             )?;
@@ -2186,6 +2329,10 @@ fn write_cutaways(
             PaletteKind::Oak => (
                 "Town house · bed, table, hearth",
                 "Town house · timber frame, closed gable",
+            ),
+            PaletteKind::Mangrove => (
+                "Stilt house · bed, table, fish racks",
+                "Stilt house · mangrove on posts",
             ),
         };
         save(

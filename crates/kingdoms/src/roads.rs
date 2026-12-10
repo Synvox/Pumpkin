@@ -231,6 +231,7 @@ fn standing_y(plan: &TownPlan, x: i32, z: i32) -> Result<i32, String> {
                 | CellKind::TownGate
                 | CellKind::CastleGate
                 | CellKind::PalisadeGate
+                | CellKind::Boardwalk
         )
     {
         return Err("underwater".to_owned());
@@ -239,7 +240,33 @@ fn standing_y(plan: &TownPlan, x: i32, z: i32) -> Result<i32, String> {
         return Err("wall occupies road".to_owned());
     }
     if matches!(kind, CellKind::Bridge | CellKind::Ford) {
-        return Ok(plan.heights.sea_level + 1);
+        if wet {
+            return Ok(plan.heights.sea_level + 1);
+        }
+        return Ok(plan.heights.height(x, z));
+    }
+    if kind == CellKind::Boardwalk {
+        let mut y = if wet {
+            plan.heights.sea_level + 1
+        } else {
+            plan.heights.height(x, z)
+        };
+        for dir in Dir::ALL {
+            let nx = x + dir.dx();
+            let nz = z + dir.dz();
+            if !plan.heights.is_dry(nx, nz) {
+                continue;
+            }
+            let nk = road_kind(plan, nx, nz);
+            if !nk.is_road_surface() || nk == CellKind::Boardwalk {
+                continue;
+            }
+            let ny = plan.heights.height(nx, nz);
+            if ny > y + MAX_STEP {
+                y = ny - MAX_STEP;
+            }
+        }
+        return Ok(y);
     }
     Ok(plan.heights.height(x, z))
 }
@@ -687,7 +714,7 @@ mod tests {
             "too few road tiles {}",
             report.road_tiles
         );
-        assert_eq!(PLAN_CACHE_VERSION, 39);
+        assert_eq!(PLAN_CACHE_VERSION, 41);
     }
 
     #[test]

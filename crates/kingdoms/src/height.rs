@@ -243,6 +243,41 @@ impl HeightGrid {
         }
     }
 
+    /// Wet marsh: shallow water pockets under a gentle slope, for stilt towns.
+    #[must_use]
+    pub fn synthetic_marsh(
+        min_x: i32,
+        min_z: i32,
+        max_x: i32,
+        max_z: i32,
+        step: i32,
+        land: i32,
+        water: i32,
+    ) -> Self {
+        let step = step.max(1);
+        let nx = ((max_x - min_x) / step) + 1;
+        let nz = ((max_z - min_z) / step) + 1;
+        let mut heights = Vec::with_capacity((nx * nz) as usize);
+        for iz in 0..nz {
+            for ix in 0..nx {
+                let x = min_x + ix * step;
+                let z = min_z + iz * step;
+                let rise = (ix + iz) * 2 / nx.max(1);
+                let wet = ((x.wrapping_mul(7) + z.wrapping_mul(13)) as u32) % 5 < 2;
+                heights.push(if wet { water } else { land + rise });
+            }
+        }
+        Self {
+            min_x,
+            min_z,
+            step,
+            nx,
+            nz,
+            heights,
+            sea_level: 63,
+        }
+    }
+
     fn index(&self, ix: i32, iz: i32) -> Option<usize> {
         if ix < 0 || iz < 0 || ix >= self.nx || iz >= self.nz {
             return None;
@@ -371,6 +406,23 @@ impl HeightGrid {
             return true;
         }
         self.dry_ratio(rect.min_x, rect.min_z, rect.max_x, rect.max_z) >= 98
+    }
+
+    /// Wet-tolerant lot: posts can stand in shallow water, not a cliff.
+    #[must_use]
+    pub fn rect_is_stiltable(&self, rect: crate::geom::Rect) -> bool {
+        let (lo, hi) = self.range(rect.min_x, rect.min_z, rect.max_x, rect.max_z);
+        if hi - lo > 10 {
+            return false;
+        }
+        let (cx, cz) = rect.center();
+        let depth = self
+            .water_depth(rect.min_x, rect.min_z)
+            .max(self.water_depth(rect.max_x, rect.min_z))
+            .max(self.water_depth(rect.min_x, rect.max_z))
+            .max(self.water_depth(rect.max_x, rect.max_z))
+            .max(self.water_depth(cx, cz));
+        depth <= 6
     }
 
     /// Highest sample in `rect`.
