@@ -7,10 +7,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -155,11 +156,37 @@ pub fn start_worker(url: String, secret: String) {
     tokio::spawn(worker(url, secret, rx));
 }
 
+/// Stamp `event`, `id`, and `ts` so a director can reject replays.
+/// Existing keys are left alone so tests can pin a body.
+#[must_use]
+pub fn stamp_envelope(name: &str, payload: Value) -> Value {
+    let mut obj = match payload {
+        Value::Object(map) => map,
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("payload".into(), other);
+            map
+        }
+    };
+    obj.entry("event".to_owned())
+        .or_insert_with(|| Value::String(name.to_owned()));
+    obj.entry("id".to_owned())
+        .or_insert_with(|| Value::String(Uuid::new_v4().to_string()));
+    obj.entry("ts".to_owned()).or_insert_with(|| {
+        json!(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        )
+    });
+    Value::Object(obj)
+}
+
 /// Try-send a payload. Encode and HMAC happen on the worker, not the tick.
 pub fn enqueue_event(name: &str, payload: Value) {
     enqueue_job(Job {
         name: name.to_owned(),
-        payload,
+        payload: stamp_envelope(name, payload),
     });
 }
 
@@ -256,6 +283,28 @@ async fn worker(url: String, secret: String, mut rx: mpsc::Receiver<Job>) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn stamp_envelope_adds_id_ts_and_event() {
+        let stamped = stamp_envelope(
+            "raid_started",
+            serde_json::json!({ "tick": 12, "note": "front" }),
+        );
+        assert_eq!(stamped["event"], "raid_started");
+        assert_eq!(stamped["tick"], 12);
+        assert!(stamped["id"].as_str().is_some_and(|s| s.len() >= 8));
+        assert!(stamped["ts"].as_u64().is_some_and(|t| t > 0));
+        let pinned = stamp_envelope(
+            "raid_started",
+            serde_json::json!({
+                "event": "raid_started",
+                "id": "fixed-id",
+                "ts": 1,
+            }),
+        );
+        assert_eq!(pinned["id"], "fixed-id");
+        assert_eq!(pinned["ts"], 1);
+    }
 
     #[test]
     fn hmac_is_stable_for_known_bytes() {

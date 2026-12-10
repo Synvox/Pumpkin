@@ -103,6 +103,8 @@ components:
             - player_left
             - player_chat
             - player_joined_a_kingdom
+        id: { type: string, format: uuid, description: Unique event id for replay rejection }
+        ts: { type: integer, format: int64, description: Unix seconds; directors should reject stale envelopes }
         tick: { type: integer }
         player: { type: string }
         message: { type: string }
@@ -240,7 +242,7 @@ paths:
         "200": { description: Siege launched }
         "400": { $ref: "#/components/responses/BadRequest" }
         "409": { description: Raid already running, or kingdom already owns the town }
-        "503": { description: No overworld attached }
+        "503": { description: No overworld attached, or town plan still warming }
   /adventures:
     post:
       tags: [actions]

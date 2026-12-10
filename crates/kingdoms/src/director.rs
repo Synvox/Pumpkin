@@ -1634,9 +1634,9 @@ impl Director {
         let seed = world.level.seed.0;
         let info = lookup_town_info(seed, town_id).ok_or_else(|| {
             if let Some((s, cx, cz)) = parse_town_id(town_id) {
-                crate::plan::request_plan(s, cx, cz);
+                crate::plan::prioritize_plan(s, cx, cz);
             } else if let Some((cx, cz)) = parse_cell(town_id) {
-                crate::plan::request_plan(seed, cx, cz);
+                crate::plan::prioritize_plan(seed, cx, cz);
             }
             format!("town plan not ready {town_id}")
         })?;
@@ -12059,7 +12059,9 @@ fn town_id_for_kingdom(seed: u64, kingdom: &KingdomId, x: i32, z: i32) -> String
     })
 }
 
-fn prepare_town_plan(seed: u64, town_id: &str) {
+/// Generate the named town plan if a world generator is bound.
+/// HTTP `/attacks` uses this so a director is not stuck behind hinterland warmup.
+pub(crate) fn prepare_town_plan(seed: u64, town_id: &str) {
     let Some((_, cx, cz)) = parse_town_id(town_id) else {
         return;
     };

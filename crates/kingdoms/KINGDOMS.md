@@ -216,7 +216,7 @@ let state = pumpkin_kingdoms::battle_state(&town_id);
 
 ### HTTP director (off by default)
 
-For an external AI director (e.g. on Sails). Full request/response contract: [`DIRECTOR.md`](DIRECTOR.md) and [`openapi.yaml`](openapi.yaml). Enable with env; bind is localhost so a Cloudflare Tunnel can expose it.
+For an external AI director (e.g. on Sails). Full request/response contract: [`DIRECTOR.md`](DIRECTOR.md) and [`openapi.yaml`](openapi.yaml). The hosted director itself is [`director-app/`](director-app/). Enable the server API with env; bind is localhost so a Cloudflare Tunnel can expose it.
 
 | Env | |
 | --- | --- |

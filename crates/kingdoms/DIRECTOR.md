@@ -37,7 +37,7 @@ Every field is validated. Unknown kingdom, empty chat, size outside `1..=400`, a
 
 | Method | Path | Body | |
 | --- | --- | --- | --- |
-| POST | `/attacks` | `{ kingdom: "alder"\|"raven", town, size?, defenders? }` | Launch a siege through the existing raid/siege code. 409 if that kingdom already owns the town or a raid is running. 503 if no overworld. |
+| POST | `/attacks` | `{ kingdom: "alder"\|"raven", town, size?, defenders? }` | Launch a siege through the existing raid/siege code. Generates that town's plan on a blocking thread if it is not ready yet, so a director is not stuck behind hinterland warmup. 409 if that kingdom already owns the town or a raid is running. 503 if no overworld, or the plan still cannot be built (`Retry-After: 2`). |
 | POST | `/army` | `{ size, defenders? }` | Same as `/kingdom army`. Missing `defenders` fields N vs N. |
 | POST | `/chat` | `{ name, message }` | Broadcast `[name] message` as a herald/NPC. `name` 1..=32, `message` 1..=256, no control chars. |
 | POST | `/adventures` | `{ kind: "bandit_raid"\|"road_raid", town, size? }` | Small pillager raid (default 8, max 24) on a non-capital town road. 409 if the capital is already under siege, or if the town is the capital, so the default war can still resolve. |
@@ -50,6 +50,8 @@ Every field is validated. Unknown kingdom, empty chat, size outside `1..=400`, a
 ## Webhooks
 
 `POST` JSON to `KINGDOMS_HTTP_WEBHOOK`. Header `X-Kingdoms-Signature: sha256=<hex>` is HMAC-SHA256 of the **raw body** with `KINGDOMS_HTTP_WEBHOOK_SECRET` (or the bearer token). Verify the bytes you received; do not re-encode.
+
+Every envelope includes `id` (UUID) and `ts` (unix seconds) so a director can reject replays (timestamp window + id dedupe). The in-repo Sails director app lives in [`director-app/`](director-app/).
 
 The server never waits on the webhook from the tick: events go on a bounded queue of 256 (`try_send` of the JSON value). The worker encodes, HMAC-signs, and POSTs, then retries 4 times with backoff (50 ms, 100 ms, 200 ms, 400 ms). A full queue drops the newest event and increments `webhook.dropped` on `GET /war` and `GET /state`. `retried` counts worker re-attempts after 5xx/429. 4xx other than 429 is not retried. Timeout is 2 s per attempt. Signing on the tick used to `tokio::spawn` a client from Simulation-0 and panic when no reactor was running.
 
@@ -68,7 +70,7 @@ Required events for a director loop:
 Shared envelope for combat events:
 
 ```json
-{ "event": "raid_started", "tick": 1600, "actor": 1, "other": 40, "x": 1551.0, "z": 485.0, "note": "20261025:0:0 raid 1 size 40" }
+{ "event": "raid_started", "id": "8f2c1a6e-4b0d-4c3a-9e11-2b7d4f90a1c2", "ts": 1733850000, "tick": 1600, "actor": 1, "other": 40, "x": 1551.0, "z": 485.0, "note": "20261025:0:0 raid 1 size 40" }
 ```
 
 ## Director loop
@@ -81,7 +83,14 @@ event in (webhook town_captured / player_chat)
   → POST /chat as a named herald
 ```
 
-In-repo client:
+The Sails director app (HMAC, replay window, deterministic attacks, chat, 429 backoff) lives in [`director-app/`](director-app/). It is the hosted loop; `kingdoms-mock-director` stays as a tiny in-repo client.
+
+```bash
+node crates/kingdoms/director-app/src/server.js
+node --test crates/kingdoms/director-app/test
+```
+
+In-repo mock client:
 
 ```bash
 cargo run -p pumpkin-kingdoms --bin kingdoms-mock-director -- --self-test --log /tmp/round26-e2e.log

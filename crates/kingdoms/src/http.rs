@@ -665,7 +665,7 @@ async fn post_raid(State(state): State<AppState>, headers: HeaderMap, body: Byte
             "size": spec.raiders,
             "side": spec.side,
         })),
-        Err(err) => (StatusCode::CONFLICT, err).into_response(),
+        Err(err) => raid_start_error(err),
     }
 }
 
@@ -780,7 +780,8 @@ async fn post_attack(State(state): State<AppState>, headers: HeaderMap, body: By
     if defenders > army::MAX_ARMY {
         return bad_request("defenders must be 0..=400");
     }
-    launch_raid(&body.town, size, defenders, side)
+    let town = body.town;
+    blocking_raid(move || launch_raid(&town, size, defenders, side)).await
 }
 
 #[derive(Deserialize)]
@@ -826,7 +827,8 @@ async fn post_adventure(
     if town_is_capital(&body.town) {
         return (StatusCode::CONFLICT, "adventures cannot target the capital").into_response();
     }
-    launch_raid(&body.town, size, 0, RaidSide::Pillager)
+    let town = body.town;
+    blocking_raid(move || launch_raid(&town, size, 0, RaidSide::Pillager)).await
 }
 
 fn town_is_capital(town: &str) -> bool {
@@ -842,6 +844,18 @@ fn capital_siege_active() -> bool {
         t.raid_active
             && director::parse_town_id(&t.id).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0)
     })
+}
+
+async fn blocking_raid(work: impl FnOnce() -> Response + Send + 'static) -> Response {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "raid worker cancelled",
+            )
+                .into_response()
+        })
 }
 
 fn launch_raid(town: &str, size: u16, defenders: u16, side: RaidSide) -> Response {
@@ -863,6 +877,7 @@ fn launch_raid(town: &str, size: u16, defenders: u16, side: RaidSide) -> Respons
         )
             .into_response();
     }
+    director::prepare_town_plan(world.level.seed.0, &town_id);
     let spec = RaidSpec::new(size)
         .with_extra_defenders(defenders)
         .with_side(side);
@@ -873,7 +888,21 @@ fn launch_raid(town: &str, size: u16, defenders: u16, side: RaidSide) -> Respons
             "size": spec.raiders,
             "side": spec.side,
         })),
-        Err(err) => (StatusCode::CONFLICT, err).into_response(),
+        Err(err) => raid_start_error(err),
+    }
+}
+
+/// 409 is "raid already running / already held". Plan warmup is retryable.
+fn raid_start_error(err: String) -> Response {
+    if err.contains("plan not ready") {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "2")],
+            err,
+        )
+            .into_response()
+    } else {
+        (StatusCode::CONFLICT, err).into_response()
     }
 }
 
