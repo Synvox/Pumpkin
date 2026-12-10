@@ -315,7 +315,8 @@ pub fn request_plan(seed: u64, cell_x: i32, cell_z: i32) {
 /// Move a cell to the front of the plan queue so an HTTP attack on it
 /// does not wait behind hinterland warmup cells. No-op if already generating.
 pub fn prioritize_plan(seed: u64, cell_x: i32, cell_z: i32) {
-    if cached_plan(seed, cell_x, cell_z).is_some() || cached_town_info(seed, cell_x, cell_z).is_some()
+    if cached_plan(seed, cell_x, cell_z).is_some()
+        || cached_town_info(seed, cell_x, cell_z).is_some()
     {
         return;
     }

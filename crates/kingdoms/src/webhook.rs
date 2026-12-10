@@ -218,7 +218,12 @@ pub fn install_crypto() {
 
 async fn worker(url: String, secret: String, mut rx: mpsc::Receiver<Job>) {
     install_crypto();
-    let client = match reqwest::Client::builder().timeout(TIMEOUT).build() {
+    let client = match reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .pool_max_idle_per_host(0)
+        .tcp_nodelay(true)
+        .build()
+    {
         Ok(c) => c,
         Err(err) => {
             tracing::error!(%err, "kingdoms webhook client failed");
@@ -241,6 +246,7 @@ async fn worker(url: String, secret: String, mut rx: mpsc::Receiver<Job>) {
                 .post(&url)
                 .header("content-type", "application/json")
                 .header(SIG_HEADER, &sig)
+                .header(reqwest::header::CONNECTION, "close")
                 .body(body.clone())
                 .send()
                 .await

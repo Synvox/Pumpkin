@@ -1359,6 +1359,7 @@ impl Director {
                     .map(|p| (p.x, p.z))
                     .or_else(|| war.scene.gates().first().map(|g| (g.x, g.z)));
                 let live = war.raid.as_ref().is_some_and(|r| r.materialized);
+                let standing = u32::from(PopulationSpec::from_scene(&war.scene).combat_garrison());
                 let raiders = war.raid.as_ref().map_or(0, |r| {
                     if r.materialized {
                         r.living.len() as u32
@@ -1371,8 +1372,10 @@ impl Director {
                         .values()
                         .filter(|w| w.faction.is_kingdom())
                         .count() as u32
+                } else if let Some(raid) = war.raid.as_ref() {
+                    u32::from(raid.virt_defenders).max(standing)
                 } else {
-                    war.raid.as_ref().map_or(0, |r| u32::from(r.virt_defenders))
+                    standing
                 };
                 WarTownLine {
                     id: war.info_id.clone(),
@@ -1425,6 +1428,7 @@ impl Director {
                 }
             })
             .collect();
+        self.merge_planned_towns(&mut towns);
         towns.sort_by(|a, b| a.id.cmp(&b.id));
         WarFront {
             tick: self.tick,
@@ -1436,6 +1440,28 @@ impl Director {
             next_raid_id: self.next_raid_id,
             fronts: war_clock_fronts(),
             towns,
+        }
+    }
+
+    fn merge_planned_towns(&self, towns: &mut Vec<WarTownLine>) {
+        let Some(world) = self.attached_worlds().into_iter().next() else {
+            return;
+        };
+        let seed = world.level.seed.0;
+        let have: HashSet<String> = towns.iter().map(|t| t.id.clone()).collect();
+        for info in crate::plan::cached_infos(seed) {
+            if have.contains(&info.id) {
+                continue;
+            }
+            towns.push(planned_town_line(info));
+        }
+        // Spawn capital is always on the map so a director can size an army
+        // before hinterland warmup finishes.
+        let has_spawn = towns
+            .iter()
+            .any(|t| parse_town_id(&t.id).is_some_and(|(_, cx, cz)| cx == 0 && cz == 0));
+        if !has_spawn {
+            towns.push(spawn_capital_line(seed));
         }
     }
 
@@ -2149,6 +2175,95 @@ fn field_worker() {
 impl Default for Director {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Peacetime combat count on GET /war for the spawn cell before its plan is
+/// cached. A director uses this to size the first army.
+const STANDING_COMBAT_FALLBACK: u32 = 16;
+
+fn planned_town_line(info: TownInfo) -> WarTownLine {
+    let id = info.id.clone();
+    let kingdom = KingdomId::for_town(&info);
+    let scene = TownInfoScene::from_info(info);
+    let keep = scene.keep();
+    let gate = scene.gates().first().map(|g| (g.x, g.z));
+    let flag = scene.flag();
+    let defenders = u32::from(PopulationSpec::from_scene(&scene).combat_garrison());
+    idle_town_line(
+        id,
+        kingdom,
+        (keep.x, keep.z),
+        (flag.x, flag.z),
+        gate,
+        defenders,
+    )
+}
+
+fn spawn_capital_line(seed: u64) -> WarTownLine {
+    if let Some(info) = crate::plan::cached_town_info(seed, 0, 0) {
+        return planned_town_line(info);
+    }
+    let pos = crate::town::town_in_cell(seed, 0, 0);
+    idle_town_line(
+        crate::info::town_id(seed, 0, 0),
+        KingdomId::for_cell(0, 0),
+        (pos.x, pos.z),
+        (pos.x, pos.z),
+        Some((pos.x, pos.z)),
+        STANDING_COMBAT_FALLBACK,
+    )
+}
+
+fn idle_town_line(
+    id: String,
+    kingdom: KingdomId,
+    keep: (i32, i32),
+    flag: (i32, i32),
+    gate: Option<(i32, i32)>,
+    defenders: u32,
+) -> WarTownLine {
+    WarTownLine {
+        id,
+        kingdom: kingdom.as_str().to_owned(),
+        owner: kingdom.as_str().to_owned(),
+        alarm: false,
+        raid_active: false,
+        gate_breached: false,
+        keep,
+        gate,
+        occupy_hold: 0,
+        occupy_need: 3,
+        defenders,
+        raiders: 0,
+        raid_side: None,
+        repair_until: 0,
+        repair_queued: 0,
+        repair_placed: 0,
+        repair_pct: 0,
+        repair_started: 0,
+        live: false,
+        flag,
+        flag_status: "idle".to_owned(),
+        flag_paused: false,
+        flag_attackers: 0,
+        flag_defenders: 0,
+        morale: 0,
+        bounty: None,
+        cutoff: false,
+        explosions: 0,
+        sappers_planted: 0,
+        sappers_detonated: 0,
+        blast_destroyed: 0,
+        blast_queued: 0,
+        approach: SiegeApproach::Ram.as_str().to_owned(),
+        gate_state: GateState::Open.as_str().to_owned(),
+        gate_hp: tactics::GATE_MAX_HP,
+        ladders_placed: 0,
+        ladders_toppled: 0,
+        ram_hits: 0,
+        gate_breaks: 0,
+        gate_repairs: 0,
     }
 }
 
@@ -3903,6 +4018,13 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                     ),
                 }
             };
+            let dest = overlay_extra_hold_flag(
+                dest,
+                tags.temp,
+                faction.is_kingdom(),
+                (alarm || capturing) && !routed,
+                keep_dest,
+            );
             let dest = extra_fallback_dest(
                 dest,
                 packed_siege && tags.temp,
@@ -4167,6 +4289,13 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         } else {
             dest
         };
+        let dest = overlay_extra_hold_flag(
+            dest,
+            tags.temp,
+            faction.is_kingdom(),
+            (alarm || capturing) && !routed,
+            keep_dest,
+        );
         let dest = extra_fallback_dest(
             dest,
             packed_siege && tags.temp,
@@ -4499,7 +4628,18 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
         attackers_near,
         defenders_near,
     };
-    let occupier = occupier_from_flag(&snapshots, flag_xz, &owner_faction);
+    let occupier_fallback = {
+        let dir = lock();
+        dir.towns
+            .get(town_id)
+            .and_then(|w| {
+                w.raid
+                    .as_ref()
+                    .map(|r| occupier_from_side(r.spec.side, &w.kingdom))
+            })
+            .unwrap_or(TownOwner::Pillager)
+    };
+    let occupier = occupier_from_flag(&snapshots, flag_xz, &owner_faction, occupier_fallback);
     let occupier_side = occupier.as_str().to_owned();
     apply_capture(town_id, tick, presence, occupier, 1);
     update_capture_meter(
@@ -9824,6 +9964,23 @@ fn extra_fallback_dest(
     if extra && falling_back { bailey } else { dest }
 }
 
+/// Director extras spawn on the flag; [`dest_for`] would march them to the
+/// threatened gate, leaving the plate empty. Hold the mast so a siege is a
+/// fight, not a walk-in capture. Packed fallback still wins after this.
+fn overlay_extra_hold_flag(
+    dest: PostTarget,
+    extra: bool,
+    kingdom: bool,
+    hold_plate: bool,
+    flag: PostTarget,
+) -> PostTarget {
+    if extra && kingdom && hold_plate {
+        flag
+    } else {
+        dest
+    }
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "mirrors the director tick flags (alarm/combat/breach/capture)"
@@ -11366,6 +11523,7 @@ fn occupier_from_flag(
     snapshots: &[(Arc<dyn EntityBase>, Faction)],
     flag: (i32, i32),
     owner: &Faction,
+    fallback: TownOwner,
 ) -> TownOwner {
     let mut pillager = 0u32;
     let mut alder = 0u32;
@@ -11393,8 +11551,12 @@ fn occupier_from_flag(
         TownOwner::kingdom(&KingdomId::new("alder"))
     } else if raven >= pillager && raven > 0 {
         TownOwner::kingdom(&KingdomId::new("raven"))
-    } else {
+    } else if pillager > 0 {
         TownOwner::Pillager
+    } else {
+        // Ghosts can finish a hold after every live body died. Defaulting
+        // to pillager scored a raven march as pillager.
+        fallback
     }
 }
 
@@ -11539,10 +11701,12 @@ fn spawn_extra_defenders(world: &Arc<World>, town_id: &str, max: u16) {
         let Some(raid) = war.raid.as_ref() else {
             return;
         };
-        let gate = deploy_post_for(war);
+        // Hold the flag plate so a director siege is a fight, not a walk into
+        // an empty keep while the garrison waits at the outer gate.
+        let post = war.scene.flag();
         (
             war.kingdom.clone(),
-            gate,
+            post,
             raid.extra_left,
             raid.temps.len() as u16,
         )
@@ -12075,6 +12239,40 @@ pub(crate) fn prepare_town_plan(seed: u64, town_id: &str) {
     }
 }
 
+fn preparing_towns() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Queue the cell at the front and generate it on a helper thread.
+/// The HTTP handler must not wait for this; it returns 503 until the cache hits.
+pub(crate) fn kick_prepare_town_plan(seed: u64, town_id: &str) {
+    let Some((_, cx, cz)) = parse_town_id(town_id) else {
+        return;
+    };
+    if crate::plan::cached_town_info(seed, cx, cz).is_some() {
+        return;
+    }
+    crate::plan::prioritize_plan(seed, cx, cz);
+    let mut set = preparing_towns()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !set.insert(town_id.to_owned()) {
+        return;
+    }
+    drop(set);
+    let id = town_id.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("kingdoms-attack-plan".into())
+        .spawn(move || {
+            prepare_town_plan(seed, &id);
+            preparing_towns()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+        });
+}
+
 fn arm_join_front(player: &Player) -> Result<(), String> {
     let uuid = player.gameprofile.id.to_string();
     let world = Arc::clone(&player.get_entity().world.load());
@@ -12310,6 +12508,17 @@ mod tests {
             crate::damage::DamageState::Intact
         );
         crate::damage::set_damage_state(id, crate::damage::DamageState::Intact);
+    }
+
+    #[test]
+    fn spawn_capital_line_is_alder_with_standing_garrison() {
+        let line = spawn_capital_line(20261025);
+        assert_eq!(line.id, "20261025:0:0");
+        assert_eq!(line.owner, "alder");
+        assert_eq!(line.kingdom, "alder");
+        assert!(line.defenders >= 8, "defenders={}", line.defenders);
+        assert!(!line.raid_active);
+        assert_eq!(line.flag_status, "idle");
     }
 
     #[test]
@@ -13910,5 +14119,27 @@ mod tests {
             6_000,
         );
         assert_eq!((dest.x, dest.z), (march.x, march.z));
+    }
+
+    #[test]
+    fn occupier_from_flag_falls_back_to_the_raid_side() {
+        let owner = Faction::Kingdom(KingdomId::new("alder"));
+        let fallback = TownOwner::kingdom(&KingdomId::new("raven"));
+        let got = occupier_from_flag(&[], (0, 0), &owner, fallback.clone());
+        assert_eq!(got, fallback);
+        let pillager = occupier_from_flag(&[], (0, 0), &owner, TownOwner::Pillager);
+        assert_eq!(pillager, TownOwner::Pillager);
+    }
+
+    #[test]
+    fn overlay_extra_hold_flag_pins_temps_to_the_plate() {
+        let gate = PostTarget { x: 7, y: 64, z: 7 };
+        let flag = PostTarget { x: 1, y: 70, z: 1 };
+        let pinned = overlay_extra_hold_flag(gate, true, true, true, flag);
+        assert_eq!((pinned.x, pinned.z), (flag.x, flag.z));
+        let standing = overlay_extra_hold_flag(gate, false, true, true, flag);
+        assert_eq!((standing.x, standing.z), (gate.x, gate.z));
+        let routed = overlay_extra_hold_flag(gate, true, true, false, flag);
+        assert_eq!((routed.x, routed.z), (gate.x, gate.z));
     }
 }

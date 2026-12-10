@@ -153,6 +153,7 @@ test("decision loop launches an attack with an explainable trace and answers cha
   assert.equal(state.attacks[0].kingdom, "alder");
   assert.equal(state.attacks[0].town, "seed:0:1");
   assert.ok(state.attacks[0].size >= 16);
+  assert.ok(state.attacks[0].defenders >= state.attacks[0].size);
   assert.ok(state.chat.some((c) => c.name === "Marshal"));
   assert.ok(state.chat.some((c) => /Hold the gate/.test(c.message)));
   assert.ok(state.chat.some((c) => c.name === "Sir Aldric"));
@@ -176,7 +177,14 @@ test("plan-not-ready 503 does not start the attack cooldown", async () => {
       const path = new URL(url).pathname;
       const method = init.method || "GET";
       if (method === "GET" && path === "/war") {
-        return json(200, { tick: 1, towns: [], scores: {}, webhook: {} });
+        return json(200, {
+          tick: 1,
+          towns: [
+            { id: "seed:0:0", owner: "alder", raid_active: false, defenders: 20 },
+          ],
+          scores: {},
+          webhook: {},
+        });
       }
       if (method === "GET" && path === "/kingdoms") {
         return json(200, { kingdoms: [] });
@@ -191,7 +199,7 @@ test("plan-not-ready 503 does not start the attack cooldown", async () => {
           };
         }
         state.attacks.push(JSON.parse(init.body));
-        return json(200, { id: 1, town: "0,0", size: 24 });
+        return json(200, { id: 1, town: "seed:0:1", size: 24 });
       }
       if (method === "POST" && path === "/chat") {
         return json(200, { ok: true });
@@ -214,4 +222,57 @@ test("plan-not-ready 503 does not start the attack cooldown", async () => {
   const second = await dir.tick();
   assert.equal(second.results[0].status, 200);
   assert.equal(dir.launched.length, 1);
+});
+
+test("409 already resolved refreshes /war and does not retry that town", async () => {
+  const warTowns = [
+    { id: "seed:0:0", owner: "alder", raid_active: false, defenders: 20 },
+  ];
+  let attacks = 0;
+  const traffic = createTraffic();
+  const client = new KingdomsClient({
+    base: "http://127.0.0.1:8742",
+    token: TOKEN,
+    sleep: async () => {},
+    traffic,
+    now: () => 1,
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      const method = init.method || "GET";
+      if (method === "GET" && path === "/war") {
+        return json(200, { tick: 1, towns: warTowns, scores: {}, webhook: {} });
+      }
+      if (method === "GET" && path === "/kingdoms") {
+        return json(200, { kingdoms: [] });
+      }
+      if (method === "POST" && path === "/attacks") {
+        attacks += 1;
+        warTowns[0].owner = "raven";
+        return {
+          status: 409,
+          headers: { get: () => null },
+          text: async () => "20261025:0:0 capital already resolved",
+        };
+      }
+      if (method === "POST" && path === "/chat") {
+        return json(200, { ok: true });
+      }
+      return json(404, {});
+    },
+  });
+  const dir = new Director({
+    client,
+    secret: SECRET,
+    traffic,
+    llm: createLlm({ mock: async () => "x" }),
+    trace: new DecisionTrace(""),
+    nowSecs: () => NOW,
+    nowMs: () => NOW * 1000,
+  });
+  const first = await dir.tick();
+  assert.equal(first.results[0].status, 409);
+  assert.equal(dir.blockedTowns.has("seed:0:0"), true);
+  const second = await dir.tick();
+  assert.equal(attacks, 1);
+  assert.equal((second.results || []).length, 0);
 });

@@ -847,15 +847,9 @@ fn capital_siege_active() -> bool {
 }
 
 async fn blocking_raid(work: impl FnOnce() -> Response + Send + 'static) -> Response {
-    tokio::task::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "raid worker cancelled",
-            )
-                .into_response()
-        })
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "raid worker cancelled").into_response()
+    })
 }
 
 fn launch_raid(town: &str, size: u16, defenders: u16, side: RaidSide) -> Response {
@@ -877,7 +871,7 @@ fn launch_raid(town: &str, size: u16, defenders: u16, side: RaidSide) -> Respons
         )
             .into_response();
     }
-    director::prepare_town_plan(world.level.seed.0, &town_id);
+    director::kick_prepare_town_plan(world.level.seed.0, &town_id);
     let spec = RaidSpec::new(size)
         .with_extra_defenders(defenders)
         .with_side(side);

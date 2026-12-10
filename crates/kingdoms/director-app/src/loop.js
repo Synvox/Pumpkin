@@ -6,6 +6,25 @@ import { verifySignature } from "./hmac.js";
 import { createLlm } from "./llm.js";
 import { DecisionTrace } from "./trace.js";
 
+function sameTownId(a, b) {
+  const left = String(a || "").trim();
+  const right = String(b || "").trim();
+  if (!left || !right) {
+    return false;
+  }
+  if (left === right) {
+    return true;
+  }
+  const parts = (s) => {
+    if (s.includes(":")) {
+      const p = s.split(":");
+      return p.length >= 3 ? `${p[1]},${p[2]}` : s;
+    }
+    return s.replace(":", ",");
+  };
+  return parts(left) === parts(right);
+}
+
 function parseJson(raw) {
   try {
     return JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
@@ -39,6 +58,7 @@ export class Director {
     this.launched = [];
     this.replies = [];
     this.cooldownUntil = { alder: 0, raven: 0 };
+    this.blockedTowns = new Set();
     this._answered = new Set();
   }
 
@@ -102,6 +122,7 @@ export class Director {
       kingdom: decision.kingdom,
       town: decision.town,
       size: decision.size,
+      defenders: Math.max(decision.size, decision.defenders || 0),
     });
     this.trace.line({
       kind: "attack",
@@ -156,6 +177,19 @@ export class Director {
     return posted;
   }
 
+  isBlocked(town) {
+    const id = String(town || "");
+    if (this.blockedTowns.has(id)) {
+      return true;
+    }
+    for (const blocked of this.blockedTowns) {
+      if (sameTownId(id, blocked)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async tick() {
     if (this.busy) {
       this.pending = true;
@@ -174,22 +208,18 @@ export class Director {
         await this.answerChat(ev.player || "traveller", ev.message || "");
       }
       let { decisions, skipped } = decideWar(this.model.war);
+      const sides = String(process.env.KINGDOMS_DIRECTOR_SIDES || "alder,raven")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (sides.length > 0) {
+        decisions = decisions.filter((d) => sides.includes(d.kingdom));
+      }
       if (decisions.length === 0 && (this.model.war.towns || []).length === 0) {
-        decisions = [
-          {
-            kingdom: "raven",
-            town: "0,0",
-            size: 24,
-            defenders: 0,
-            owner: "alder",
-            reasons: [
-              "GET /war has no towns yet (plan warmup)",
-              "probe spawn cell 0,0 so a live server can arm the first raid",
-            ],
-            explain: "raven probes 0,0 during plan warmup",
-          },
-        ];
-        this.trace.line({ kind: "warmup", reason: "war map empty; probing 0,0" });
+        this.trace.line({
+          kind: "warmup",
+          reason: "GET /war has no towns yet; waiting for plan cache",
+        });
       }
       for (const skip of skipped) {
         this.trace.line({ kind: "skip", ...skip });
@@ -197,6 +227,15 @@ export class Director {
       const results = [];
       const now = Date.now();
       for (const decision of decisions) {
+        if (this.isBlocked(decision.town)) {
+          this.trace.line({
+            kind: "skip",
+            kingdom: decision.kingdom,
+            town: decision.town,
+            reason: "town already resolved or held",
+          });
+          continue;
+        }
         if ((this.cooldownUntil[decision.kingdom] || 0) > now) {
           this.trace.line({
             kind: "skip",
@@ -207,13 +246,20 @@ export class Director {
         }
         const posted = await this.launch(decision);
         results.push(posted);
-        const settled =
-          posted.status === 200 ||
-          (posted.status === 409 &&
-            /already running|already held|already resolved/.test(
-              String(posted.text || ""),
-            ));
-        if (settled) {
+        if (posted.status === 409) {
+          await this.refresh();
+          const text = String(posted.text || "");
+          const towns = this.model.war.towns || [];
+          const row = towns.find((t) => sameTownId(t.id, decision.town));
+          const heldByUs =
+            row && String(row.owner || "").toLowerCase() === decision.kingdom;
+          if (/already held|already resolved/.test(text) || heldByUs) {
+            this.blockedTowns.add(decision.town);
+            this.cooldownUntil[decision.kingdom] = now + 60_000;
+          } else if (/already running/.test(text)) {
+            this.cooldownUntil[decision.kingdom] = now + 60_000;
+          }
+        } else if (posted.status === 200) {
           this.cooldownUntil[decision.kingdom] = now + 60_000;
         }
       }

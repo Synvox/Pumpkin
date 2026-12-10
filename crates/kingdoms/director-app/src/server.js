@@ -38,6 +38,7 @@ function send(res, status, body, type = "text/plain") {
   res.writeHead(status, {
     "content-type": type,
     "cache-control": "no-store",
+    connection: "close",
   });
   res.end(payload);
 }
@@ -86,7 +87,7 @@ export function createApp(opts = {}) {
     chatPerPlayerMs: cfg.chatPerPlayerMs,
   });
 
-  const server = createServer((req, res) => {
+  const server = createServer({ keepAlive: false }, (req, res) => {
     const url = new URL(req.url || "/", "http://director.local");
     const path = url.pathname;
     if (req.method === "GET" && (path === "/health" || path === "/")) {
@@ -94,7 +95,16 @@ export function createApp(opts = {}) {
       return;
     }
     if (req.method === "GET" && path === "/model") {
-      send(res, 200, director.model.snapshot(), "application/json");
+      send(
+        res,
+        200,
+        {
+          ...director.model.snapshot(),
+          launched: director.launched,
+          blockedTowns: [...director.blockedTowns],
+        },
+        "application/json",
+      );
       return;
     }
     if (req.method === "GET" && path === "/traffic") {
@@ -123,13 +133,10 @@ export function createApp(opts = {}) {
               : { ok: true, event: result.event?.event },
             result.error ? "text/plain" : "application/json",
           );
-          if (result.status === 200) {
-            setImmediate(() => {
-              director.tick().catch((err) => {
-                trace.line({ kind: "tick-error", error: String(err) });
-              });
-            });
-          }
+          // Do not run the decision loop on the webhook connection. ACK first;
+          // the poll timer applies the new model. That keeps HMAC replies
+          // inside the server's 2s webhook timeout so deliveries are not
+          // retried as replays.
         })
         .catch((err) => {
           send(res, err.message === "too large" ? 413 : 400, String(err.message || err));
@@ -147,6 +154,10 @@ export async function listen(app) {
   await new Promise((resolve, reject) => {
     app.server.listen(port, host, (err) => (err ? reject(err) : resolve()));
   });
+  app.server.keepAliveTimeout = 1_000;
+  app.server.headersTimeout = 5_000;
+  app.server.requestTimeout = 8_000;
+  app.server.maxRequestsPerSocket = 1;
   const addr = app.server.address();
   const bound =
     typeof addr === "object" && addr

@@ -20,7 +20,7 @@ Observational GETs (`/war`, `/kingdoms`, `/towns`, `/sieges`, `/army`, `/players
 
 | Method | Path | |
 | --- | --- | --- |
-| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes, webhook counters (`enqueued`/`dropped`/`sent`/`failed`/`retried`). Observational. |
+| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes, webhook counters (`enqueued`/`dropped`/`sent`/`failed`/`retried`). Observational. Towns include the spawn capital and any cached plans even while hinterland warmup is still running. Peacetime `defenders` is the standing combat garrison (guards, spearmen, archers, captains, golems), not zero. |
 | GET | `/state` | Battles, players, squads, morale, events, army, webhook counters. Pauses the clock. |
 | GET | `/kingdoms` | `{ kingdoms: [{ id, score, towns, garrison }] }` for alder, raven, pillager. |
 | GET | `/towns` | Towns with `owner`, `occupy_hold` / `occupy_need` (capture progress), `defenders` (garrison). |
@@ -53,7 +53,7 @@ Every field is validated. Unknown kingdom, empty chat, size outside `1..=400`, a
 
 Every envelope includes `id` (UUID) and `ts` (unix seconds) so a director can reject replays (timestamp window + id dedupe). The in-repo Sails director app lives in [`director-app/`](director-app/).
 
-The server never waits on the webhook from the tick: events go on a bounded queue of 256 (`try_send` of the JSON value). The worker encodes, HMAC-signs, and POSTs, then retries 4 times with backoff (50 ms, 100 ms, 200 ms, 400 ms). A full queue drops the newest event and increments `webhook.dropped` on `GET /war` and `GET /state`. `retried` counts worker re-attempts after 5xx/429. 4xx other than 429 is not retried. Timeout is 2 s per attempt. Signing on the tick used to `tokio::spawn` a client from Simulation-0 and panic when no reactor was running.
+The server never waits on the webhook from the tick: events go on a bounded queue of 256 (`try_send` of the JSON value). The worker encodes, HMAC-signs, and POSTs, then retries 4 times with backoff (50 ms, 100 ms, 200 ms, 400 ms). A full queue drops the newest event and increments `webhook.dropped` on `GET /war` and `GET /state`. `retried` counts worker re-attempts after 5xx/429. 4xx other than 429 is not retried. Timeout is 2 s per attempt. Each POST uses `Connection: close` so a slow or closed director socket is not reused; a 200 ACK of a duplicate `id` is how the director tells the worker the envelope was already applied. Signing on the tick used to `tokio::spawn` a client from Simulation-0 and panic when no reactor was running.
 
 Required events for a director loop:
 

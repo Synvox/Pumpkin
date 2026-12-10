@@ -33,7 +33,7 @@ components:
         raid_active: { type: boolean }
         occupy_hold: { type: integer }
         occupy_need: { type: integer }
-        defenders: { type: integer, description: Garrison size }
+        defenders: { type: integer, description: Standing combat garrison in peacetime, live wired count during a materialized raid }
         raiders: { type: integer }
         raid_side: { type: string, nullable: true }
         flag_status: { type: string }
