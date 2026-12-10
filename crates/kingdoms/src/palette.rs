@@ -1,7 +1,13 @@
-//! Biome-driven block palettes. Buildings stay medieval; only materials swap.
+//! Biome-driven block palettes and town themes.
+//!
+//! Materials follow the settlement biome. Each [`PaletteKind`] also selects a
+//! WFC module set (timber-frame, Nordic stave, Moorish arcade, swamp stilts)
+//! so a taiga town is not just oak houses with spruce swapped in.
 
 use pumpkin_data::biome::Biome;
 use pumpkin_data::{Block, BlockState};
+
+use crate::wfc::WfcTheme;
 
 /// Which wood-and-stone set a building uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -9,6 +15,8 @@ pub enum PaletteKind {
     Oak,
     Spruce,
     Sandstone,
+    /// Mangrove swamp / wetland stilt town.
+    Mangrove,
 }
 
 impl PaletteKind {
@@ -22,9 +30,55 @@ impl PaletteKind {
             | "old_growth_spruce_taiga"
             | "grove"
             | "snowy_plains"
-            | "snowy_slopes" => Self::Spruce,
-            "desert" | "badlands" | "eroded_badlands" | "wooded_badlands" => Self::Sandstone,
+            | "snowy_slopes"
+            | "ice_spikes"
+            | "frozen_peaks"
+            | "jagged_peaks"
+            | "snowy_beach" => Self::Spruce,
+            "desert" | "badlands" | "eroded_badlands" | "wooded_badlands" | "savanna"
+            | "savanna_plateau" | "windswept_savanna" => Self::Sandstone,
+            "swamp" | "mangrove_swamp" => Self::Mangrove,
             _ => Self::Oak,
+        }
+    }
+
+    /// WFC module palette and adjacency rules for this biome.
+    #[must_use]
+    pub const fn wfc_theme(self) -> WfcTheme {
+        match self {
+            Self::Oak => WfcTheme::Timber,
+            Self::Spruce => WfcTheme::Nordic,
+            Self::Sandstone => WfcTheme::Moorish,
+            Self::Mangrove => WfcTheme::Stilt,
+        }
+    }
+
+    /// Desert / savanna towns use flat roofs and parapets.
+    #[must_use]
+    pub const fn is_desert(self) -> bool {
+        matches!(self, Self::Sandstone)
+    }
+
+    /// Taiga / snow towns use stave walls and steep roofs.
+    #[must_use]
+    pub const fn is_nordic(self) -> bool {
+        matches!(self, Self::Spruce)
+    }
+
+    /// Swamp towns stand on stilts and boardwalks.
+    #[must_use]
+    pub const fn is_stilt(self) -> bool {
+        matches!(self, Self::Mangrove)
+    }
+
+    /// Short label for PNG titles.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Oak => "timber-frame",
+            Self::Spruce => "nordic",
+            Self::Sandstone => "moorish",
+            Self::Mangrove => "stilt",
         }
     }
 }
@@ -153,6 +207,35 @@ impl Palette {
                 grass: Block::SAND.default_state,
                 leaves: Block::DEAD_BUSH.default_state,
             },
+            PaletteKind::Mangrove => Self {
+                kind,
+                log: Block::MANGROVE_LOG.default_state,
+                stripped: Block::STRIPPED_MANGROVE_LOG.default_state,
+                planks: Block::MANGROVE_PLANKS.default_state,
+                stairs: &Block::MANGROVE_STAIRS,
+                slab: Block::MANGROVE_SLAB.default_state,
+                fence: Block::MANGROVE_FENCE.default_state,
+                wall_fill: Block::MUD_BRICKS.default_state,
+                plaster: Block::MUD_BRICKS.default_state,
+                cobble: Block::MUD_BRICKS.default_state,
+                mossy: Block::MOSSY_COBBLESTONE.default_state,
+                bricks: Block::MUD_BRICKS.default_state,
+                mossy_bricks: Block::MOSSY_STONE_BRICKS.default_state,
+                cracked_bricks: Block::PACKED_MUD.default_state,
+                brick_stairs: &Block::MUD_BRICK_STAIRS,
+                brick_wall: Block::MUD_BRICK_WALL.default_state,
+                cobble_stairs: &Block::MUD_BRICK_STAIRS,
+                cobble_wall: Block::MUD_BRICK_WALL.default_state,
+                roof: &Block::DARK_OAK_STAIRS,
+                roof_slab: Block::DARK_OAK_SLAB.default_state,
+                path: Block::MANGROVE_PLANKS.default_state,
+                gravel: Block::MUD.default_state,
+                sand: Block::MUD.default_state,
+                andesite: Block::PACKED_MUD.default_state,
+                calcite: Block::MUD_BRICKS.default_state,
+                grass: Block::MUD.default_state,
+                leaves: Block::MANGROVE_LEAVES.default_state,
+            },
         }
     }
 
@@ -174,6 +257,11 @@ impl Palette {
                 _ => self.bricks,
             },
             PaletteKind::Sandstone | PaletteKind::Oak => self.masonry(variant),
+            PaletteKind::Mangrove => match variant % 4 {
+                0 | 1 => self.bricks,
+                2 => self.andesite,
+                _ => self.log,
+            },
         }
     }
 
@@ -208,6 +296,13 @@ impl Palette {
         if matches!(self.kind, PaletteKind::Sandstone) {
             return self.masonry(variant);
         }
+        if matches!(self.kind, PaletteKind::Mangrove) {
+            return match variant % 4 {
+                0 | 1 => self.bricks,
+                2 => self.planks,
+                _ => self.log,
+            };
+        }
         match variant % 8 {
             0 | 1 => Block::STONE.default_state,
             2 => self.cobble,
@@ -236,6 +331,13 @@ impl Palette {
                 1 => Block::BIRCH_PLANKS.default_state,
                 _ => self.plaster,
             },
+            PaletteKind::Mangrove => {
+                if variant % 3 == 0 {
+                    self.planks
+                } else {
+                    self.plaster
+                }
+            }
         }
     }
 }
@@ -257,4 +359,49 @@ pub fn stair_state(block: &Block, dir: crate::geom::Dir) -> &'static BlockState 
         waterlogged: false,
     };
     BlockState::from_id(props.to_state_id(block))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_follows_biome() {
+        assert_eq!(PaletteKind::from_biome(&Biome::PLAINS), PaletteKind::Oak);
+        assert_eq!(PaletteKind::from_biome(&Biome::FOREST), PaletteKind::Oak);
+        assert_eq!(PaletteKind::from_biome(&Biome::TAIGA), PaletteKind::Spruce);
+        assert_eq!(
+            PaletteKind::from_biome(&Biome::SNOWY_TAIGA),
+            PaletteKind::Spruce
+        );
+        assert_eq!(
+            PaletteKind::from_biome(&Biome::DESERT),
+            PaletteKind::Sandstone
+        );
+        assert_eq!(
+            PaletteKind::from_biome(&Biome::SAVANNA),
+            PaletteKind::Sandstone
+        );
+        assert_eq!(
+            PaletteKind::from_biome(&Biome::SWAMP),
+            PaletteKind::Mangrove
+        );
+        assert_eq!(
+            PaletteKind::from_biome(&Biome::MANGROVE_SWAMP),
+            PaletteKind::Mangrove
+        );
+        assert_eq!(PaletteKind::Oak.wfc_theme(), crate::wfc::WfcTheme::Timber);
+        assert_eq!(
+            PaletteKind::Spruce.wfc_theme(),
+            crate::wfc::WfcTheme::Nordic
+        );
+        assert_eq!(
+            PaletteKind::Sandstone.wfc_theme(),
+            crate::wfc::WfcTheme::Moorish
+        );
+        assert_eq!(
+            PaletteKind::Mangrove.wfc_theme(),
+            crate::wfc::WfcTheme::Stilt
+        );
+    }
 }

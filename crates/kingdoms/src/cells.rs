@@ -194,6 +194,8 @@ pub enum CellKind {
     FortressArmoury,
     /// Mountain-fortress barbican on the approach.
     FortressBarbican,
+    /// Walkable swamp boardwalk / pier, connected to the road network.
+    Boardwalk,
 }
 
 impl CellKind {
@@ -253,6 +255,7 @@ impl CellKind {
                 | Self::PalisadeGate
                 | Self::FortressGate
                 | Self::Ford
+                | Self::Boardwalk
         )
     }
 
@@ -448,6 +451,26 @@ impl Occupancy {
                 }
             }
         }
+    }
+
+    /// Empty cells required between building footprints.
+    pub const LOT_CLEARANCE: i32 = 4;
+
+    /// Whether no building footprint sits within `pad` cells of `rect`.
+    #[must_use]
+    pub fn building_clearance(&self, rect: Rect, pad: i32) -> bool {
+        let ring = rect.inflate(pad);
+        for z in ring.min_z..=ring.max_z {
+            for x in ring.min_x..=ring.max_x {
+                if rect.contains(x, z) {
+                    continue;
+                }
+                if self.kind(x, z) == CellKind::Building {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether `rect` is free of non-empty cells (and in bounds).

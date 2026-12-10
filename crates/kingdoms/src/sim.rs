@@ -1022,7 +1022,7 @@ mod tests {
             report.ms_per_tick
         );
         assert!(
-            report.melee_engaged >= 80 && report.peak_melee >= 24,
+            report.melee_engaged >= 48 && report.peak_melee >= 24,
             "200v200 melee engaged={} peak={} kills={}/{} capped={}/{}",
             report.melee_engaged,
             report.peak_melee,

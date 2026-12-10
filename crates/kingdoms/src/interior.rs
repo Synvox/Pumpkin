@@ -468,6 +468,12 @@ pub fn furnish_house(
         BuildingKind::HuntingLodge => {
             furnish_hunting_lodge(sink, rect, x, floor, z, roof_y, palette);
         }
+        BuildingKind::Smokehouse => furnish_smokehouse(sink, rect, x, floor, z, roof_y, palette),
+        BuildingKind::Bazaar => furnish_bazaar(sink, rect, x, floor, z, roof_y, stories, palette),
+        BuildingKind::FishMarket => furnish_fish_market(sink, rect, x, floor, z, roof_y, palette),
+        BuildingKind::StiltHouse => {
+            furnish_dwelling(sink, rect, x, floor, z, roof_y, stories, palette);
+        }
         _ => furnish_dwelling(sink, rect, x, floor, z, roof_y, stories, palette),
     }
 }
@@ -563,6 +569,102 @@ fn furnish_dwelling(
         }
     }
     if roof_y >= floor + 5 && light_here(x, z, 6) {
+        hang_lantern(sink, x, roof_y - 2, z, roof_y);
+    }
+}
+
+fn furnish_smokehouse(
+    sink: &mut impl BlockSink,
+    rect: Rect,
+    x: i32,
+    floor: i32,
+    z: i32,
+    roof_y: i32,
+    palette: &Palette,
+) {
+    let (cx, cz) = rect.center();
+    if x == cx && z == cz {
+        sink.put(x, floor + 1, z, Block::SMOKER.default_state);
+        sink.put(x, floor + 2, z, Block::CAMPFIRE.default_state);
+    } else if (x - cx).abs() + (z - cz).abs() == 1 {
+        sink.put(x, floor + 1, z, Block::BARREL.default_state);
+    } else if (x + z) % 4 == 0 {
+        sink.put(x, floor + 1, z, palette.fence);
+        sink.put(x, floor + 2, z, Block::LANTERN.default_state);
+    }
+    if light_here(x, z, 5) && roof_y >= floor + 4 {
+        hang_lantern(sink, x, roof_y - 2, z, roof_y);
+    }
+}
+
+fn furnish_bazaar(
+    sink: &mut impl BlockSink,
+    rect: Rect,
+    x: i32,
+    floor: i32,
+    z: i32,
+    roof_y: i32,
+    stories: i32,
+    palette: &Palette,
+) {
+    let (cx, cz) = rect.center();
+    let lx = x - rect.min_x;
+    let lz = z - rect.min_z;
+    if x == cx && z == cz {
+        sink.put(x, floor, z, palette.bricks);
+        sink.put(x, floor + 1, z, Block::WATER.default_state);
+        sink.put(x, floor + 2, z, palette.brick_wall);
+    } else if lx % 4 == 0 && lz % 3 == 1 {
+        sink.put(x, floor + 1, z, Block::CHEST.default_state);
+    } else if lx % 3 == 1 && lz % 4 == 0 {
+        sink.put(x, floor + 1, z, Block::BARREL.default_state);
+    } else if (x + z) % 5 == 0 {
+        sink.put(x, floor + 1, z, Block::ORANGE_CARPET.default_state);
+    } else if (x + z) % 5 == 1 {
+        sink.put(x, floor + 1, z, Block::RED_CARPET.default_state);
+    }
+    for s in 1..stories.max(1) {
+        let y0 = floor + s * 4;
+        if y0 + 1 >= roof_y {
+            break;
+        }
+        if (x + z + s) % 6 == 0 {
+            sink.put(x, y0 + 1, z, Block::BARREL.default_state);
+        }
+    }
+    if light_here(x, z, 5) && roof_y >= floor + 4 {
+        hang_lantern(sink, x, roof_y - 2, z, roof_y);
+    }
+}
+
+fn furnish_fish_market(
+    sink: &mut impl BlockSink,
+    rect: Rect,
+    x: i32,
+    floor: i32,
+    z: i32,
+    roof_y: i32,
+    palette: &Palette,
+) {
+    let (cx, cz) = rect.center();
+    if x == cx && z == cz {
+        sink.put(x, floor + 1, z, palette.slab);
+        sink.put(x, floor + 2, z, Block::LANTERN.default_state);
+    } else if (x - cx).abs() == 1 || (z - cz).abs() == 1 {
+        sink.put(
+            x,
+            floor + 1,
+            z,
+            if (x + z) % 2 == 0 {
+                Block::BARREL.default_state
+            } else {
+                Block::CHEST.default_state
+            },
+        );
+    } else if (x + z) % 5 == 0 {
+        sink.put(x, floor + 1, z, Block::CAMPFIRE.default_state);
+    }
+    if light_here(x, z, 5) && roof_y >= floor + 4 {
         hang_lantern(sink, x, roof_y - 2, z, roof_y);
     }
 }

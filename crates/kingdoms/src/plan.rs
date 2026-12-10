@@ -19,15 +19,15 @@ use crate::castle::{
     CASTLE_MIN, CASTLE_SIZE, CastlePlan, paint_castle, paint_keep_forecourt, site_castle,
 };
 use crate::cells::{CellKind, Occupancy};
-use crate::geom::{Dir, Rect, bresenham};
+use crate::geom::{Dir, Rect, bresenham, rect_chebyshev_gap};
 use crate::height::{HeightGrid, SAMPLE_STEP, world_gen_for};
 use crate::info::{GateInfo, GateKind, RoadInfo, TownInfo};
 use crate::palette::PaletteKind;
 use crate::rng::TownRng;
 use crate::scenes::{
-    Scene, SceneKind, TREE_STRIP_MARGIN, force_lot, paint_festival, paint_fish_market,
-    paint_harbour_town, paint_scene_yards, paint_wind_sails, place_scenes, rect_hits_mill_sail,
-    try_lot, water_body_ok,
+    Scene, SceneKind, TREE_STRIP_MARGIN, force_lot, force_lot_spaced, paint_festival,
+    paint_fish_market, paint_harbour_town, paint_scene_yards, paint_wind_sails, place_scenes,
+    rect_hits_mill_sail, try_lot, try_lot_spaced, water_body_ok,
 };
 use crate::town::{
     CELL_SIZE, TownPos, border_crossing, border_goal, town_containing, town_in_cell,
@@ -39,7 +39,7 @@ const HINTERLAND_PAD: i32 = 160;
 
 /// Disk snapshot format. Bump when plan or scene layout changes so files
 /// written by older code are not reused.
-pub const PLAN_CACHE_VERSION: u32 = 39;
+pub const PLAN_CACHE_VERSION: u32 = 44;
 
 #[derive(Serialize, Deserialize)]
 struct PlanCacheFile {
@@ -550,6 +550,7 @@ impl TownPlan {
                 PaletteKind::Oak => 1,
                 PaletteKind::Spruce => 2,
                 PaletteKind::Sandstone => 3,
+                PaletteKind::Mangrove => 4,
             },
         );
         mix_i32(&mut hash, self.origin.cell_x);
@@ -653,15 +654,34 @@ pub fn plan_at(seed: u64, block_x: i32, block_z: i32) -> Option<Arc<TownPlan>> {
 /// Builds a plan from an already-sampled height grid (tests / pregen).
 #[must_use]
 pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: PaletteKind) -> TownPlan {
+    crate::buildings::with_lot_theme(palette.wfc_theme(), || {
+        build_plan_inner(seed, origin, grid, palette)
+    })
+}
+
+fn build_plan_inner(
+    seed: u64,
+    origin: TownPos,
+    grid: HeightGrid,
+    palette: PaletteKind,
+) -> TownPlan {
     let mut rng = TownRng::salted(seed, origin.cell_x as u64, origin.cell_z as u64);
     let capital = origin.cell_x == 0 && origin.cell_z == 0;
     let castle_rect = site_castle(&grid, origin.x, origin.z, &mut rng, CASTLE_SIZE);
     let gate = downhill_town_dir(&grid, castle_rect);
-    let inner_town = driest_town(&grid, castle_rect, gate, 132, 120);
+    let inner_town = if palette.is_stilt() {
+        town_beside(castle_rect, gate, 192, 168)
+    } else {
+        driest_town(&grid, castle_rect, gate, 132, 120)
+    };
     let coastal = !capital && town_faces_water(&grid, inner_town, castle_rect);
-    let walled_city = capital || coastal;
+    // Marsh hamlets always "face water"; a two-ring stone city plus jettied
+    // infill turns every swamp into a WFC-stall. Palisade villages instead.
+    let walled_city = (capital || coastal) && !palette.is_stilt();
     let town_rect = if walled_city {
         grow_lower_city(&grid, inner_town, castle_rect, gate)
+    } else if palette.is_stilt() {
+        grow_marsh_town(&grid, inner_town, castle_rect, gate)
     } else {
         inner_town
     };
@@ -695,6 +715,10 @@ pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: Palette
             paint_city_curtain(&mut occ, &grid, town_rect, castle_rect, gate);
         town_wall.extend(outer_wall);
         town_towers.extend(outer_towers);
+    }
+    if palette.is_stilt() {
+        convert_stilt_palisade(&mut occ, town_rect);
+        paint_stilt_palisade_ring(&mut occ, &grid, inner_town, castle_rect, gate);
     }
     let mut gate_pts = town_gates(town_rect, castle.gatehouse.center(), gate);
     let mut extra_gates = Vec::new();
@@ -769,8 +793,13 @@ pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: Palette
         paint_city_ditch(&mut occ, town_rect, castle_rect, gate);
     }
 
+    let civic = if palette.is_stilt() {
+        town_rect
+    } else {
+        inner_town
+    };
     let mut lots = place_lots(
-        &mut occ, &grid, inner_town, market, &mut rng, seed, palette, false,
+        &mut occ, &grid, civic, market, &mut rng, seed, palette, false,
     );
     paint_street_infill(
         &mut occ, &grid, &mut lots, seed, inner_town, market, palette, &mut rng, false,
@@ -834,22 +863,58 @@ pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: Palette
             );
         }
     }
+    if palette.is_stilt() {
+        let mut marsh_rng = TownRng::salted(seed, 21, origin.cell_z as u64);
+        place_lots_in(
+            &mut occ,
+            &grid,
+            town_rect,
+            market,
+            &mut marsh_rng,
+            seed,
+            palette,
+            &mut lots,
+            160,
+        );
+        paint_street_infill(
+            &mut occ,
+            &grid,
+            &mut lots,
+            seed,
+            town_rect,
+            market,
+            palette,
+            &mut marsh_rng,
+            true,
+        );
+        paint_swamp_bailey(
+            &mut occ,
+            &grid,
+            &castle,
+            &mut lots,
+            seed,
+            palette,
+            &mut marsh_rng,
+        );
+    }
     scenes.push(Scene {
         kind: SceneKind::Plaza,
         rect: market,
     });
     paint_festival(&mut occ, &mut lots, market, &mut scenes);
     paint_water_uses(&mut occ, &grid, bounds, castle_rect);
-    paint_harbour_town(
-        &mut occ,
-        &grid,
-        bounds,
-        town_rect,
-        &mut lots,
-        seed,
-        &mut rng,
-        &mut scenes,
-    );
+    if !palette.is_stilt() {
+        paint_harbour_town(
+            &mut occ,
+            &grid,
+            bounds,
+            town_rect,
+            &mut lots,
+            seed,
+            &mut rng,
+            &mut scenes,
+        );
+    }
     paint_fish_market(&mut occ, &grid, &mut lots, seed, town_rect);
     if walled_city {
         paint_winding_lanes(
@@ -902,6 +967,7 @@ pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: Palette
     crate::scenes::paint_farm_paddocks(&mut occ);
     prune_stray_field_walls(&mut occ);
     crate::scenes::evict_mill_disc_lots(&mut occ, &mut lots, &scenes);
+    enforce_in_town_clearance(&mut occ, &mut lots, town_rect, &scenes);
     paint_wind_sails(&mut occ, &lots);
     break_steep_road_steps(&mut occ, &grid);
     prune_dangling_roads(&mut occ, &gates, &scenes, &mut roads);
@@ -918,6 +984,7 @@ pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: Palette
     );
     smooth_road_stairs(&mut occ, &grid);
     break_steep_road_steps(&mut occ, &grid);
+    paint_boardwalks(&mut occ, &grid, &lots, town_rect, palette);
     crate::scenes::paint_tree_keepout(&mut occ, &grid, &lots, market, town_rect);
     // Courtyard scenes and tree keepout run after `paint_castle`, so re-site
     // the plinth on leftover inner-bailey court, never on a keep spire.
@@ -1073,6 +1140,39 @@ fn grow_lower_city(grid: &HeightGrid, town: Rect, castle: Rect, dir: Dir) -> Rec
     } else {
         grown
     }
+}
+
+/// Marsh towns skip `shrink_to_dry`, which otherwise collapses every swamp
+/// site to a 50-block dry strip.
+fn grow_marsh_town(grid: &HeightGrid, town: Rect, castle: Rect, dir: Dir) -> Rect {
+    let grown = match dir {
+        Dir::South => Rect::new(
+            town.min_x - 16,
+            town.min_z,
+            town.max_x + 16,
+            town.max_z + 72,
+        ),
+        Dir::North => Rect::new(
+            town.min_x - 16,
+            town.min_z - 72,
+            town.max_x + 16,
+            town.max_z,
+        ),
+        Dir::East => Rect::new(
+            town.min_x,
+            town.min_z - 16,
+            town.max_x + 72,
+            town.max_z + 16,
+        ),
+        Dir::West => Rect::new(
+            town.min_x - 72,
+            town.min_z - 16,
+            town.max_x,
+            town.max_z + 16,
+        ),
+    };
+    let grown = clip_off_castle(grown, castle.inflate(4), dir);
+    clip_to_grid(grid, grown)
 }
 
 fn clip_off_castle(town: Rect, castle: Rect, dir: Dir) -> Rect {
@@ -1325,21 +1425,130 @@ fn paint_civic_square(
         );
     }
     paint_market_frontage(occ, grid, lots, seed, market, town, palette);
+    if palette.is_desert() {
+        let bazaar = Rect::new(
+            market.max_x + 3,
+            market.min_z + 2,
+            market.max_x + 16,
+            market.min_z + 13,
+        );
+        evict_lots(occ, lots, bazaar);
+        let _ = civic_lot(
+            occ,
+            grid,
+            lots,
+            seed,
+            BuildingKind::Bazaar,
+            bazaar,
+            Dir::West,
+            town,
+        );
+    }
+    if palette.is_nordic() {
+        let smoke = Rect::new(
+            market.min_x - 10,
+            market.min_z + 2,
+            market.min_x - 3,
+            market.min_z + 8,
+        );
+        evict_lots(occ, lots, smoke);
+        let _ = civic_lot(
+            occ,
+            grid,
+            lots,
+            seed,
+            BuildingKind::Smokehouse,
+            smoke,
+            Dir::East,
+            town,
+        );
+    }
+    if palette.is_stilt() {
+        let chapel = Rect::new(market.max_x + 3, mz - 4, market.max_x + 10, mz + 3);
+        evict_lots(occ, lots, chapel);
+        let _ = civic_lot(
+            occ,
+            grid,
+            lots,
+            seed,
+            BuildingKind::Chapel,
+            chapel,
+            Dir::West,
+            town,
+        );
+        let fish = Rect::new(
+            market.min_x - 12,
+            market.max_z + 2,
+            market.min_x - 3,
+            market.max_z + 9,
+        );
+        evict_lots(occ, lots, fish);
+        let _ = civic_lot(
+            occ,
+            grid,
+            lots,
+            seed,
+            BuildingKind::FishMarket,
+            fish,
+            Dir::North,
+            town,
+        );
+    }
     let mut stalls = 0;
     let mut z = market.min_z + 1;
     while z + 3 <= market.max_z && stalls < 18 {
         let mut x = market.min_x + 1;
         while x + 3 <= market.max_x && stalls < 18 {
             let rect = Rect::new(x, z, x + 3, z + 3);
-            x += 5;
+            x += Occupancy::LOT_CLEARANCE + 4;
             if rect.inflate(2).contains(mx, mz) {
                 continue;
             }
-            if force_lot(occ, grid, lots, seed, BuildingKind::Stall, rect, Dir::South).is_some() {
+            if force_lot_spaced(occ, grid, lots, seed, BuildingKind::Stall, rect, Dir::South)
+                .is_some()
+            {
                 stalls += 1;
             }
         }
-        z += 5;
+        z += Occupancy::LOT_CLEARANCE + 4;
+    }
+}
+
+fn enforce_in_town_clearance(
+    occ: &mut Occupancy,
+    lots: &mut Vec<Lot>,
+    town: Rect,
+    scenes: &[Scene],
+) {
+    let mut i = 0;
+    while i < lots.len() {
+        if !town.contains_rect(lots[i].rect)
+            || scenes.iter().any(|scene| {
+                matches!(
+                    scene.kind,
+                    SceneKind::Harbour | SceneKind::Shipyard | SceneKind::Riverside
+                ) && scene.rect.intersects(lots[i].rect)
+            })
+        {
+            i += 1;
+            continue;
+        }
+        let rect = lots[i].rect;
+        let clash = lots.iter().take(i).any(|other| {
+            town.contains_rect(other.rect) && rect_chebyshev_gap(other.rect, rect) <= 0
+        });
+        if clash {
+            lots.remove(i);
+            for z in rect.min_z..=rect.max_z {
+                for x in rect.min_x..=rect.max_x {
+                    if occ.kind(x, z) == CellKind::Building {
+                        occ.set(x, z, CellKind::Empty, true);
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
     }
 }
 
@@ -1380,7 +1589,7 @@ fn civic_lot(
     if !town.contains(rect.min_x, rect.min_z) || !town.contains(rect.max_x, rect.max_z) {
         return false;
     }
-    force_lot(occ, grid, lots, seed, kind, rect, facing).is_some()
+    force_lot_spaced(occ, grid, lots, seed, kind, rect, facing).is_some()
 }
 
 fn paint_market_frontage(
@@ -1394,6 +1603,10 @@ fn paint_market_frontage(
 ) {
     let house = if palette == PaletteKind::Sandstone {
         BuildingKind::Townhouse
+    } else if palette.is_stilt() {
+        BuildingKind::StiltHouse
+    } else if palette.is_nordic() {
+        BuildingKind::Longhouse
     } else {
         BuildingKind::Timber
     };
@@ -1406,7 +1619,7 @@ fn paint_market_frontage(
         let south = Rect::new(x, market.max_z + 2, x + w - 1, market.max_z + d + 1);
         evict_lots(occ, lots, south);
         let _ = civic_lot(occ, grid, lots, seed, house, south, Dir::North, town);
-        x += w + 1;
+        x += w + Occupancy::LOT_CLEARANCE;
     }
     let mut z = market.min_z;
     while z + w - 1 <= market.max_z {
@@ -1416,7 +1629,7 @@ fn paint_market_frontage(
         let east = Rect::new(market.max_x + 2, z, market.max_x + d + 1, z + w - 1);
         evict_lots(occ, lots, east);
         let _ = civic_lot(occ, grid, lots, seed, house, east, Dir::West, town);
-        z += w + 1;
+        z += w + Occupancy::LOT_CLEARANCE;
     }
     // If a side sits against the town wall, drop a shallower row just inside
     // the square so the frontage still reads on every face.
@@ -1445,32 +1658,32 @@ fn fill_inner_frontage(
             let mut x = market.min_x + 1;
             while x + along - 1 <= market.max_x {
                 let rect = Rect::new(x, market.min_z, x + along - 1, market.min_z + depth - 1);
-                let _ = force_lot(occ, grid, lots, seed, house, rect, Dir::South);
-                x += along + 1;
+                let _ = force_lot_spaced(occ, grid, lots, seed, house, rect, Dir::South);
+                x += along + Occupancy::LOT_CLEARANCE;
             }
         }
         Dir::South => {
             let mut x = market.min_x + 1;
             while x + along - 1 <= market.max_x {
                 let rect = Rect::new(x, market.max_z - depth + 1, x + along - 1, market.max_z);
-                let _ = force_lot(occ, grid, lots, seed, house, rect, Dir::North);
-                x += along + 1;
+                let _ = force_lot_spaced(occ, grid, lots, seed, house, rect, Dir::North);
+                x += along + Occupancy::LOT_CLEARANCE;
             }
         }
         Dir::West => {
             let mut z = market.min_z + 1;
             while z + along - 1 <= market.max_z {
                 let rect = Rect::new(market.min_x, z, market.min_x + depth - 1, z + along - 1);
-                let _ = force_lot(occ, grid, lots, seed, house, rect, Dir::East);
-                z += along + 1;
+                let _ = force_lot_spaced(occ, grid, lots, seed, house, rect, Dir::East);
+                z += along + Occupancy::LOT_CLEARANCE;
             }
         }
         Dir::East => {
             let mut z = market.min_z + 1;
             while z + along - 1 <= market.max_z {
                 let rect = Rect::new(market.max_x - depth + 1, z, market.max_x, z + along - 1);
-                let _ = force_lot(occ, grid, lots, seed, house, rect, Dir::West);
-                z += along + 1;
+                let _ = force_lot_spaced(occ, grid, lots, seed, house, rect, Dir::West);
+                z += along + Occupancy::LOT_CLEARANCE;
             }
         }
     }
@@ -1523,17 +1736,19 @@ fn paint_hedges_and_gardens(occ: &mut Occupancy, town: Rect) {
             if occ.kind(x, z) != CellKind::Empty {
                 continue;
             }
-            let next_to_house = Dir::ALL
-                .iter()
-                .any(|dir| occ.kind(x + dir.dx(), z + dir.dz()) == CellKind::Building);
-            if !next_to_house {
+            let near_house = Dir::ALL.iter().any(|dir| {
+                (2..=4).any(|s| occ.kind(x + dir.dx() * s, z + dir.dz() * s) == CellKind::Building)
+            });
+            if !near_house {
                 continue;
             }
             let mix = (x.wrapping_mul(5) + z.wrapping_mul(11)).rem_euclid(6);
             if mix == 0 {
                 occ.set(x, z, CellKind::Hedge, false);
-            } else if mix <= 2 {
+            } else if mix <= 3 {
                 occ.set(x, z, CellKind::Green, false);
+            } else {
+                occ.set(x, z, CellKind::Plaza, false);
             }
         }
     }
@@ -1637,7 +1852,7 @@ fn paint_street_life(
             }
             let facing = gate_facing_out(town, sx, sz);
             let rect = Rect::new(sx, sz, sx + 2, sz + 2);
-            if try_lot(occ, grid, lots, seed, BuildingKind::Stall, rect, facing).is_some() {
+            if try_lot_spaced(occ, grid, lots, seed, BuildingKind::Stall, rect, facing).is_some() {
                 stalls += 1;
             }
         }
@@ -3386,7 +3601,13 @@ fn place_lots(
     capital: bool,
 ) -> Vec<Lot> {
     let mut lots = Vec::new();
-    let cap = if capital { 110 } else { 64 };
+    let cap = if palette.is_stilt() {
+        160
+    } else if capital {
+        110
+    } else {
+        64
+    };
     place_lots_in(occ, grid, town, market, rng, seed, palette, &mut lots, cap);
     lots
 }
@@ -3404,8 +3625,9 @@ fn place_lots_in(
 ) {
     let kinds = lot_kinds(palette);
     let mut id = lots.iter().map(|lot| lot.id).max().unwrap_or(0) + 1;
-    for z in (town.min_z + 5..town.max_z - 5).step_by(7) {
-        for x in (town.min_x + 5..town.max_x - 5).step_by(6) {
+    let (z_step, x_step) = if palette.is_stilt() { (6, 5) } else { (8, 7) };
+    for z in (town.min_z + 5..town.max_z - 5).step_by(z_step) {
+        for x in (town.min_x + 5..town.max_x - 5).step_by(x_step) {
             let jx = x + rng.gen_range(-2, 3);
             let jz = z + rng.gen_range(-2, 3);
             if market.inflate(3).contains(jx, jz) {
@@ -3421,10 +3643,21 @@ fn place_lots_in(
                 std::mem::swap(&mut w, &mut d);
             }
             let rect = Rect::new(jx, jz, jx + w - 1, jz + d - 1);
-            if !occ.is_free(rect.inflate(1)) || !town.contains(rect.max_x, rect.max_z) {
+            if !occ.is_free(rect) || !town.contains(rect.max_x, rect.max_z) {
                 continue;
             }
-            if !grid.rect_is_dry(rect) {
+            if !occ.building_clearance(rect, Occupancy::LOT_CLEARANCE)
+                || lots
+                    .iter()
+                    .any(|lot| rect_chebyshev_gap(lot.rect, rect) < Occupancy::LOT_CLEARANCE)
+            {
+                continue;
+            }
+            if palette.is_stilt() {
+                if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
+                    continue;
+                }
+            } else if !grid.rect_is_dry(rect) {
                 continue;
             }
             if rect_hits_keep_court(occ, rect) {
@@ -3483,6 +3716,14 @@ fn paint_street_infill(
             BuildingKind::Tavern,
             BuildingKind::Cottage,
         ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::StiltHouse,
+            BuildingKind::StiltHouse,
+            BuildingKind::FishMarket,
+            BuildingKind::Blacksmith,
+            BuildingKind::Tavern,
+            BuildingKind::Cottage,
+        ],
     };
     let cap = if capital { 44 } else { 28 };
     let mut extra = 0;
@@ -3507,8 +3748,8 @@ fn paint_street_infill(
             };
             let (w, d) = kind.size();
             for dir in Dir::ALL {
-                let ox = x + dir.dx() * (w / 2 + 2);
-                let oz = z + dir.dz() * (d / 2 + 2);
+                let ox = x + dir.dx() * (w / 2 + 3);
+                let oz = z + dir.dz() * (d / 2 + 3);
                 let rect = Rect::new(
                     ox - w / 2,
                     oz - d / 2,
@@ -3525,14 +3766,14 @@ fn paint_street_infill(
                 if hi.saturating_sub(lo) > 6 {
                     continue;
                 }
-                if try_lot(occ, grid, lots, seed, kind, rect, dir.opposite()).is_some() {
+                if try_lot_spaced(occ, grid, lots, seed, kind, rect, dir.opposite()).is_some() {
                     extra += 1;
                     break;
                 }
             }
-            x += 5;
+            x += 6;
         }
-        z += 5;
+        z += 6;
     }
 }
 
@@ -3565,7 +3806,7 @@ fn lot_kinds(palette: PaletteKind) -> &'static [BuildingKind] {
             BuildingKind::Townhouse,
             BuildingKind::Longhouse,
             BuildingKind::Cottage,
-            BuildingKind::Cottage,
+            BuildingKind::Smokehouse,
             BuildingKind::Timber,
             BuildingKind::Barn,
             BuildingKind::Stall,
@@ -3578,7 +3819,7 @@ fn lot_kinds(palette: PaletteKind) -> &'static [BuildingKind] {
             BuildingKind::Blacksmith,
             BuildingKind::Townhouse,
             BuildingKind::Townhouse,
-            BuildingKind::Townhouse,
+            BuildingKind::Bazaar,
             BuildingKind::Cottage,
             BuildingKind::Cottage,
             BuildingKind::Cottage,
@@ -3588,6 +3829,394 @@ fn lot_kinds(palette: PaletteKind) -> &'static [BuildingKind] {
             BuildingKind::Stall,
             BuildingKind::Stall,
         ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::Chapel,
+            BuildingKind::Tavern,
+            BuildingKind::Blacksmith,
+            BuildingKind::StiltHouse,
+            BuildingKind::StiltHouse,
+            BuildingKind::FishMarket,
+            BuildingKind::Cottage,
+            BuildingKind::StiltHouse,
+            BuildingKind::Cottage,
+            BuildingKind::FishMarket,
+            BuildingKind::TownHall,
+            BuildingKind::Barn,
+            BuildingKind::Stall,
+            BuildingKind::Stall,
+        ],
+    }
+}
+
+fn convert_stilt_palisade(occ: &mut Occupancy, town: Rect) {
+    let search = town.inflate(2);
+    for z in search.min_z..=search.max_z {
+        for x in search.min_x..=search.max_x {
+            match occ.kind(x, z) {
+                CellKind::TownWall | CellKind::TownTower => {
+                    if (x + z) % 3 == 0 {
+                        occ.set(x, z, CellKind::Palisade, true);
+                    } else {
+                        occ.set(x, z, CellKind::Empty, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Palisade on wet ground too: `paint_town_wall` skips water, which left
+/// swamp towns with no ring at all.
+fn paint_stilt_palisade_ring(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    town: Rect,
+    castle: Rect,
+    gate: Dir,
+) {
+    let wall = town.inflate(2);
+    let verts = [
+        (wall.min_x, wall.min_z),
+        (wall.max_x, wall.min_z),
+        (wall.max_x, wall.max_z),
+        (wall.min_x, wall.max_z),
+    ];
+    for i in 0..4 {
+        let a = verts[i];
+        let b = verts[(i + 1) % 4];
+        let skip = match gate {
+            Dir::South => a.1 == wall.min_z && b.1 == wall.min_z,
+            Dir::North => a.1 == wall.max_z && b.1 == wall.max_z,
+            Dir::East => a.0 == wall.min_x && b.0 == wall.min_x,
+            Dir::West => a.0 == wall.max_x && b.0 == wall.max_x,
+        };
+        if skip {
+            continue;
+        }
+        for (x, z) in bresenham(a.0, a.1, b.0, b.1) {
+            if castle.contains(x, z) {
+                continue;
+            }
+            if grid.water_depth(x, z) > 8 {
+                continue;
+            }
+            let kind = occ.kind(x, z);
+            if (x + z) % 3 != 0 {
+                continue;
+            }
+            if kind.is_castle()
+                || matches!(
+                    kind,
+                    CellKind::Building
+                        | CellKind::TownGate
+                        | CellKind::PalisadeGate
+                        | CellKind::Road
+                        | CellKind::RoadStairN
+                        | CellKind::RoadStairS
+                        | CellKind::RoadStairE
+                        | CellKind::RoadStairW
+                        | CellKind::Bridge
+                        | CellKind::Boardwalk
+                )
+            {
+                continue;
+            }
+            occ.set(x, z, CellKind::Palisade, true);
+        }
+    }
+}
+
+fn boardwalk_plankable(kind: CellKind) -> bool {
+    matches!(
+        kind,
+        CellKind::Empty
+            | CellKind::Green
+            | CellKind::Harbor
+            | CellKind::Dock
+            | CellKind::Eave
+            | CellKind::Plaza
+            | CellKind::Hedge
+            | CellKind::HerbGarden
+            | CellKind::Boardwalk
+    )
+}
+
+fn paint_boardwalk_run(occ: &mut Occupancy, x: i32, z: i32, along: Dir) {
+    let side = match along {
+        Dir::North | Dir::South => Dir::East,
+        Dir::East | Dir::West => Dir::South,
+    };
+    // Four cells across: centre, one to port, two to starboard.
+    for o in -1..=2 {
+        let nx = x + side.dx() * o;
+        let nz = z + side.dz() * o;
+        if o == 0 || boardwalk_plankable(occ.kind(nx, nz)) {
+            occ.set(nx, nz, CellKind::Boardwalk, true);
+        }
+    }
+}
+
+fn connect_lot_boardwalk(occ: &mut Occupancy, lot: &Lot) {
+    let (dx, dz) = (lot.facing.dx(), lot.facing.dz());
+    let (sx, sz) = match lot.facing {
+        Dir::North => (lot.rect.center().0, lot.rect.min_z),
+        Dir::South => (lot.rect.center().0, lot.rect.max_z),
+        Dir::West => (lot.rect.min_x, lot.rect.center().1),
+        Dir::East => (lot.rect.max_x, lot.rect.center().1),
+    };
+    let start = (sx + dx, sz + dz);
+    let start_kind = occ.kind(start.0, start.1);
+    if start_kind.is_road_surface() && start_kind != CellKind::Boardwalk {
+        return;
+    }
+    if start_kind == CellKind::Boardwalk && boardwalk_reaches_land(occ, start) {
+        return;
+    }
+    let mut q = VecDeque::from([start]);
+    let mut prev: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+    prev.insert(start, start);
+    let mut found = None;
+    while let Some((x, z)) = q.pop_front() {
+        if prev.len() > 2400 {
+            break;
+        }
+        let kind = occ.kind(x, z);
+        if kind.is_road_surface() {
+            found = Some((x, z));
+            break;
+        }
+        if !boardwalk_plankable(kind) && (x, z) != start {
+            continue;
+        }
+        for dir in Dir::ALL {
+            let n = (x + dir.dx(), z + dir.dz());
+            if prev.contains_key(&n) || !occ.bounds.contains(n.0, n.1) {
+                continue;
+            }
+            let nk = occ.kind(n.0, n.1);
+            if nk.is_road_surface() {
+                prev.insert(n, (x, z));
+                found = Some(n);
+                break;
+            }
+            if boardwalk_plankable(nk) {
+                prev.insert(n, (x, z));
+                q.push_back(n);
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some(mut cur) = found else {
+        return;
+    };
+    for _ in 0..512 {
+        if cur == start {
+            break;
+        }
+        let (x, z) = cur;
+        if !occ.kind(x, z).is_road_surface() || occ.kind(x, z) == CellKind::Boardwalk {
+            let along = Dir::ALL
+                .into_iter()
+                .find(|dir| prev.get(&cur) == Some(&(x - dir.dx(), z - dir.dz())))
+                .unwrap_or(lot.facing);
+            paint_boardwalk_run(occ, x, z, along);
+        }
+        let Some(&p) = prev.get(&cur) else {
+            break;
+        };
+        if p == cur {
+            break;
+        }
+        cur = p;
+    }
+    if boardwalk_plankable(occ.kind(start.0, start.1)) {
+        paint_boardwalk_run(occ, start.0, start.1, lot.facing);
+    }
+}
+
+fn paint_boardwalks(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    lots: &[Lot],
+    town: Rect,
+    palette: PaletteKind,
+) {
+    if !palette.is_stilt() {
+        return;
+    }
+    let _ = grid;
+    let mut marsh_lots: Vec<&Lot> = lots
+        .iter()
+        .filter(|lot| town.inflate(12).intersects(lot.rect))
+        .collect();
+    marsh_lots.sort_by_key(|lot| {
+        let (cx, cz) = lot.rect.center();
+        nearest_land_road(occ, cx, cz)
+    });
+    for lot in marsh_lots {
+        connect_lot_boardwalk(occ, lot);
+    }
+    widen_stilt_streets(occ, town);
+    prune_dangling_boardwalks(occ, lots, town);
+}
+
+/// Grow in-town road and boardwalk runs to at least four cells across.
+fn widen_stilt_streets(occ: &mut Occupancy, town: Rect) {
+    let mut cells = Vec::new();
+    for z in town.min_z..=town.max_z {
+        for x in town.min_x..=town.max_x {
+            if occ.kind(x, z).is_road_surface() {
+                cells.push((x, z));
+            }
+        }
+    }
+    for (x, z) in cells {
+        let horiz = street_run(occ, x, z, 1, 0);
+        let vert = street_run(occ, x, z, 0, 1);
+        if horiz.min(vert) >= 4 {
+            continue;
+        }
+        let (dx, dz) = if horiz <= vert { (1, 0) } else { (0, 1) };
+        for sign in [1, -1] {
+            let mut t = 1;
+            while t <= 2 {
+                let nx = x + dx * sign * t;
+                let nz = z + dz * sign * t;
+                if occ.kind(nx, nz).is_road_surface() {
+                    t += 1;
+                    continue;
+                }
+                if boardwalk_plankable(occ.kind(nx, nz)) {
+                    occ.set(nx, nz, CellKind::Boardwalk, true);
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn street_run(occ: &Occupancy, x: i32, z: i32, dx: i32, dz: i32) -> i32 {
+    let mut n = 1;
+    let mut t = 1;
+    while occ.kind(x + dx * t, z + dz * t).is_road_surface() && t < 48 {
+        n += 1;
+        t += 1;
+    }
+    t = 1;
+    while occ.kind(x - dx * t, z - dz * t).is_road_surface() && t < 48 {
+        n += 1;
+        t += 1;
+    }
+    n
+}
+
+fn nearest_land_road(occ: &Occupancy, x: i32, z: i32) -> i32 {
+    let mut best = i32::MAX;
+    for dz in -48..=48 {
+        for dx in -48..=48 {
+            let kind = occ.kind(x + dx, z + dz);
+            if kind.is_road_surface() && kind != CellKind::Boardwalk {
+                best = best.min(dx.abs().max(dz.abs()));
+            }
+        }
+    }
+    best
+}
+
+fn boardwalk_reaches_land(occ: &Occupancy, start: (i32, i32)) -> bool {
+    let mut seen = HashSet::new();
+    let mut q = VecDeque::from([start]);
+    seen.insert(start);
+    while let Some((x, z)) = q.pop_front() {
+        if seen.len() > 800 {
+            break;
+        }
+        let kind = occ.kind(x, z);
+        if kind.is_road_surface() && kind != CellKind::Boardwalk {
+            return true;
+        }
+        if kind != CellKind::Boardwalk && (x, z) != start {
+            continue;
+        }
+        for dir in Dir::ALL {
+            let n = (x + dir.dx(), z + dir.dz());
+            if seen.insert(n) {
+                q.push_back(n);
+            }
+        }
+    }
+    false
+}
+
+fn prune_dangling_boardwalks(occ: &mut Occupancy, lots: &[Lot], town: Rect) {
+    let search = town.inflate(16);
+    let mut reached = HashSet::new();
+    let mut q = VecDeque::new();
+    for z in search.min_z..=search.max_z {
+        for x in search.min_x..=search.max_x {
+            let kind = occ.kind(x, z);
+            if kind.is_road_surface() && kind != CellKind::Boardwalk {
+                q.push_back((x, z));
+                reached.insert((x, z));
+            }
+        }
+    }
+    while let Some((x, z)) = q.pop_front() {
+        for dir in Dir::ALL {
+            let nx = x + dir.dx();
+            let nz = z + dir.dz();
+            if occ.kind(nx, nz) != CellKind::Boardwalk {
+                continue;
+            }
+            if reached.insert((nx, nz)) {
+                q.push_back((nx, nz));
+            }
+        }
+    }
+    for z in search.min_z..=search.max_z {
+        for x in search.min_x..=search.max_x {
+            if occ.kind(x, z) == CellKind::Boardwalk && !reached.contains(&(x, z)) {
+                occ.set(x, z, CellKind::Empty, true);
+            }
+        }
+    }
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        if passes > 64 {
+            break;
+        }
+        let mut stripped = 0;
+        for z in search.min_z..=search.max_z {
+            for x in search.min_x..=search.max_x {
+                if occ.kind(x, z) != CellKind::Boardwalk {
+                    continue;
+                }
+                let at_door = lots.iter().any(|lot| {
+                    Dir::ALL.iter().any(|dir| {
+                        lot.rect.contains(x + dir.dx(), z + dir.dz())
+                            && occ.kind(x + dir.dx(), z + dir.dz()) == CellKind::Building
+                    })
+                });
+                if at_door {
+                    continue;
+                }
+                let n = Dir::ALL
+                    .iter()
+                    .filter(|dir| occ.kind(x + dir.dx(), z + dir.dz()).is_road_surface())
+                    .count();
+                if n <= 1 {
+                    occ.set(x, z, CellKind::Empty, true);
+                    stripped += 1;
+                }
+            }
+        }
+        if stripped == 0 {
+            break;
+        }
     }
 }
 
@@ -3604,6 +4233,112 @@ fn paint_eaves(occ: &mut Occupancy, rect: Rect) {
                 occ.set(x, z, CellKind::Eave, true);
             }
         }
+    }
+}
+
+fn paint_swamp_bailey(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    castle: &crate::castle::CastlePlan,
+    lots: &mut Vec<Lot>,
+    seed: u64,
+    _palette: PaletteKind,
+    rng: &mut TownRng,
+) {
+    let bailey = castle.bounds.deflate(8);
+    for z in bailey.min_z..=bailey.max_z {
+        for x in bailey.min_x..=bailey.max_x {
+            let cell = occ.kind(x, z);
+            if !matches!(
+                cell,
+                CellKind::CastleCourt | CellKind::Empty | CellKind::Green
+            ) {
+                continue;
+            }
+            if castle.keep.contains(x, z) || castle.hall.contains(x, z) {
+                continue;
+            }
+            if castle.chapel.contains(x, z)
+                || castle.kitchen.contains(x, z)
+                || castle.stables.contains(x, z)
+                || castle.barracks.contains(x, z)
+            {
+                continue;
+            }
+            if occ.kind(x, z).is_castle() && cell != CellKind::CastleCourt {
+                continue;
+            }
+            let mix = (x.wrapping_mul(3) + z.wrapping_mul(7)).rem_euclid(8);
+            let kind = match mix {
+                0 => CellKind::Hedge,
+                1 | 2 => CellKind::HerbGarden,
+                3 => CellKind::Plaza,
+                _ => CellKind::Green,
+            };
+            occ.set(x, z, kind, true);
+        }
+    }
+    let mut z = bailey.min_z + 8;
+    while z + 10 <= bailey.max_z - 8 {
+        let mut x = bailey.min_x + 8;
+        while x + 10 <= bailey.max_x - 8 {
+            let kind = if rng.chance(1, 2) {
+                BuildingKind::StiltHouse
+            } else {
+                BuildingKind::Cottage
+            };
+            let (w, d) = kind.size();
+            let rect = Rect::new(x, z, x + w - 1, z + d - 1);
+            if castle.keep.inflate(2).intersects(rect) || castle.hall.inflate(2).intersects(rect) {
+                x += 12;
+                continue;
+            }
+            if castle
+                .keep_masses
+                .iter()
+                .any(|mass| mass.spec.bounds().inflate(1).intersects(rect))
+            {
+                x += 12;
+                continue;
+            }
+            let mut blocked = false;
+            for zz in rect.min_z..=rect.max_z {
+                for xx in rect.min_x..=rect.max_x {
+                    if occ.kind(xx, zz).is_castle()
+                        && !matches!(
+                            occ.kind(xx, zz),
+                            CellKind::CastleCourt
+                                | CellKind::Green
+                                | CellKind::Hedge
+                                | CellKind::HerbGarden
+                                | CellKind::Plaza
+                        )
+                    {
+                        blocked = true;
+                    }
+                }
+            }
+            if !blocked && occ.building_clearance(rect, Occupancy::LOT_CLEARANCE) {
+                for zz in rect.min_z..=rect.max_z {
+                    for xx in rect.min_x..=rect.max_x {
+                        if matches!(
+                            occ.kind(xx, zz),
+                            CellKind::CastleCourt
+                                | CellKind::Green
+                                | CellKind::Hedge
+                                | CellKind::HerbGarden
+                                | CellKind::Plaza
+                        ) {
+                            occ.set(xx, zz, CellKind::Empty, true);
+                        }
+                    }
+                }
+                let facing = facing_toward_road(occ, rect).unwrap_or(Dir::South);
+                let _ = force_lot_spaced(occ, grid, lots, seed, kind, rect, facing);
+            }
+            x += 12;
+        }
+        z += 12;
     }
 }
 
@@ -3739,7 +4474,7 @@ fn pack_district(
                 continue;
             }
             let facing = facing_toward_road(occ, lot_rect).unwrap_or(Dir::South);
-            if try_lot(occ, grid, lots, seed, kind, lot_rect, facing).is_some() {
+            if try_lot_spaced(occ, grid, lots, seed, kind, lot_rect, facing).is_some() {
                 placed += 1;
             }
         }
@@ -3890,6 +4625,9 @@ fn packable_city_lot(
     if rect_hits_keep_court(occ, rect) {
         return false;
     }
+    if !occ.building_clearance(rect, Occupancy::LOT_CLEARANCE) {
+        return false;
+    }
     if !grid.rect_is_buildable(rect) {
         return false;
     }
@@ -3959,6 +4697,11 @@ fn pack_jettied_city(
             BuildingKind::Townhouse,
             BuildingKind::Timber,
         ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::StiltHouse,
+            BuildingKind::StiltHouse,
+            BuildingKind::Cottage,
+        ],
     };
     let cap = lots.len() + 280;
     let mut z = town.min_z + 2;
@@ -3975,8 +4718,8 @@ fn pack_jettied_city(
             };
             let (w, d) = kind.size();
             for dir in Dir::ALL {
-                let ox = x + dir.dx() * (w / 2 + 1);
-                let oz = z + dir.dz() * (d / 2 + 1);
+                let ox = x + dir.dx() * (w / 2 + 4);
+                let oz = z + dir.dz() * (d / 2 + 4);
                 let rect = Rect::new(
                     ox - w / 2,
                     oz - d / 2,
@@ -3986,20 +4729,20 @@ fn pack_jettied_city(
                 if !packable_city_lot(occ, grid, town, market, rect) {
                     continue;
                 }
-                if try_lot(occ, grid, lots, seed, kind, rect, dir.opposite()).is_some() {
+                if try_lot_spaced(occ, grid, lots, seed, kind, rect, dir.opposite()).is_some() {
                     break;
                 }
             }
-            x += 4;
+            x += 8;
         }
-        z += 3;
+        z += 7;
     }
     let mut z = town.min_z + 3;
-    while z + 8 <= town.max_z - 2 && lots.len() < cap {
+    while z + 10 <= town.max_z - 2 && lots.len() < cap {
         let mut x = town.min_x + 3;
-        while x + 9 <= town.max_x - 2 && lots.len() < cap {
+        while x + 11 <= town.max_x - 2 && lots.len() < cap {
             let Some(&kind) = rng.choose(kinds) else {
-                x += 9;
+                x += 11;
                 continue;
             };
             let (mut w, mut d) = kind.size();
@@ -4007,13 +4750,15 @@ fn pack_jettied_city(
                 std::mem::swap(&mut w, &mut d);
             }
             let rect = Rect::new(x, z, x + w - 1, z + d - 1);
-            if packable_city_lot(occ, grid, town, market, rect) {
+            if packable_city_lot(occ, grid, town, market, rect)
+                && occ.building_clearance(rect, Occupancy::LOT_CLEARANCE)
+            {
                 let facing = facing_toward_road(occ, rect).unwrap_or(Dir::South);
-                let _ = try_lot(occ, grid, lots, seed, kind, rect, facing);
+                let _ = try_lot_spaced(occ, grid, lots, seed, kind, rect, facing);
             }
-            x += w.max(8);
+            x += w.max(11);
         }
-        z += 8;
+        z += 10;
     }
     paint_small_squares(occ, town, market);
     paint_hedges_and_gardens(occ, town);
@@ -4156,11 +4901,11 @@ fn find_tannery_site(
 fn paint_small_squares(occ: &mut Occupancy, town: Rect, market: Rect) {
     let mut painted = 0;
     let mut z = town.min_z + 4;
-    while z + 5 <= town.max_z - 4 && painted < 8 {
+    while z + 6 <= town.max_z - 4 && painted < 14 {
         let mut x = town.min_x + 4;
-        while x + 5 <= town.max_x - 4 && painted < 8 {
-            let rect = Rect::new(x, z, x + 5, z + 5);
-            x += 11;
+        while x + 6 <= town.max_x - 4 && painted < 14 {
+            let rect = Rect::new(x, z, x + 6, z + 6);
+            x += 14;
             if market.inflate(4).intersects(rect) {
                 continue;
             }
@@ -4191,7 +4936,7 @@ fn paint_small_squares(occ: &mut Occupancy, town: Rect, market: Rect) {
             }
             painted += 1;
         }
-        z += 11;
+        z += 14;
     }
 }
 
@@ -4519,7 +5264,7 @@ mod tests {
 
     #[test]
     fn stale_plan_cache_version_is_ignored() {
-        assert_eq!(PLAN_CACHE_VERSION, 39);
+        assert_eq!(PLAN_CACHE_VERSION, 44);
         let dir = std::env::temp_dir().join(format!(
             "kingdoms-plans-test-{}-{}",
             std::process::id(),
@@ -4555,10 +5300,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn in_town_lots_keep_lot_clearance() {
+        let cases = [
+            (20_261_025u64, PaletteKind::Oak),
+            (7, PaletteKind::Spruce),
+            (314_159, PaletteKind::Sandstone),
+            (23, PaletteKind::Mangrove),
+        ];
+        for (seed, palette) in cases {
+            let origin = town_in_cell(seed, 0, 0);
+            let grid = if palette == PaletteKind::Mangrove {
+                HeightGrid::synthetic_marsh(
+                    origin.x - 360,
+                    origin.z - 360,
+                    origin.x + 360,
+                    origin.z + 360,
+                    8,
+                    66,
+                    58,
+                )
+            } else {
+                HeightGrid::synthetic_slope(
+                    origin.x - 360,
+                    origin.z - 360,
+                    origin.x + 360,
+                    origin.z + 360,
+                    8,
+                    80,
+                    18,
+                    6,
+                )
+            };
+            let plan = build_plan(seed, origin, grid, palette);
+            let in_town: Vec<&Lot> = plan
+                .lots
+                .iter()
+                .filter(|lot| plan.town.contains_rect(lot.rect))
+                .collect();
+            let mut gaps = Vec::new();
+            let mut pairs = 0usize;
+            for i in 0..in_town.len() {
+                let mut best = i32::MAX;
+                for j in 0..in_town.len() {
+                    if i == j {
+                        continue;
+                    }
+                    let gap = rect_chebyshev_gap(in_town[i].rect, in_town[j].rect);
+                    if i < j && gap <= 0 {
+                        pairs += 1;
+                    }
+                    best = best.min(gap);
+                }
+                if best < i32::MAX {
+                    gaps.push(best);
+                }
+            }
+            gaps.sort_unstable();
+            let median = if gaps.is_empty() {
+                0
+            } else {
+                gaps[gaps.len() / 2]
+            };
+            assert_eq!(
+                pairs,
+                0,
+                "{palette:?} in-town touching pairs {pairs} (lots {})",
+                in_town.len()
+            );
+            assert!(
+                median >= Occupancy::LOT_CLEARANCE,
+                "{palette:?} in-town gap median {median} lots {}",
+                in_town.len()
+            );
+            let mut hinter_pairs = 0usize;
+            for i in 0..plan.lots.len() {
+                if plan.town.contains_rect(plan.lots[i].rect) {
+                    continue;
+                }
+                for j in (i + 1)..plan.lots.len() {
+                    if plan.town.contains_rect(plan.lots[j].rect) {
+                        continue;
+                    }
+                    if rect_chebyshev_gap(plan.lots[i].rect, plan.lots[j].rect) > 0 {
+                        continue;
+                    }
+                    let share = plan.scenes.iter().any(|scene| {
+                        scene.rect.intersects(plan.lots[i].rect)
+                            && scene.rect.intersects(plan.lots[j].rect)
+                    });
+                    if !share {
+                        hinter_pairs += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                hinter_pairs, 0,
+                "{palette:?} hinterland non-scene touching pairs {hinter_pairs}"
+            );
+            if palette == PaletteKind::Mangrove {
+                let mut streets = Vec::new();
+                for z in plan.town.min_z..=plan.town.max_z {
+                    for x in plan.town.min_x..=plan.town.max_x {
+                        if !plan.occ.kind(x, z).is_road_surface() {
+                            continue;
+                        }
+                        let mut horiz = 1;
+                        let mut t = 1;
+                        while plan.occ.kind(x + t, z).is_road_surface() && t < 48 {
+                            horiz += 1;
+                            t += 1;
+                        }
+                        t = 1;
+                        while plan.occ.kind(x - t, z).is_road_surface() && t < 48 {
+                            horiz += 1;
+                            t += 1;
+                        }
+                        let mut vert = 1;
+                        t = 1;
+                        while plan.occ.kind(x, z + t).is_road_surface() && t < 48 {
+                            vert += 1;
+                            t += 1;
+                        }
+                        t = 1;
+                        while plan.occ.kind(x, z - t).is_road_surface() && t < 48 {
+                            vert += 1;
+                            t += 1;
+                        }
+                        streets.push(horiz.min(vert));
+                    }
+                }
+                streets.sort_unstable();
+                let median_street = if streets.is_empty() {
+                    0
+                } else {
+                    streets[streets.len() / 2]
+                };
+                assert!(
+                    median_street >= 4,
+                    "stilt in-town street median {median_street}"
+                );
+            }
+        }
+    }
+
     /// Occupancy fingerprint of `build_plan(20_261_025, cell 0, Oak slope)`.
     /// When plan output changes, bump [`PLAN_CACHE_VERSION`] (and this pair).
-    const PLAN_LAYOUT_VERSION: u32 = 39;
-    const PLAN_LAYOUT_HASH: u64 = 0xeb7f_235e_ef21_b970;
+    const PLAN_LAYOUT_VERSION: u32 = 44;
+    const PLAN_LAYOUT_HASH: u64 = 0x7fb5_f4a7_f2db_9cb0;
 
     #[test]
     fn plan_cache_version_tracks_layout() {

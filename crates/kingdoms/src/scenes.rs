@@ -7,7 +7,10 @@
 
 use crate::buildings::{BuildingKind, Lot};
 use crate::cells::{CellKind, Occupancy};
-use crate::geom::{Dir, Rect, bresenham, dist2, dist2_to_segment, near_poly_edge, point_in_poly};
+use crate::geom::{
+    Dir, Rect, bresenham, dist2, dist2_to_segment, near_poly_edge, point_in_poly,
+    rect_chebyshev_gap,
+};
 use crate::height::HeightGrid;
 use crate::palette::PaletteKind;
 use crate::rng::TownRng;
@@ -347,6 +350,19 @@ pub fn place_scenes(
         &mut scenes,
     );
     place_frontier(occ, grid, search, town, keep_out, origin, rng, &mut scenes);
+    // Before riverside/outskirts lots occupy the only wet crossing.
+    let mut toll_rng = TownRng::salted(seed, 0x7011, origin_salt(search));
+    place_toll_bridge(
+        occ,
+        grid,
+        search,
+        town,
+        keep_out,
+        lots,
+        seed,
+        &mut toll_rng,
+        &mut scenes,
+    );
     place_riverside(occ, grid, search, town, keep_out, lots, seed, &mut scenes);
     paint_monastery_switchback(occ, grid, town, &scenes);
     crate::fortress::paint_fortress_switchback(occ, grid, town, &scenes);
@@ -389,21 +405,6 @@ pub fn place_scenes(
     );
     // Before mills and wayside POIs so mill-sail and quarry-jib keepout can see it.
     place_pillager_stronghold(occ, grid, castle, town, search, lots, seed, &mut scenes);
-    // River crossing before mill sails so a coastal or riverside mill cannot
-    // occupy the only wet yard the toll bridge would have used. Own salt so
-    // mill placement still draws from `rng` in the same order as before.
-    let mut toll_rng = TownRng::salted(seed, 0x7011, origin_salt(search));
-    place_toll_bridge(
-        occ,
-        grid,
-        search,
-        town,
-        keep_out,
-        lots,
-        seed,
-        &mut toll_rng,
-        &mut scenes,
-    );
     place_edge_mills(occ, grid, search, town, keep_out, lots, seed, rng, &scenes);
     paint_wind_sails(occ, lots);
     paint_forge_yards(occ, lots);
@@ -2367,6 +2368,7 @@ fn place_toll_bridge(
     let Some(gate) = toll_gate_pad(grid, yard, along_x, line, tw, td) else {
         return;
     };
+    evict_lots_from(occ, lots, yard);
     for z in yard.min_z..=yard.max_z {
         for x in yard.min_x..=yard.max_x {
             if riverside_reclaim(occ.kind(x, z)) {
@@ -2391,6 +2393,7 @@ fn place_toll_bridge(
             }
         }
     }
+    let facing = if along_x { Dir::East } else { Dir::South };
     if force_lot(
         occ,
         grid,
@@ -2398,11 +2401,30 @@ fn place_toll_bridge(
         seed,
         BuildingKind::Watchtower,
         gate,
-        if along_x { Dir::East } else { Dir::South },
+        facing,
     )
     .is_none()
     {
-        return;
+        for z in gate.min_z..=gate.max_z {
+            for x in gate.min_x..=gate.max_x {
+                if !occ.kind(x, z).is_castle() {
+                    occ.set(x, z, CellKind::Green, true);
+                }
+            }
+        }
+        if force_lot(
+            occ,
+            grid,
+            lots,
+            seed,
+            BuildingKind::Watchtower,
+            gate,
+            facing,
+        )
+        .is_none()
+        {
+            return;
+        }
     }
     let (cw, cd) = BuildingKind::Cottage.size();
     let (gx0, gz0) = gate.center();
@@ -2594,6 +2616,8 @@ fn toll_yard_open(occ: &Occupancy, rect: Rect) -> bool {
                         | CellKind::RoadStairE
                         | CellKind::RoadStairW
                         | CellKind::Bridge
+                        | CellKind::Building
+                        | CellKind::Eave
                 )
             {
                 ok += 1;
@@ -4913,32 +4937,55 @@ fn paint_harbour_fishing_huts(
             if mill_sail_keepout(lots, rect) {
                 continue;
             }
-            let placed = if huts == 0 {
-                force_lot(
-                    occ,
-                    grid,
-                    lots,
-                    seed,
-                    BuildingKind::Cottage,
-                    rect,
-                    Dir::South,
-                )
-            } else {
-                try_lot(
-                    occ,
-                    grid,
-                    lots,
-                    seed,
-                    BuildingKind::Cottage,
-                    rect,
-                    Dir::South,
-                )
-            };
+            evict_lots_from(occ, lots, rect);
+            let placed = force_lot(
+                occ,
+                grid,
+                lots,
+                seed,
+                BuildingKind::Cottage,
+                rect,
+                Dir::South,
+            );
             if placed.is_some() {
                 huts += 1;
             }
         }
         x += 10;
+    }
+    if huts == 0 {
+        'pads: for z in min_z - 10..=max_z + 10 {
+            for x in min_x - 10..=max_x + 10 {
+                if !matches!(occ.kind(x, z), CellKind::Quay | CellKind::Dock) {
+                    continue;
+                }
+                for dir in Dir::ALL {
+                    let rect = Rect::new(
+                        x + dir.dx() * 4 - hw / 2,
+                        z + dir.dz() * 4 - hd / 2,
+                        x + dir.dx() * 4 - hw / 2 + hw - 1,
+                        z + dir.dz() * 4 - hd / 2 + hd - 1,
+                    );
+                    if !grid.rect_is_buildable(rect) {
+                        continue;
+                    }
+                    evict_lots_from(occ, lots, rect);
+                    if force_lot(
+                        occ,
+                        grid,
+                        lots,
+                        seed,
+                        BuildingKind::Cottage,
+                        rect,
+                        dir.opposite(),
+                    )
+                    .is_some()
+                    {
+                        break 'pads;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -6402,7 +6449,7 @@ fn landmark_blocked(scenes: &[Scene], rect: Rect) -> bool {
         ) {
             scene.rect.inflate(WAR_SCENE_CROP)
         } else if scene.kind == SceneKind::MountainFortress {
-            scene.rect
+            scene.rect.inflate(MIN_SETTLEMENT_GAP)
         } else {
             scene.rect.deflate(2)
         };
@@ -7593,7 +7640,7 @@ fn place_roadside_cottage(
         {
             continue;
         }
-        if try_lot(
+        if try_lot_spaced(
             occ,
             grid,
             lots,
@@ -7632,7 +7679,7 @@ fn place_roadside_workshop(
         {
             continue;
         }
-        if try_lot(
+        if try_lot_spaced(
             occ,
             grid,
             lots,
@@ -7671,7 +7718,7 @@ fn place_roadside_inn(
         {
             continue;
         }
-        if try_lot(
+        if try_lot_spaced(
             occ,
             grid,
             lots,
@@ -8262,7 +8309,7 @@ fn place_hamlet(
                 yard.min_x + 10,
                 yard.min_z + 19,
             ),
-            PaletteKind::Oak => Rect::new(
+            PaletteKind::Oak | PaletteKind::Mangrove => Rect::new(
                 yard.min_x + 2,
                 yard.min_z + 12,
                 yard.min_x + 11,
@@ -8278,6 +8325,7 @@ fn place_hamlet(
                 PaletteKind::Spruce => BuildingKind::Longhouse,
                 PaletteKind::Sandstone => BuildingKind::Townhouse,
                 PaletteKind::Oak => BuildingKind::Cottage,
+                PaletteKind::Mangrove => BuildingKind::StiltHouse,
             }
         } else {
             BuildingKind::Cottage
@@ -10624,7 +10672,7 @@ fn place_cathedral_district(
     match palette {
         PaletteKind::Sandstone => paint_sandstone_basilica(occ, yard),
         PaletteKind::Spruce => paint_romanesque_church(occ, yard),
-        PaletteKind::Oak => paint_gothic_cathedral(occ, yard, seed),
+        PaletteKind::Oak | PaletteKind::Mangrove => paint_gothic_cathedral(occ, yard, seed),
     }
     scenes.push(Scene {
         kind: SceneKind::Cathedral,
@@ -10670,7 +10718,7 @@ fn place_cathedral_city(
     match palette {
         PaletteKind::Sandstone => paint_sandstone_basilica(occ, cat_yard),
         PaletteKind::Spruce => paint_romanesque_church(occ, cat_yard),
-        PaletteKind::Oak => paint_gothic_cathedral(occ, cat_yard, seed),
+        PaletteKind::Oak | PaletteKind::Mangrove => paint_gothic_cathedral(occ, cat_yard, seed),
     }
     paint_cathedral_city_market(occ, inner, cat_yard);
     paint_cathedral_city_lots(
@@ -11075,6 +11123,13 @@ fn paint_cathedral_city_lots(
         PaletteKind::Oak => &[
             BuildingKind::Townhouse,
             BuildingKind::Timber,
+            BuildingKind::Cottage,
+            BuildingKind::Tavern,
+            BuildingKind::Blacksmith,
+        ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::StiltHouse,
+            BuildingKind::FishMarket,
             BuildingKind::Cottage,
             BuildingKind::Tavern,
             BuildingKind::Blacksmith,
@@ -12529,10 +12584,17 @@ pub(crate) fn try_lot(
         if !grid.rect_is_dry(rect) {
             return None;
         }
+    } else if matches!(kind, BuildingKind::StiltHouse | BuildingKind::FishMarket) {
+        if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
+            return None;
+        }
     } else if !grid.rect_is_buildable(rect) {
         return None;
     }
     if kind != BuildingKind::Windmill && rect_hits_mill_sail(lots, rect) {
+        return None;
+    }
+    if lots.iter().any(|lot| lot.rect.intersects(rect)) {
         return None;
     }
     for z in rect.min_z..=rect.max_z {
@@ -12617,6 +12679,28 @@ pub(crate) fn try_lot(
     Some(id)
 }
 
+fn footprints_clear(lots: &[Lot], rect: Rect, pad: i32) -> bool {
+    lots.iter()
+        .all(|lot| rect_chebyshev_gap(lot.rect, rect) >= pad)
+}
+
+pub(crate) fn try_lot_spaced(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    lots: &mut Vec<Lot>,
+    seed: u64,
+    kind: BuildingKind,
+    rect: Rect,
+    facing: Dir,
+) -> Option<u16> {
+    if !occ.building_clearance(rect, Occupancy::LOT_CLEARANCE)
+        || !footprints_clear(lots, rect, Occupancy::LOT_CLEARANCE)
+    {
+        return None;
+    }
+    try_lot(occ, grid, lots, seed, kind, rect, facing)
+}
+
 pub(crate) fn force_lot(
     occ: &mut Occupancy,
     grid: &HeightGrid,
@@ -12634,10 +12718,23 @@ pub(crate) fn force_lot(
         if !grid.rect_is_dry(rect) {
             return None;
         }
+    } else if matches!(
+        kind,
+        BuildingKind::StiltHouse
+            | BuildingKind::FishMarket
+            | BuildingKind::Chapel
+            | BuildingKind::TownHall
+    ) {
+        if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
+            return None;
+        }
     } else if !grid.rect_is_buildable(rect) {
         return None;
     }
     if kind != BuildingKind::Windmill && rect_hits_mill_sail(lots, rect) {
+        return None;
+    }
+    if lots.iter().any(|lot| lot.rect.intersects(rect)) {
         return None;
     }
     for z in rect.min_z..=rect.max_z {
@@ -12716,6 +12813,23 @@ pub(crate) fn force_lot(
     }
     lots.push(lot);
     Some(id)
+}
+
+pub(crate) fn force_lot_spaced(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    lots: &mut Vec<Lot>,
+    seed: u64,
+    kind: BuildingKind,
+    rect: Rect,
+    facing: Dir,
+) -> Option<u16> {
+    if !occ.building_clearance(rect, Occupancy::LOT_CLEARANCE)
+        || !footprints_clear(lots, rect, Occupancy::LOT_CLEARANCE)
+    {
+        return None;
+    }
+    force_lot(occ, grid, lots, seed, kind, rect, facing)
 }
 
 fn fill_green(occ: &mut Occupancy, rect: Rect, kind: CellKind) {
