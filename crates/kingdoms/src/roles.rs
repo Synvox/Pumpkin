@@ -166,6 +166,16 @@ impl PopulationSpec {
             .saturating_add(self.bearers)
             .saturating_add(self.golems)
     }
+
+    /// Armed bodies a director can plan an attack against in peacetime.
+    #[must_use]
+    pub const fn combat_garrison(self) -> u16 {
+        self.guards
+            .saturating_add(self.spearmen)
+            .saturating_add(self.archers)
+            .saturating_add(self.captains)
+            .saturating_add(self.golems)
+    }
 }
 
 /// Combat mix for extra defenders and kingdom-army waves. Index 0 is a captain
@@ -447,6 +457,7 @@ mod tests {
         );
         let again = citizen_slots(&scene, spec);
         assert_eq!(slots, again);
+        assert!(spec.combat_garrison() >= 8);
     }
 
     #[test]

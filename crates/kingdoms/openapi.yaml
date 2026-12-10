@@ -33,7 +33,7 @@ components:
         raid_active: { type: boolean }
         occupy_hold: { type: integer }
         occupy_need: { type: integer }
-        defenders: { type: integer, description: Garrison size }
+        defenders: { type: integer, description: Standing combat garrison in peacetime, live wired count during a materialized raid }
         raiders: { type: integer }
         raid_side: { type: string, nullable: true }
         flag_status: { type: string }
@@ -103,6 +103,8 @@ components:
             - player_left
             - player_chat
             - player_joined_a_kingdom
+        id: { type: string, format: uuid, description: Unique event id for replay rejection }
+        ts: { type: integer, format: int64, description: Unix seconds; directors should reject stale envelopes }
         tick: { type: integer }
         player: { type: string }
         message: { type: string }
@@ -240,7 +242,7 @@ paths:
         "200": { description: Siege launched }
         "400": { $ref: "#/components/responses/BadRequest" }
         "409": { description: Raid already running, or kingdom already owns the town }
-        "503": { description: No overworld attached }
+        "503": { description: No overworld attached, or town plan still warming }
   /adventures:
     post:
       tags: [actions]
