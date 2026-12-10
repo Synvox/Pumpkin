@@ -1082,7 +1082,7 @@ pub fn check_town(plan: &TownPlan, volume: &VolumeSink) -> TownCheck {
             plan,
             check_sky,
         );
-        if lot.kind.uses_house_overhang()
+        if lot.uses_overhang()
             && !(lot.kind == BuildingKind::Blacksmith
                 && plan.has_scene(
                     lot.rect.center().0,

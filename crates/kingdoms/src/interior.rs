@@ -15,6 +15,7 @@ use crate::cells::CellKind;
 use crate::geom::{Dir, Rect};
 use crate::palette::{Palette, stair_state};
 use crate::stamp::BlockSink;
+use crate::wfc::ModuleRole;
 
 /// Closed spruce or oak door, lower then upper.
 pub fn place_door(sink: &mut impl BlockSink, x: i32, y: i32, z: i32, facing: Dir, spruce: bool) {
@@ -560,6 +561,104 @@ fn furnish_dwelling(
         if s == 0 && x == cx && z == cz + 1 {
             sink.put(x, y0 + 1, z, Block::RED_CARPET.default_state);
         }
+    }
+    if roof_y >= floor + 5 && light_here(x, z, 6) {
+        hang_lantern(sink, x, roof_y - 2, z, roof_y);
+    }
+}
+
+/// Furniture for one WFC interior column (bed, table, light, storage, stairs).
+pub fn furnish_wfc_cell(
+    sink: &mut impl BlockSink,
+    role: ModuleRole,
+    x: i32,
+    floor: i32,
+    z: i32,
+    roof_y: i32,
+    stories: i32,
+    palette: &Palette,
+    facing: Dir,
+) {
+    match role {
+        ModuleRole::Bed => {
+            for s in 0..stories.max(1) {
+                let y0 = floor + s * 4;
+                if y0 + 1 >= roof_y {
+                    break;
+                }
+                sink.put(
+                    x,
+                    y0 + 1,
+                    z,
+                    if s == 0 {
+                        Block::WHITE_BED.default_state
+                    } else {
+                        Block::BROWN_BED.default_state
+                    },
+                );
+            }
+        }
+        ModuleRole::Table => {
+            sink.put(x, floor + 1, z, Block::CRAFTING_TABLE.default_state);
+            sink.put(x, floor + 2, z, Block::CANDLE.default_state);
+            for s in 1..stories.max(1) {
+                let y0 = floor + s * 4;
+                if y0 + 1 >= roof_y {
+                    break;
+                }
+                sink.put(x, y0 + 1, z, palette.slab);
+            }
+        }
+        ModuleRole::Storage => {
+            for s in 0..stories.max(1) {
+                let y0 = floor + s * 4;
+                if y0 + 1 >= roof_y {
+                    break;
+                }
+                sink.put(
+                    x,
+                    y0 + 1,
+                    z,
+                    if s == 0 {
+                        Block::CHEST.default_state
+                    } else {
+                        Block::BARREL.default_state
+                    },
+                );
+            }
+        }
+        ModuleRole::Light => {
+            sink.put(x, floor + 1, z, Block::OAK_FENCE.default_state);
+            sink.put(x, floor + 2, z, Block::LANTERN.default_state);
+        }
+        ModuleRole::Hearth => {
+            sink.put(x, floor + 1, z, Block::FURNACE.default_state);
+        }
+        ModuleRole::Stair => {
+            for s in 0..stories.max(1) {
+                let y = floor + 1 + s * 4;
+                if y >= roof_y {
+                    break;
+                }
+                sink.put(x, y, z, stair_state(palette.stairs, facing));
+            }
+        }
+        ModuleRole::Interior => {
+            for s in 0..stories.max(1) {
+                let y0 = floor + s * 4;
+                if y0 + 1 >= roof_y {
+                    break;
+                }
+                match (x.wrapping_mul(5) + z.wrapping_mul(11) + s).rem_euclid(5) {
+                    0 => sink.put(x, y0 + 1, z, Block::BARREL.default_state),
+                    1 => sink.put(x, y0 + 1, z, palette.slab),
+                    2 if s == 0 => sink.put(x, y0 + 1, z, Block::BROWN_CARPET.default_state),
+                    3 if s > 0 => sink.put(x, y0 + 1, z, Block::WHITE_BED.default_state),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
     if roof_y >= floor + 5 && light_here(x, z, 6) {
         hang_lantern(sink, x, roof_y - 2, z, roof_y);

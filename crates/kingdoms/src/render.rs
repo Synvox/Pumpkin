@@ -9,11 +9,14 @@ use crate::castle::RoofKind;
 use crate::cells::CellKind;
 use crate::geom::{Dir, Rect, bresenham, isqrt};
 use crate::interior::keep_storey_label;
-use crate::palette::PaletteKind;
+use crate::palette::{Palette, PaletteKind};
 use crate::plan::TownPlan;
 use crate::scenes::SceneKind;
 use crate::siege::FLAG_MAST_FENCES;
-use crate::stamp::{BlockSink, VolumeSink, fill_volume, fortress_court_heights, ridge_floor};
+use crate::stamp::{
+    BlockSink, VolumeSink, fill_volume, fortress_court_heights, ridge_floor, stamp_wfc_preview,
+};
+use crate::wfc::{WfcArchetype, WfcCollapse};
 
 /// Aerial 512×512 plus a ground-level-ish oblique of the same crop.
 pub fn write_region_renders(
@@ -626,10 +629,21 @@ pub fn write_round39_renders(
     Ok(())
 }
 
-/// Directories that receive round-40 PNGs (repo, cloud, and the agent store).
+/// Directories that receive round review PNGs (repo, cloud, and the agent store).
 #[cfg(test)]
 #[must_use]
 pub(crate) fn round40_artifact_dirs() -> Vec<std::path::PathBuf> {
+    artifact_dirs()
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn round41_artifact_dirs() -> Vec<std::path::PathBuf> {
+    artifact_dirs()
+}
+
+#[cfg(test)]
+fn artifact_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = vec![
         std::path::PathBuf::from("/opt/cursor/artifacts"),
         std::path::PathBuf::from("/cursor/stores/self/artifacts"),
@@ -731,6 +745,239 @@ pub fn write_round40_renders(
         )?;
     }
     Ok(())
+}
+
+/// Round 41 review set: WFC settlement iso, street eye, cutaways, contact sheet.
+pub fn write_round41_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let wfc_lots: Vec<&Lot> = plan.lots.iter().filter(|lot| lot.wfc.is_some()).collect();
+    let (eye_x, eye_z) = wfc_street_stand(plan, &wfc_lots);
+    let crop = Rect::new(eye_x - 22, eye_z - 22, eye_x + 22, eye_z + 22);
+    save(
+        &out_dir.join(format!("{stem}-iso.png")),
+        &render_iso(volume, crop.min_x, crop.min_z, crop.max_x, crop.max_z, 6, 1),
+    )?;
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-eye-level"),
+        eye_x,
+        eye_z,
+        "Street · WFC timber houses",
+    )?;
+    write_wfc_cutaways(out_dir, stem)?;
+    write_round41_contact_sheet(out_dir, stem)?;
+    Ok(())
+}
+
+fn wfc_lot_against_curtain(plan: &TownPlan, lot: &Lot) -> bool {
+    for z in lot.rect.min_z - 1..=lot.rect.max_z + 1 {
+        for x in lot.rect.min_x - 1..=lot.rect.max_x + 1 {
+            if lot.rect.contains(x, z) {
+                continue;
+            }
+            let kind = plan.occ.kind(x, z);
+            if kind.is_castle()
+                || matches!(
+                    kind,
+                    CellKind::TownWall | CellKind::TownTower | CellKind::TownGate
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn road_run_len(plan: &TownPlan, x: i32, z: i32) -> i32 {
+    let mut best = 1;
+    for dir in Dir::ALL {
+        let mut n = 1;
+        let mut cx = x + dir.dx();
+        let mut cz = z + dir.dz();
+        while n < 24 && plan.occ.kind(cx, cz).is_road_surface() {
+            n += 1;
+            cx += dir.dx();
+            cz += dir.dz();
+        }
+        best = best.max(n);
+    }
+    best
+}
+
+fn wfc_street_stand(plan: &TownPlan, lots: &[&Lot]) -> (i32, i32) {
+    let mut best: Option<(i32, i32, i32)> = None;
+    for open_street in [true, false] {
+        for lot in lots {
+            if open_street && wfc_lot_against_curtain(plan, lot) {
+                continue;
+            }
+            let (lx, lz) = lot
+                .wfc
+                .as_ref()
+                .and_then(WfcCollapse::door_local)
+                .unwrap_or((lot.rect.width() as usize / 2, lot.rect.depth() as usize / 2));
+            let door_x = lot.rect.min_x + lx as i32;
+            let door_z = lot.rect.min_z + lz as i32;
+            let dx = lot.facing.dx();
+            let dz = lot.facing.dz();
+            for dist in [3, 2, 4, 5, 1, 6, 7, 8] {
+                let x = door_x + dx * dist;
+                let z = door_z + dz * dist;
+                if !plan.occ.kind(x, z).is_road_surface() {
+                    continue;
+                }
+                let mut neighbours = 0;
+                for other in lots {
+                    if other.id != lot.id && other.rect.inflate(6).intersects(lot.rect) {
+                        neighbours += 1;
+                    }
+                }
+                let score = road_run_len(plan, x, z) * 10 + neighbours * 8 - dist;
+                match best {
+                    Some((best_score, _, _)) if score <= best_score => {}
+                    _ => best = Some((score, x, z)),
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    if let Some((_, x, z)) = best {
+        return (x, z);
+    }
+    for lot in lots {
+        for z in lot.rect.min_z - 1..=lot.rect.max_z + 1 {
+            for x in lot.rect.min_x - 1..=lot.rect.max_x + 1 {
+                if lot.rect.contains(x, z) {
+                    continue;
+                }
+                if plan.occ.kind(x, z).is_road_surface()
+                    && Dir::ALL
+                        .iter()
+                        .any(|dir| lot.rect.contains(x - dir.dx(), z - dir.dz()))
+                {
+                    return (x, z);
+                }
+            }
+        }
+    }
+    for z in plan.town.min_z..=plan.town.max_z {
+        for x in plan.town.min_x..=plan.town.max_x {
+            if plan.occ.kind(x, z).is_road_surface() {
+                return (x, z);
+            }
+        }
+    }
+    plan.market.center()
+}
+
+fn write_wfc_cutaways(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
+    let specs = [
+        (WfcArchetype::Cottage, PaletteKind::Oak, 11u64),
+        (WfcArchetype::Townhouse, PaletteKind::Oak, 55),
+        (WfcArchetype::Workshop, PaletteKind::Oak, 77),
+    ];
+    for (i, &(arch, palette, seed)) in specs.iter().enumerate() {
+        let (lot, volume) = stamp_wfc_lot(arch, seed, palette);
+        let floor = preview_lot_floor(&lot);
+        save(
+            &out_dir.join(format!("{stem}-cutaway-{}.png", i + 1)),
+            &render_room(
+                &volume,
+                lot.rect,
+                floor,
+                floor + lot.wall_h() + lot.rect.width().max(lot.rect.depth()) + 6,
+                &format!("WFC {} · furnished interior", arch.label()),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn stamp_wfc_lot(arch: WfcArchetype, seed: u64, palette: PaletteKind) -> (Lot, VolumeSink) {
+    let (w, d) = arch.size();
+    let rect = Rect::new(4, 4, 4 + w - 1, 4 + d - 1);
+    let kind = match arch {
+        WfcArchetype::Cottage => BuildingKind::Cottage,
+        WfcArchetype::Longhouse => BuildingKind::Longhouse,
+        WfcArchetype::Townhouse => BuildingKind::Townhouse,
+        WfcArchetype::Workshop => BuildingKind::Blacksmith,
+        WfcArchetype::Guildhall => BuildingKind::TownHall,
+    };
+    let lot = Lot::wfc_new(1, kind, rect, Dir::South, seed, arch);
+    let pal = Palette::new(palette);
+    let volume = stamp_wfc_preview(&lot, &pal, |x, z| 72 + (x - 4) / 3 + (z - 4) / 4);
+    (lot, volume)
+}
+
+fn preview_lot_floor(lot: &Lot) -> i32 {
+    let mut sum = 0i32;
+    let mut n = 0i32;
+    for z in lot.rect.min_z..=lot.rect.max_z {
+        for x in lot.rect.min_x..=lot.rect.max_x {
+            sum += 72 + (x - 4) / 3 + (z - 4) / 4;
+            n += 1;
+        }
+    }
+    (sum / n.max(1)).max(64)
+}
+
+fn write_round41_contact_sheet(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
+    let specs = [
+        (WfcArchetype::Cottage, PaletteKind::Oak, 11u64),
+        (WfcArchetype::Cottage, PaletteKind::Spruce, 22),
+        (WfcArchetype::Longhouse, PaletteKind::Oak, 33),
+        (WfcArchetype::Longhouse, PaletteKind::Spruce, 44),
+        (WfcArchetype::Townhouse, PaletteKind::Oak, 55),
+        (WfcArchetype::Townhouse, PaletteKind::Sandstone, 66),
+        (WfcArchetype::Workshop, PaletteKind::Oak, 77),
+        (WfcArchetype::Workshop, PaletteKind::Spruce, 88),
+        (WfcArchetype::Guildhall, PaletteKind::Oak, 99),
+        (WfcArchetype::Guildhall, PaletteKind::Spruce, 111),
+        (WfcArchetype::Townhouse, PaletteKind::Oak, 222),
+        (WfcArchetype::Cottage, PaletteKind::Sandstone, 333),
+    ];
+    let mut frames = Vec::new();
+    for &(arch, palette, seed) in &specs {
+        let (lot, volume) = stamp_wfc_lot(arch, seed, palette);
+        let title = format!("{} · seed {seed}", arch.label());
+        frames.push(render_exterior(&volume, lot.rect, 3, &title));
+    }
+    let sheet = stitch_contact(&frames, 4, 8);
+    save(&out_dir.join(format!("{stem}-contact.png")), &sheet)
+}
+
+fn stitch_contact(frames: &[RgbImage], cols: u32, pad: u32) -> RgbImage {
+    let cols = cols.max(1);
+    let rows = (frames.len() as u32).div_ceil(cols);
+    let cw = frames.iter().map(RgbImage::width).max().unwrap_or(16);
+    let ch = frames.iter().map(RgbImage::height).max().unwrap_or(16);
+    let mut out = RgbImage::from_pixel(
+        cols * (cw + pad) + pad,
+        rows * (ch + pad) + pad,
+        Rgb([168, 198, 230]),
+    );
+    for (i, frame) in frames.iter().enumerate() {
+        let col = i as u32 % cols;
+        let row = i as u32 / cols;
+        let ox = pad + col * (cw + pad);
+        let oy = pad + row * (ch + pad);
+        for (px, py, pixel) in frame.enumerate_pixels() {
+            if ox + px < out.width() && oy + py < out.height() {
+                out.put_pixel(ox + px, oy + py, *pixel);
+            }
+        }
+    }
+    out
 }
 
 fn war_camp_track_eye(

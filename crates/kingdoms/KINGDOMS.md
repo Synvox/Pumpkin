@@ -131,7 +131,8 @@ crates/kingdoms/
   src/plan.rs          city plan (cached, seed+cell)
   src/scenes.rs        hinterland scenes + extra lots
   src/castle.rs        parametric castle
-  src/buildings.rs     lots + WFC facades
+  src/buildings.rs     lots + WFC facades / mixed WFC houses
+  src/wfc.rs           timber-frame facade tiles + whole-building column WFC
   src/info.rs          TownInfo + spawn points
   src/stamp.rs         per-column placement
   src/damage.rs        capture/repair damage_state for planned_block
@@ -794,3 +795,5 @@ cargo run -p pumpkin-kingdoms --bin kingdoms-pregen -- --all --out-dir kingdoms-
 # faster layout check:
 cargo run -p pumpkin-kingdoms --bin kingdoms-pregen -- --all --planner-only --out-dir kingdoms-renders
 ```
+
+Round 41: civilian lots mix a seeded column-module WFC (`wfc.rs`) with the hand-coded house stamper. The library is wall bays (timber plaster, beams, windows with shutters, doors, jetty, gable ends, stone plinths, chimneys), interior rooms (bed, table, light, storage, stairs, hearth) and roof pieces (eave, slope, ridge, gable, dormer, chimney). The solver backtracks, restarts on contradiction, and falls back at `WFC_MAX_ITERS` so worldgen cannot stall. About half of cottages, timber frames, townhouses, longhouses and smithies become WFC cottages / longhouses / townhouses / workshops / guildhalls, still using the settlement biome palette. Lot footprints are unchanged (`PLAN_CACHE_VERSION` stays 39). WFC houses keep walls, roof, jetty and chimney inside their lot so neighbours do not share a block. Roofs sit on the wall tops. Buildings stay enclosed, follow the terrain with foundations, and keep a door on the road side.
