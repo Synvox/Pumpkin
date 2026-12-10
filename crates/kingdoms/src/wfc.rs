@@ -121,13 +121,202 @@ pub fn collapse_facade(
     height: usize,
     door_x: Option<usize>,
 ) -> Vec<u8> {
-    let tiles = timber_tiles();
+    collapse_facade_themed(rng, width, height, door_x, WfcTheme::Timber)
+}
+
+/// Collapses a facade from a biome theme's tile set and adjacency rules.
+#[must_use]
+pub fn collapse_facade_themed(
+    rng: &mut TownRng,
+    width: usize,
+    height: usize,
+    door_x: Option<usize>,
+    theme: WfcTheme,
+) -> Vec<u8> {
+    let tiles = facade_tiles(theme);
     for _ in 0..4 {
         if let Some(grid) = try_collapse(rng, &tiles, width, height, door_x) {
             return grid;
         }
     }
     fallback_facade(width, height, door_x)
+}
+
+/// Facade tiles for a biome theme. Edge keys differ so adjacency is not a
+/// material swap of the timber set.
+#[must_use]
+pub fn facade_tiles(theme: WfcTheme) -> Vec<Tile> {
+    match theme {
+        WfcTheme::Timber => timber_tiles(),
+        WfcTheme::Nordic => nordic_tiles(),
+        WfcTheme::Moorish => moorish_tiles(),
+        WfcTheme::Stilt => stilt_tiles(),
+    }
+}
+
+fn nordic_tiles() -> Vec<Tile> {
+    // Edge keys: 0 stave, 1 turf beam, 2 slit window, 3 door, 4 dragon post
+    const S: u8 = 0;
+    const T: u8 = 1;
+    const W: u8 = 2;
+    const D: u8 = 3;
+    const P: u8 = 4;
+    let mut tiles = Vec::new();
+    let mut add = |id: u8, l: u8, r: u8, d: u8, u: u8, ground: bool, upper: bool| {
+        tiles.push(Tile {
+            id,
+            edges: [l, r, d, u],
+            ground_only: ground,
+            upper_only: upper,
+        });
+    };
+    add(0, S, S, S, S, false, false);
+    add(1, S, S, T, S, false, false);
+    add(2, S, S, S, T, false, false);
+    add(3, T, T, S, S, false, false);
+    add(4, S, T, T, T, false, false);
+    add(5, T, S, T, T, false, false);
+    add(6, T, T, T, T, false, false);
+    add(7, P, S, T, T, false, false);
+    add(8, S, P, T, T, false, false);
+    add(9, P, P, T, T, false, false);
+    add(10, T, T, P, S, false, false);
+    add(11, T, T, S, P, false, false);
+    add(12, S, S, T, T, false, false);
+    add(13, S, T, S, T, false, false);
+    add(14, T, S, S, T, false, false);
+    add(15, S, S, S, S, false, true);
+    add(16, S, S, T, S, false, true);
+    add(17, S, T, S, S, false, true);
+    add(18, T, S, S, S, false, true);
+    add(19, W, S, S, S, false, true);
+    add(20, S, W, S, S, false, true);
+    add(21, S, S, W, S, false, true);
+    add(22, S, S, D, S, true, false);
+    add(23, S, D, D, S, true, false);
+    add(24, D, S, D, S, true, false);
+    add(25, S, S, S, D, true, false);
+    add(26, P, S, S, S, false, false);
+    add(27, S, P, S, S, false, false);
+    add(28, P, P, S, S, false, false);
+    add(29, S, S, P, P, false, false);
+    add(30, T, S, T, S, false, false);
+    add(31, S, T, S, T, false, false);
+    add(32, T, T, S, T, false, false);
+    add(33, T, S, T, T, false, false);
+    add(34, S, S, S, T, false, true);
+    add(35, S, S, T, S, false, true);
+    tiles
+}
+
+fn moorish_tiles() -> Vec<Tile> {
+    // Edge keys: 0 plaster, 1 arch, 2 lattice, 3 door, 4 terracotta band
+    const P: u8 = 0;
+    const A: u8 = 1;
+    const L: u8 = 2;
+    const D: u8 = 3;
+    const B: u8 = 4;
+    let mut tiles = Vec::new();
+    let mut add = |id: u8, l: u8, r: u8, d: u8, u: u8, ground: bool, upper: bool| {
+        tiles.push(Tile {
+            id,
+            edges: [l, r, d, u],
+            ground_only: ground,
+            upper_only: upper,
+        });
+    };
+    add(0, P, P, P, P, false, false);
+    add(1, P, P, B, P, false, false);
+    add(2, P, P, P, B, false, false);
+    add(3, B, B, P, P, false, false);
+    add(4, A, A, P, P, false, false);
+    add(5, A, P, P, P, false, false);
+    add(6, P, A, P, P, false, false);
+    add(7, A, A, B, P, false, false);
+    add(8, A, A, P, B, false, false);
+    add(9, B, B, A, A, false, false);
+    add(10, P, B, A, A, false, false);
+    add(11, B, P, A, A, false, false);
+    add(12, B, B, B, B, false, false);
+    add(13, P, P, A, P, false, false);
+    add(14, P, P, P, A, false, false);
+    add(15, P, P, P, P, false, true);
+    add(16, L, P, P, P, false, true);
+    add(17, P, L, P, P, false, true);
+    add(18, L, L, P, P, false, true);
+    add(19, P, P, L, P, false, true);
+    add(20, P, P, P, L, false, true);
+    add(21, L, P, B, P, false, true);
+    add(22, P, P, D, P, true, false);
+    add(23, P, D, D, P, true, false);
+    add(24, D, P, D, P, true, false);
+    add(25, A, A, D, P, true, false);
+    add(26, B, P, P, P, false, false);
+    add(27, P, B, P, P, false, false);
+    add(28, B, B, P, P, false, false);
+    add(29, P, P, B, B, false, false);
+    add(30, P, P, P, P, false, false);
+    add(31, P, P, B, B, false, false);
+    add(32, B, P, P, B, false, false);
+    add(33, P, B, P, B, false, false);
+    add(34, L, P, P, P, false, true);
+    add(35, P, L, B, P, false, true);
+    tiles
+}
+
+fn stilt_tiles() -> Vec<Tile> {
+    // Edge keys: 0 board, 1 post, 2 shutter, 3 door, 4 rail
+    const B: u8 = 0;
+    const P: u8 = 1;
+    const S: u8 = 2;
+    const D: u8 = 3;
+    const R: u8 = 4;
+    let mut tiles = Vec::new();
+    let mut add = |id: u8, l: u8, r: u8, d: u8, u: u8, ground: bool, upper: bool| {
+        tiles.push(Tile {
+            id,
+            edges: [l, r, d, u],
+            ground_only: ground,
+            upper_only: upper,
+        });
+    };
+    add(0, B, B, B, B, false, false);
+    add(1, B, B, P, B, false, false);
+    add(2, B, B, B, P, false, false);
+    add(3, P, P, B, B, false, false);
+    add(4, P, B, P, P, false, false);
+    add(5, B, P, P, P, false, false);
+    add(6, P, P, P, P, false, false);
+    add(7, R, B, P, P, false, false);
+    add(8, B, R, P, P, false, false);
+    add(9, R, R, P, P, false, false);
+    add(10, P, P, R, B, false, false);
+    add(11, P, P, B, R, false, false);
+    add(12, B, B, P, P, false, false);
+    add(13, B, P, B, P, false, false);
+    add(14, P, B, B, P, false, false);
+    add(15, B, B, B, B, false, true);
+    add(16, S, B, B, B, false, true);
+    add(17, B, S, B, B, false, true);
+    add(18, S, S, B, B, false, true);
+    add(19, B, B, S, B, false, true);
+    add(20, B, B, B, S, false, true);
+    add(21, B, B, P, S, false, true);
+    add(22, B, B, D, B, true, false);
+    add(23, B, D, D, B, true, false);
+    add(24, D, B, D, B, true, false);
+    add(25, P, P, D, B, true, false);
+    add(26, P, B, B, B, false, false);
+    add(27, B, P, B, B, false, false);
+    add(28, P, P, B, B, false, false);
+    add(29, B, B, P, P, false, false);
+    add(30, B, B, B, B, false, false);
+    add(31, B, B, P, P, false, false);
+    add(32, P, B, B, P, false, false);
+    add(33, B, P, B, P, false, false);
+    add(34, S, B, B, B, false, true);
+    add(35, B, S, P, B, false, true);
+    tiles
 }
 
 fn fallback_facade(width: usize, height: usize, door_x: Option<usize>) -> Vec<u8> {
@@ -303,14 +492,91 @@ pub enum WallPart {
 /// Maps a collapsed tile id to a wall part.
 #[must_use]
 pub fn wall_part(id: u8) -> WallPart {
-    match id {
-        4..=14 | 29 | 32 | 33 => WallPart::Beam,
-        15..=21 => WallPart::Window,
-        22..=25 => WallPart::Door,
-        26..=28 => WallPart::Post,
-        34 | 35 => WallPart::Shutter,
-        _ => WallPart::Plaster,
+    wall_part_for(WfcTheme::Timber, id)
+}
+
+/// Maps a collapsed tile id using a biome theme's facade rules.
+#[must_use]
+pub fn wall_part_for(theme: WfcTheme, id: u8) -> WallPart {
+    match theme {
+        WfcTheme::Timber => match id {
+            4..=14 | 29 | 32 | 33 => WallPart::Beam,
+            15..=21 => WallPart::Window,
+            22..=25 => WallPart::Door,
+            26..=28 => WallPart::Post,
+            34 | 35 => WallPart::Shutter,
+            _ => WallPart::Plaster,
+        },
+        WfcTheme::Nordic => match id {
+            4..=14 | 26..=29 => WallPart::Post,
+            15..=19 => WallPart::Window,
+            22..=25 => WallPart::Door,
+            30..=33 => WallPart::Beam,
+            34 | 35 => WallPart::Shutter,
+            _ => WallPart::Beam,
+        },
+        WfcTheme::Moorish => match id {
+            4..=8 => WallPart::Beam,
+            9..=14 => WallPart::Post,
+            15..=21 => WallPart::Window,
+            22..=25 => WallPart::Door,
+            26..=29 => WallPart::Shutter,
+            _ => WallPart::Plaster,
+        },
+        WfcTheme::Stilt => match id {
+            4..=14 | 26..=29 => WallPart::Post,
+            15..=21 => WallPart::Window,
+            22..=25 => WallPart::Door,
+            34 | 35 => WallPart::Shutter,
+            _ => WallPart::Plaster,
+        },
     }
+}
+
+/// Biome town theme. Each has its own WFC module palette and adjacency keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WfcTheme {
+    /// Temperate timber-frame (plains / forest).
+    Timber,
+    /// Snowy / taiga stave-and-log longhouses.
+    Nordic,
+    /// Desert / savanna arcade and terracotta.
+    Moorish,
+    /// Swamp / mangrove houses on stilts.
+    Stilt,
+}
+
+impl WfcTheme {
+    /// Whether this theme uses jetty overhangs.
+    #[must_use]
+    pub const fn allows_jetties(self) -> bool {
+        matches!(self, Self::Timber)
+    }
+
+    /// Whether roofs stay flat with parapets.
+    #[must_use]
+    pub const fn flat_roof(self) -> bool {
+        matches!(self, Self::Moorish)
+    }
+
+    /// Houses stand on posts over water or slope.
+    #[must_use]
+    pub const fn stilts(self) -> bool {
+        matches!(self, Self::Stilt)
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Timber => "timber-frame",
+            Self::Nordic => "nordic",
+            Self::Moorish => "moorish",
+            Self::Stilt => "stilt",
+        }
+    }
+
+    /// All four settlement themes.
+    pub const ALL: [Self; 4] = [Self::Timber, Self::Nordic, Self::Moorish, Self::Stilt];
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +592,12 @@ pub const WFC_MAX_RESTARTS: u32 = 8;
 const SOCK_IN: u8 = 1;
 const SOCK_WALL: u8 = 2;
 const SOCK_POST: u8 = 3;
+/// Nordic stave-to-stave.
+const SOCK_STAVE: u8 = 4;
+/// Moorish arch-to-arch.
+const SOCK_ARCH: u8 = 5;
+/// Stilt boardwalk post-to-rail.
+const SOCK_RAIL: u8 = 6;
 
 /// Medieval building assembled from column modules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -335,6 +607,29 @@ pub enum WfcArchetype {
     Townhouse,
     Workshop,
     Guildhall,
+    /// Taiga smokehouse with hanging racks.
+    Smokehouse,
+    /// Covered desert bazaar hall, no minaret.
+    Bazaar,
+    /// Mangrove house on posts.
+    StiltHouse,
+    /// Fish stalls on a pier.
+    FishMarket,
+}
+
+impl WfcArchetype {
+    /// Every civilian WFC building kind.
+    pub const ALL: [Self; 9] = [
+        Self::Cottage,
+        Self::Longhouse,
+        Self::Townhouse,
+        Self::Workshop,
+        Self::Guildhall,
+        Self::Smokehouse,
+        Self::Bazaar,
+        Self::StiltHouse,
+        Self::FishMarket,
+    ];
 }
 
 impl WfcArchetype {
@@ -342,9 +637,14 @@ impl WfcArchetype {
     #[must_use]
     pub const fn stories(self) -> i32 {
         match self {
-            Self::Cottage | Self::Longhouse | Self::Workshop => 1,
+            Self::Cottage
+            | Self::Longhouse
+            | Self::Workshop
+            | Self::Smokehouse
+            | Self::StiltHouse
+            | Self::FishMarket => 1,
             Self::Townhouse => 3,
-            Self::Guildhall => 2,
+            Self::Guildhall | Self::Bazaar => 2,
         }
     }
 
@@ -352,11 +652,11 @@ impl WfcArchetype {
     #[must_use]
     pub const fn wall_h(self) -> i32 {
         match self {
-            Self::Cottage => 5,
-            Self::Longhouse => 6,
+            Self::Cottage | Self::Smokehouse | Self::FishMarket => 5,
+            Self::Longhouse | Self::StiltHouse => 6,
             Self::Workshop => 8,
             Self::Townhouse => 13,
-            Self::Guildhall => 16,
+            Self::Guildhall | Self::Bazaar => 16,
         }
     }
 
@@ -369,19 +669,26 @@ impl WfcArchetype {
             Self::Townhouse => (9, 8),
             Self::Workshop => (11, 9),
             Self::Guildhall => (14, 12),
+            Self::Smokehouse => (8, 7),
+            Self::Bazaar => (16, 12),
+            Self::StiltHouse => (10, 8),
+            Self::FishMarket => (9, 7),
         }
     }
 
     /// Jetty overhangs on the eave ring.
     #[must_use]
     pub const fn jetties(self) -> bool {
-        matches!(self, Self::Townhouse | Self::Guildhall)
+        matches!(self, Self::Townhouse | Self::Guildhall | Self::Bazaar)
     }
 
     /// Dormers on eave window bays.
     #[must_use]
     pub const fn dormers(self) -> bool {
-        matches!(self, Self::Townhouse | Self::Guildhall | Self::Cottage)
+        matches!(
+            self,
+            Self::Townhouse | Self::Guildhall | Self::Cottage | Self::Bazaar
+        )
     }
 
     #[must_use]
@@ -392,6 +699,10 @@ impl WfcArchetype {
             Self::Townhouse => "townhouse",
             Self::Workshop => "workshop",
             Self::Guildhall => "guildhall",
+            Self::Smokehouse => "smokehouse",
+            Self::Bazaar => "bazaar",
+            Self::StiltHouse => "stilt house",
+            Self::FishMarket => "fish market",
         }
     }
 }
@@ -411,6 +722,10 @@ pub enum ModuleRole {
     WorkshopDoor,
     GuildWindow,
     PlinthBay,
+    WallArch,
+    WallLattice,
+    WallStave,
+    StiltPost,
     Interior,
     Bed,
     Table,
@@ -425,7 +740,11 @@ impl ModuleRole {
     pub const fn is_window(self) -> bool {
         matches!(
             self,
-            Self::WallWindow | Self::WallShutter | Self::GuildWindow | Self::WallJetty
+            Self::WallWindow
+                | Self::WallShutter
+                | Self::GuildWindow
+                | Self::WallJetty
+                | Self::WallLattice
         )
     }
 
@@ -436,12 +755,15 @@ impl ModuleRole {
 
     #[must_use]
     pub const fn is_post(self) -> bool {
-        matches!(self, Self::Corner | Self::GableEnd)
+        matches!(self, Self::Corner | Self::GableEnd | Self::StiltPost)
     }
 
     #[must_use]
     pub const fn is_beam(self) -> bool {
-        matches!(self, Self::WallBeam | Self::WallJetty | Self::PlinthBay)
+        matches!(
+            self,
+            Self::WallBeam | Self::WallJetty | Self::PlinthBay | Self::WallStave | Self::WallArch
+        )
     }
 
     #[must_use]
@@ -512,18 +834,39 @@ pub struct BuildingSpec {
     pub pitch: u8,
     pub stories: u8,
     pub height_budget: u8,
+    pub theme: WfcTheme,
 }
 
 impl BuildingSpec {
     /// Spec for an archetype that must fit in `rect`.
     #[must_use]
     pub fn for_rect(archetype: WfcArchetype, rect: Rect, facing: Dir, pitch: u8) -> Self {
+        Self::for_theme(archetype, rect, facing, pitch, WfcTheme::Timber)
+    }
+
+    /// Spec for an archetype using a biome WFC module set.
+    #[must_use]
+    pub fn for_theme(
+        archetype: WfcArchetype,
+        rect: Rect,
+        facing: Dir,
+        pitch: u8,
+        theme: WfcTheme,
+    ) -> Self {
         let width = rect.width().max(5) as usize;
         let depth = rect.depth().max(5) as usize;
         let stories = archetype.stories().clamp(1, 3) as u8;
-        let pitch = pitch.clamp(1, 2);
+        let pitch = if theme.flat_roof() {
+            1
+        } else {
+            pitch.clamp(1, 2)
+        };
         let half = width.max(depth) / 2 + 1;
-        let roof_rise = half.saturating_mul(pitch as usize);
+        let roof_rise = if theme.flat_roof() {
+            2
+        } else {
+            half.saturating_mul(pitch as usize)
+        };
         let wall = archetype.wall_h().max(0) as usize;
         let mut height_budget = (wall + roof_rise).min(28) as u8;
         let mut pitch = pitch;
@@ -541,6 +884,7 @@ impl BuildingSpec {
             pitch,
             stories,
             height_budget,
+            theme,
         }
     }
 }
@@ -554,6 +898,7 @@ pub struct WfcCollapse {
     pub stories: u8,
     pub pitch: u8,
     pub facing: Dir,
+    pub theme: WfcTheme,
     pub cells: Vec<u8>,
     pub roofs: Vec<RoofPiece>,
     pub iterations: u32,
@@ -567,7 +912,7 @@ impl WfcCollapse {
         let w = self.width as usize;
         let i = lz.checked_mul(w)?.checked_add(lx)?;
         let id = *self.cells.get(i)?;
-        library().get(id as usize)
+        library_for(self.theme).get(id as usize)
     }
 
     #[must_use]
@@ -590,7 +935,7 @@ impl WfcCollapse {
     pub fn door_local(&self) -> Option<(usize, usize)> {
         let w = self.width as usize;
         for (i, id) in self.cells.iter().enumerate() {
-            if library()
+            if library_for(self.theme)
                 .get(*id as usize)
                 .is_some_and(|m| m.role.is_door())
             {
@@ -604,22 +949,54 @@ impl WfcCollapse {
 /// The medieval column-module library (wall bays, roofs live as [`RoofPiece`]).
 #[must_use]
 pub fn building_modules() -> &'static [Module] {
-    library()
+    library_for(WfcTheme::Timber)
 }
 
-fn library() -> &'static [Module] {
-    static LIB: OnceLock<Vec<Module>> = OnceLock::new();
-    LIB.get_or_init(build_library)
+/// Module palette for a biome theme. Adjacency sockets differ per theme.
+#[must_use]
+pub fn building_modules_themed(theme: WfcTheme) -> &'static [Module] {
+    library_for(theme)
 }
 
-fn build_library() -> Vec<Module> {
+fn library_for(theme: WfcTheme) -> &'static [Module] {
+    match theme {
+        WfcTheme::Timber => {
+            static LIB: OnceLock<Vec<Module>> = OnceLock::new();
+            LIB.get_or_init(|| build_library_theme(WfcTheme::Timber))
+        }
+        WfcTheme::Nordic => {
+            static LIB: OnceLock<Vec<Module>> = OnceLock::new();
+            LIB.get_or_init(|| build_library_theme(WfcTheme::Nordic))
+        }
+        WfcTheme::Moorish => {
+            static LIB: OnceLock<Vec<Module>> = OnceLock::new();
+            LIB.get_or_init(|| build_library_theme(WfcTheme::Moorish))
+        }
+        WfcTheme::Stilt => {
+            static LIB: OnceLock<Vec<Module>> = OnceLock::new();
+            LIB.get_or_init(|| build_library_theme(WfcTheme::Stilt))
+        }
+    }
+}
+
+fn along_sock(theme: WfcTheme) -> u8 {
+    match theme {
+        WfcTheme::Timber => SOCK_WALL,
+        WfcTheme::Nordic => SOCK_STAVE,
+        WfcTheme::Moorish => SOCK_ARCH,
+        WfcTheme::Stilt => SOCK_RAIL,
+    }
+}
+
+fn build_library_theme(theme: WfcTheme) -> Vec<Module> {
+    let along = along_sock(theme);
     let mut tiles = Vec::new();
-    // Corner post: outers north+west are posts, inners are wall (along the facade).
+    // Corner post: outers north+west are posts, inners follow the theme wall key.
     push_rotated(
         &mut tiles,
         0,
         ModuleRole::Corner,
-        [SOCK_POST, SOCK_WALL, SOCK_WALL, SOCK_POST],
+        [SOCK_POST, along, along, SOCK_POST],
         None,
         4,
     );
@@ -627,7 +1004,7 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         1,
         ModuleRole::WallPlaster,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -635,7 +1012,7 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         2,
         ModuleRole::WallBeam,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -643,7 +1020,7 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         3,
         ModuleRole::WallWindow,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -651,7 +1028,7 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         4,
         ModuleRole::WallShutter,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -659,23 +1036,25 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         5,
         ModuleRole::WallDoor,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
-    push_rotated(
-        &mut tiles,
-        6,
-        ModuleRole::WallJetty,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
-        Some(Dir::North),
-        4,
-    );
+    if theme.allows_jetties() {
+        push_rotated(
+            &mut tiles,
+            6,
+            ModuleRole::WallJetty,
+            [along, along, SOCK_IN, along],
+            Some(Dir::North),
+            4,
+        );
+    }
     push_rotated(
         &mut tiles,
         7,
         ModuleRole::GableEnd,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -683,7 +1062,7 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         8,
         ModuleRole::Chimney,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -691,7 +1070,7 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         9,
         ModuleRole::WorkshopDoor,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -699,7 +1078,7 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         10,
         ModuleRole::GuildWindow,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
@@ -707,10 +1086,51 @@ fn build_library() -> Vec<Module> {
         &mut tiles,
         11,
         ModuleRole::PlinthBay,
-        [SOCK_WALL, SOCK_WALL, SOCK_IN, SOCK_WALL],
+        [along, along, SOCK_IN, along],
         Some(Dir::North),
         4,
     );
+    match theme {
+        WfcTheme::Nordic => {
+            push_rotated(
+                &mut tiles,
+                19,
+                ModuleRole::WallStave,
+                [along, along, SOCK_IN, along],
+                Some(Dir::North),
+                4,
+            );
+        }
+        WfcTheme::Moorish => {
+            push_rotated(
+                &mut tiles,
+                19,
+                ModuleRole::WallArch,
+                [along, along, SOCK_IN, along],
+                Some(Dir::North),
+                4,
+            );
+            push_rotated(
+                &mut tiles,
+                20,
+                ModuleRole::WallLattice,
+                [along, along, SOCK_IN, along],
+                Some(Dir::North),
+                4,
+            );
+        }
+        WfcTheme::Stilt => {
+            push_rotated(
+                &mut tiles,
+                19,
+                ModuleRole::StiltPost,
+                [along, along, SOCK_IN, along],
+                Some(Dir::North),
+                4,
+            );
+        }
+        WfcTheme::Timber => {}
+    }
     push_one(
         &mut tiles,
         12,
@@ -993,9 +1413,15 @@ fn interior_pins(spec: &BuildingSpec) -> [(usize, usize, ModuleRole); 5] {
 fn classify(spec: &BuildingSpec, x: usize, z: usize) -> CellFilter {
     let w = spec.width;
     let d = spec.depth;
-    let workshop = spec.archetype == WfcArchetype::Workshop;
-    let guild = spec.archetype == WfcArchetype::Guildhall;
-    let jetty_ok = spec.archetype.jetties() && spec.stories >= 2;
+    let workshop = matches!(
+        spec.archetype,
+        WfcArchetype::Workshop | WfcArchetype::Smokehouse | WfcArchetype::FishMarket
+    );
+    let guild = matches!(
+        spec.archetype,
+        WfcArchetype::Guildhall | WfcArchetype::Bazaar
+    );
+    let jetty_ok = spec.theme.allows_jetties() && spec.archetype.jetties() && spec.stories >= 2;
     if let Some(corner) = corner_index(x, z, w, d) {
         return CellFilter {
             corner: Some(corner),
@@ -1093,11 +1519,18 @@ fn module_allowed(module: &Module, filter: &CellFilter) -> bool {
     if module.role == ModuleRole::PlinthBay && !filter.workshop && !filter.guild {
         return false;
     }
+    if module.role == ModuleRole::WallArch
+        || module.role == ModuleRole::WallLattice
+        || module.role == ModuleRole::WallStave
+        || module.role == ModuleRole::StiltPost
+    {
+        return filter.outward.is_some();
+    }
     true
 }
 
 fn init_wave(spec: &BuildingSpec) -> Option<Vec<u64>> {
-    let lib = library();
+    let lib = library_for(spec.theme);
     let n = spec.width * spec.depth;
     let mut wave = vec![0u64; n];
     for z in 0..spec.depth {
@@ -1135,6 +1568,7 @@ pub fn collapse_building(rng: &mut TownRng, spec: BuildingSpec) -> WfcCollapse {
                 stories: spec.stories,
                 pitch: spec.pitch,
                 facing: spec.facing,
+                theme: spec.theme,
                 cells,
                 roofs,
                 iterations: used,
@@ -1155,6 +1589,7 @@ pub fn collapse_building(rng: &mut TownRng, spec: BuildingSpec) -> WfcCollapse {
         stories: spec.stories,
         pitch: spec.pitch,
         facing: spec.facing,
+        theme: spec.theme,
         cells,
         roofs,
         iterations,
@@ -1168,7 +1603,7 @@ fn try_collapse_building(
     spec: &BuildingSpec,
     iterations: &mut u32,
 ) -> Option<(Vec<u8>, u32)> {
-    let lib = library();
+    let lib = library_for(spec.theme);
     let width = spec.width;
     let depth = spec.depth;
     let n = width * depth;
@@ -1311,7 +1746,7 @@ fn propagate_building(
 }
 
 fn fallback_building(spec: &BuildingSpec) -> Vec<u8> {
-    let lib = library();
+    let lib = library_for(spec.theme);
     let n = spec.width * spec.depth;
     let mut grid = vec![0u8; n];
     for z in 0..spec.depth {
@@ -1339,7 +1774,9 @@ fn assign_roofs(rng: &mut TownRng, spec: &BuildingSpec, cells: &[u8]) -> Vec<Roo
             let edge = x == 0 || z == 0 || x + 1 == w || z + 1 == d;
             let gable = is_gable_end_cell(spec, x, z) && edge;
             let on_ridge = if along_x { z == ridge } else { x == ridge };
-            let role = library().get(cells[z * w + x] as usize).map(|m| m.role);
+            let role = library_for(spec.theme)
+                .get(cells[z * w + x] as usize)
+                .map(|m| m.role);
             let piece = if role == Some(ModuleRole::Chimney) || (x, z) == chimney {
                 RoofPiece::Chimney
             } else if gable {
@@ -1354,7 +1791,7 @@ fn assign_roofs(rng: &mut TownRng, spec: &BuildingSpec, cells: &[u8]) -> Vec<Roo
             roofs.push(piece);
         }
     }
-    if spec.archetype.dormers() {
+    if spec.archetype.dormers() && !spec.theme.flat_roof() {
         for z in 0..d {
             for x in 0..w {
                 let i = z * w + x;
@@ -1364,7 +1801,7 @@ fn assign_roofs(rng: &mut TownRng, spec: &BuildingSpec, cells: &[u8]) -> Vec<Roo
                 if is_gable_end_cell(spec, x, z) {
                     continue;
                 }
-                let window = library()
+                let window = library_for(spec.theme)
                     .get(cells[i] as usize)
                     .is_some_and(|m| m.role.is_window());
                 if window && rng.chance(1, 2) {
@@ -1385,7 +1822,7 @@ pub fn mix_wfc(seed: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buildings::{BuildingKind, Lot};
+    use crate::buildings::{BuildingKind, Lot, with_lot_theme};
     use crate::cells::CellKind;
     use crate::geom::Rect;
     use crate::height::HeightGrid;
@@ -1444,14 +1881,33 @@ mod tests {
     }
 
     #[test]
+    fn themed_libraries_use_distinct_sockets() {
+        let timber = library_for(WfcTheme::Timber);
+        let nordic = library_for(WfcTheme::Nordic);
+        let moorish = library_for(WfcTheme::Moorish);
+        let stilt = library_for(WfcTheme::Stilt);
+        for lib in [timber, nordic, moorish, stilt] {
+            assert!(lib.len() >= 36, "theme library too small {}", lib.len());
+            assert!(
+                lib.len() <= 64,
+                "theme library exceeds bitmask {}",
+                lib.len()
+            );
+        }
+        assert!(timber.iter().any(|m| m.role == ModuleRole::WallJetty));
+        assert!(nordic.iter().any(|m| m.role == ModuleRole::WallStave));
+        assert!(moorish.iter().any(|m| m.role == ModuleRole::WallArch));
+        assert!(moorish.iter().any(|m| m.role == ModuleRole::WallLattice));
+        assert!(stilt.iter().any(|m| m.role == ModuleRole::StiltPost));
+        assert!(!nordic.iter().any(|m| m.role == ModuleRole::WallJetty));
+        assert!(!moorish.iter().any(|m| m.role == ModuleRole::WallJetty));
+        assert_ne!(along_sock(WfcTheme::Timber), along_sock(WfcTheme::Nordic));
+        assert_ne!(along_sock(WfcTheme::Moorish), along_sock(WfcTheme::Stilt));
+    }
+
+    #[test]
     fn same_seed_same_grid() {
-        for arch in [
-            WfcArchetype::Cottage,
-            WfcArchetype::Longhouse,
-            WfcArchetype::Townhouse,
-            WfcArchetype::Workshop,
-            WfcArchetype::Guildhall,
-        ] {
+        for arch in WfcArchetype::ALL {
             let a = collapse(arch, 20_261_025);
             let b = collapse(arch, 20_261_025);
             assert_eq!(a.cells, b.cells, "{arch:?} cells");
@@ -1466,14 +1922,8 @@ mod tests {
         let mut worst = 0u32;
         let mut worst_us = 0u128;
         let mut times = Vec::new();
-        for arch in [
-            WfcArchetype::Cottage,
-            WfcArchetype::Longhouse,
-            WfcArchetype::Townhouse,
-            WfcArchetype::Workshop,
-            WfcArchetype::Guildhall,
-        ] {
-            for seed in 0..24u64 {
+        for arch in WfcArchetype::ALL {
+            for seed in 0..16u64 {
                 let start = Instant::now();
                 let built = collapse(arch, seed.wrapping_mul(17) + 3);
                 let us = start.elapsed().as_micros();
@@ -1513,8 +1963,14 @@ mod tests {
             WfcArchetype::Townhouse => BuildingKind::Townhouse,
             WfcArchetype::Workshop => BuildingKind::Blacksmith,
             WfcArchetype::Guildhall => BuildingKind::TownHall,
+            WfcArchetype::Smokehouse => BuildingKind::Smokehouse,
+            WfcArchetype::Bazaar => BuildingKind::Bazaar,
+            WfcArchetype::StiltHouse => BuildingKind::StiltHouse,
+            WfcArchetype::FishMarket => BuildingKind::FishMarket,
         };
-        let lot = Lot::wfc_new(1, kind, rect, Dir::South, seed, arch);
+        let lot = with_lot_theme(palette.wfc_theme(), || {
+            Lot::wfc_new(1, kind, rect, Dir::South, seed, arch)
+        });
         let pal = Palette::new(palette);
         let volume = stamp_wfc_preview(&lot, &pal, height_slope);
         let floor = preview_floor(&lot);
@@ -1632,7 +2088,10 @@ mod tests {
                     continue;
                 };
                 let id = Block::from_state_id(state.id).id;
-                if id == Block::OAK_DOOR.id || id == Block::SPRUCE_DOOR.id {
+                if id == Block::OAK_DOOR.id
+                    || id == Block::SPRUCE_DOOR.id
+                    || id == Block::MANGROVE_DOOR.id
+                {
                     return true;
                 }
             }
@@ -1663,6 +2122,8 @@ mod tests {
                         || id == Block::OAK_SLAB.id
                         || id == Block::SPRUCE_SLAB.id
                         || id == Block::SANDSTONE_SLAB.id
+                        || id == Block::SMOOTH_SANDSTONE_SLAB.id
+                        || id == Block::MANGROVE_SLAB.id
                     {
                         table = true;
                     }
@@ -1700,6 +2161,12 @@ mod tests {
             || id == Block::SANDSTONE.id
             || id == Block::CUT_SANDSTONE.id
             || id == Block::SMOOTH_SANDSTONE.id
+            || id == Block::MANGROVE_STAIRS.id
+            || id == Block::MANGROVE_SLAB.id
+            || id == Block::MANGROVE_PLANKS.id
+            || id == Block::MUD_BRICKS.id
+            || id == Block::MUD_BRICK_STAIRS.id
+            || id == Block::PACKED_MUD.id
     }
 
     fn is_roof_deco(id: pumpkin_data::BlockId) -> bool {
@@ -1714,6 +2181,7 @@ mod tests {
             || id == Block::STONE_BRICK_WALL.id
             || id == Block::COBBLESTONE_WALL.id
             || id == Block::BRICK_WALL.id
+            || id == Block::MUD_BRICK_WALL.id
     }
 
     fn roof_meets_walls(lot: &Lot, volume: &VolumeSink, floor: i32) -> Result<(), String> {
@@ -1831,33 +2299,42 @@ mod tests {
 
     #[test]
     fn every_archetype_is_enclosed_furnished_and_grounded() {
-        let arches = [
-            WfcArchetype::Cottage,
-            WfcArchetype::Longhouse,
-            WfcArchetype::Townhouse,
-            WfcArchetype::Workshop,
-            WfcArchetype::Guildhall,
+        let cases = [
+            (WfcArchetype::Cottage, PaletteKind::Oak),
+            (WfcArchetype::Longhouse, PaletteKind::Oak),
+            (WfcArchetype::Townhouse, PaletteKind::Oak),
+            (WfcArchetype::Workshop, PaletteKind::Oak),
+            (WfcArchetype::Guildhall, PaletteKind::Oak),
+            (WfcArchetype::Longhouse, PaletteKind::Spruce),
+            (WfcArchetype::Smokehouse, PaletteKind::Spruce),
+            (WfcArchetype::Bazaar, PaletteKind::Sandstone),
+            (WfcArchetype::Townhouse, PaletteKind::Sandstone),
+            (WfcArchetype::StiltHouse, PaletteKind::Mangrove),
+            (WfcArchetype::FishMarket, PaletteKind::Mangrove),
         ];
-        for arch in arches {
-            for seed in 0..12u64 {
-                let (lot, volume, floor) = stamp_arch(arch, seed, PaletteKind::Oak);
+        for (arch, palette) in cases {
+            for seed in 0..8u64 {
+                let (lot, volume, floor) = stamp_arch(arch, seed, palette);
                 enclosed(&lot, &volume, floor)
-                    .unwrap_or_else(|e| panic!("{arch:?} seed {seed}: {e}"));
+                    .unwrap_or_else(|e| panic!("{arch:?} {palette:?} seed {seed}: {e}"));
                 assert!(
                     has_door(&lot, &volume, floor),
-                    "{arch:?} seed {seed} missing door"
+                    "{arch:?} {palette:?} seed {seed} missing door"
                 );
                 let (bed, table, light, storage) = furniture(&lot, &volume, floor);
-                assert!(bed, "{arch:?} seed {seed} missing bed");
-                assert!(table, "{arch:?} seed {seed} missing table");
-                assert!(light, "{arch:?} seed {seed} missing light");
-                assert!(storage, "{arch:?} seed {seed} missing storage");
+                assert!(bed, "{arch:?} {palette:?} seed {seed} missing bed");
+                assert!(table, "{arch:?} {palette:?} seed {seed} missing table");
+                assert!(light, "{arch:?} {palette:?} seed {seed} missing light");
+                assert!(storage, "{arch:?} {palette:?} seed {seed} missing storage");
                 let float = floating(&lot, &volume);
-                assert_eq!(float, 0, "{arch:?} seed {seed} floating blocks {float}");
+                assert_eq!(
+                    float, 0,
+                    "{arch:?} {palette:?} seed {seed} floating blocks {float}"
+                );
                 roof_meets_walls(&lot, &volume, floor)
-                    .unwrap_or_else(|e| panic!("{arch:?} seed {seed}: {e}"));
+                    .unwrap_or_else(|e| panic!("{arch:?} {palette:?} seed {seed}: {e}"));
                 house_stays_in_lot(&lot, &volume)
-                    .unwrap_or_else(|e| panic!("{arch:?} seed {seed}: {e}"));
+                    .unwrap_or_else(|e| panic!("{arch:?} {palette:?} seed {seed}: {e}"));
                 let collapse = lot.wfc.as_ref().expect("wfc");
                 assert_eq!(
                     collapse.cells.len(),
@@ -1975,6 +2452,8 @@ mod tests {
             (11, 1, 0, PaletteKind::Oak),
             (19, 0, 1, PaletteKind::Spruce),
             (314_159, 1, 1, PaletteKind::Sandstone),
+            (23, 0, 0, PaletteKind::Mangrove),
+            (29, 1, 0, PaletteKind::Mangrove),
         ];
         for (seed, cell_x, cell_z, palette) in cases {
             let origin = town_in_cell(seed, cell_x, cell_z);
@@ -2053,13 +2532,85 @@ mod tests {
             PaletteKind::Oak,
             PaletteKind::Spruce,
             PaletteKind::Sandstone,
+            PaletteKind::Mangrove,
         ] {
-            let (lot, volume, floor) = stamp_arch(WfcArchetype::Townhouse, 101, palette);
+            let arch = match palette {
+                PaletteKind::Oak => WfcArchetype::Townhouse,
+                PaletteKind::Spruce => WfcArchetype::Longhouse,
+                PaletteKind::Sandstone => WfcArchetype::Bazaar,
+                PaletteKind::Mangrove => WfcArchetype::StiltHouse,
+            };
+            let (lot, volume, floor) = stamp_arch(arch, 101, palette);
             enclosed(&lot, &volume, floor).unwrap_or_else(|e| panic!("{palette:?}: {e}"));
             roof_meets_walls(&lot, &volume, floor).unwrap_or_else(|e| panic!("{palette:?}: {e}"));
             house_stays_in_lot(&lot, &volume).unwrap_or_else(|e| panic!("{palette:?}: {e}"));
             assert!(has_door(&lot, &volume, floor), "{palette:?} door");
         }
+    }
+
+    #[test]
+    fn swamp_boardwalks_connect_to_roads() {
+        let origin = town_in_cell(23, 1, 0);
+        let grid = HeightGrid::synthetic_marsh(
+            origin.x - 360,
+            origin.z - 360,
+            origin.x + 360,
+            origin.z + 360,
+            8,
+            66,
+            58,
+        );
+        let plan = build_plan(23, origin, grid, PaletteKind::Mangrove);
+        let mut boardwalks = 0usize;
+        for z in plan.town.min_z - 16..=plan.town.max_z + 16 {
+            for x in plan.town.min_x - 16..=plan.town.max_x + 16 {
+                if plan.occ.kind(x, z) == CellKind::Boardwalk {
+                    boardwalks += 1;
+                }
+            }
+        }
+        assert!(
+            boardwalks >= 8,
+            "expected swamp boardwalks, got {boardwalks}"
+        );
+        let report = crate::roads::check_plan_roads(&plan);
+        assert!(
+            report.ok(),
+            "swamp boardwalk walk-test: {}",
+            report.render()
+        );
+        let mut connected = 0;
+        for z in plan.town.min_z - 8..=plan.town.max_z + 8 {
+            for x in plan.town.min_x - 8..=plan.town.max_x + 8 {
+                if plan.occ.kind(x, z) != CellKind::Boardwalk {
+                    continue;
+                }
+                if Dir::ALL
+                    .iter()
+                    .any(|dir| plan.occ.kind(x + dir.dx(), z + dir.dz()).is_road_surface())
+                {
+                    connected += 1;
+                }
+            }
+        }
+        assert!(
+            connected >= 1,
+            "boardwalks must meet the road network (touching {connected})"
+        );
+        let stilt_lots = plan
+            .lots
+            .iter()
+            .filter(|lot| {
+                matches!(
+                    lot.kind,
+                    BuildingKind::StiltHouse | BuildingKind::FishMarket
+                )
+            })
+            .count();
+        assert!(
+            stilt_lots >= 1,
+            "mangrove town should place stilt houses, got {stilt_lots}"
+        );
     }
 
     #[test]
@@ -2080,6 +2631,51 @@ mod tests {
         for dir in crate::render::round41_artifact_dirs() {
             crate::render::write_round41_renders(&plan, &volume, &dir, "round41")
                 .expect("round41 renders");
+        }
+    }
+
+    #[test]
+    fn round42_writes_biome_theme_artifacts() {
+        let cases = [
+            (20_261_025u64, PaletteKind::Oak),
+            (7, PaletteKind::Spruce),
+            (314_159, PaletteKind::Sandstone),
+            (23, PaletteKind::Mangrove),
+        ];
+        for (seed, palette) in cases {
+            let cell_x = i32::from(palette == PaletteKind::Mangrove);
+            let origin = town_in_cell(seed, cell_x, 0);
+            let grid = if palette == PaletteKind::Mangrove {
+                HeightGrid::synthetic_marsh(
+                    origin.x - 360,
+                    origin.z - 360,
+                    origin.x + 360,
+                    origin.z + 360,
+                    8,
+                    66,
+                    58,
+                )
+            } else {
+                HeightGrid::synthetic_slope(
+                    origin.x - 360,
+                    origin.z - 360,
+                    origin.x + 360,
+                    origin.z + 360,
+                    8,
+                    80,
+                    18,
+                    6,
+                )
+            };
+            let plan = build_plan(seed, origin, grid, palette);
+            let volume = crate::stamp::fill_volume(&plan);
+            for dir in crate::render::round41_artifact_dirs() {
+                crate::render::write_round42_renders(&plan, &volume, &dir, "round42")
+                    .expect("round42 theme renders");
+            }
+        }
+        for dir in crate::render::round41_artifact_dirs() {
+            crate::render::write_round42_theme_extras(&dir, "round42").expect("round42 extras");
         }
     }
 }

@@ -39,7 +39,7 @@ const HINTERLAND_PAD: i32 = 160;
 
 /// Disk snapshot format. Bump when plan or scene layout changes so files
 /// written by older code are not reused.
-pub const PLAN_CACHE_VERSION: u32 = 39;
+pub const PLAN_CACHE_VERSION: u32 = 41;
 
 #[derive(Serialize, Deserialize)]
 struct PlanCacheFile {
@@ -522,6 +522,7 @@ impl TownPlan {
                 PaletteKind::Oak => 1,
                 PaletteKind::Spruce => 2,
                 PaletteKind::Sandstone => 3,
+                PaletteKind::Mangrove => 4,
             },
         );
         mix_i32(&mut hash, self.origin.cell_x);
@@ -625,6 +626,17 @@ pub fn plan_at(seed: u64, block_x: i32, block_z: i32) -> Option<Arc<TownPlan>> {
 /// Builds a plan from an already-sampled height grid (tests / pregen).
 #[must_use]
 pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: PaletteKind) -> TownPlan {
+    crate::buildings::with_lot_theme(palette.wfc_theme(), || {
+        build_plan_inner(seed, origin, grid, palette)
+    })
+}
+
+fn build_plan_inner(
+    seed: u64,
+    origin: TownPos,
+    grid: HeightGrid,
+    palette: PaletteKind,
+) -> TownPlan {
     let mut rng = TownRng::salted(seed, origin.cell_x as u64, origin.cell_z as u64);
     let capital = origin.cell_x == 0 && origin.cell_z == 0;
     let castle_rect = site_castle(&grid, origin.x, origin.z, &mut rng, CASTLE_SIZE);
@@ -890,6 +902,7 @@ pub fn build_plan(seed: u64, origin: TownPos, grid: HeightGrid, palette: Palette
     );
     smooth_road_stairs(&mut occ, &grid);
     break_steep_road_steps(&mut occ, &grid);
+    paint_boardwalks(&mut occ, &grid, &lots, town_rect, palette);
     crate::scenes::paint_tree_keepout(&mut occ, &grid, &lots, market, town_rect);
     // Courtyard scenes and tree keepout run after `paint_castle`, so re-site
     // the plinth on leftover inner-bailey court, never on a keep spire.
@@ -1297,6 +1310,44 @@ fn paint_civic_square(
         );
     }
     paint_market_frontage(occ, grid, lots, seed, market, town, palette);
+    if palette.is_desert() {
+        let bazaar = Rect::new(
+            market.max_x + 3,
+            market.min_z + 2,
+            market.max_x + 16,
+            market.min_z + 13,
+        );
+        evict_lots(occ, lots, bazaar);
+        let _ = civic_lot(
+            occ,
+            grid,
+            lots,
+            seed,
+            BuildingKind::Bazaar,
+            bazaar,
+            Dir::West,
+            town,
+        );
+    }
+    if palette.is_nordic() {
+        let smoke = Rect::new(
+            market.min_x - 10,
+            market.min_z + 2,
+            market.min_x - 3,
+            market.min_z + 8,
+        );
+        evict_lots(occ, lots, smoke);
+        let _ = civic_lot(
+            occ,
+            grid,
+            lots,
+            seed,
+            BuildingKind::Smokehouse,
+            smoke,
+            Dir::East,
+            town,
+        );
+    }
     let mut stalls = 0;
     let mut z = market.min_z + 1;
     while z + 3 <= market.max_z && stalls < 18 {
@@ -1366,6 +1417,10 @@ fn paint_market_frontage(
 ) {
     let house = if palette == PaletteKind::Sandstone {
         BuildingKind::Townhouse
+    } else if palette.is_stilt() {
+        BuildingKind::StiltHouse
+    } else if palette.is_nordic() {
+        BuildingKind::Longhouse
     } else {
         BuildingKind::Timber
     };
@@ -3396,7 +3451,11 @@ fn place_lots_in(
             if !occ.is_free(rect.inflate(1)) || !town.contains(rect.max_x, rect.max_z) {
                 continue;
             }
-            if !grid.rect_is_dry(rect) {
+            if palette.is_stilt() {
+                if !grid.rect_is_stiltable(rect) {
+                    continue;
+                }
+            } else if !grid.rect_is_dry(rect) {
                 continue;
             }
             if rect_hits_keep_court(occ, rect) {
@@ -3451,6 +3510,14 @@ fn paint_street_infill(
             BuildingKind::Cottage,
             BuildingKind::Timber,
             BuildingKind::Townhouse,
+            BuildingKind::Blacksmith,
+            BuildingKind::Tavern,
+            BuildingKind::Cottage,
+        ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::StiltHouse,
+            BuildingKind::StiltHouse,
+            BuildingKind::FishMarket,
             BuildingKind::Blacksmith,
             BuildingKind::Tavern,
             BuildingKind::Cottage,
@@ -3537,7 +3604,7 @@ fn lot_kinds(palette: PaletteKind) -> &'static [BuildingKind] {
             BuildingKind::Townhouse,
             BuildingKind::Longhouse,
             BuildingKind::Cottage,
-            BuildingKind::Cottage,
+            BuildingKind::Smokehouse,
             BuildingKind::Timber,
             BuildingKind::Barn,
             BuildingKind::Stall,
@@ -3550,7 +3617,7 @@ fn lot_kinds(palette: PaletteKind) -> &'static [BuildingKind] {
             BuildingKind::Blacksmith,
             BuildingKind::Townhouse,
             BuildingKind::Townhouse,
-            BuildingKind::Townhouse,
+            BuildingKind::Bazaar,
             BuildingKind::Cottage,
             BuildingKind::Cottage,
             BuildingKind::Cottage,
@@ -3560,6 +3627,212 @@ fn lot_kinds(palette: PaletteKind) -> &'static [BuildingKind] {
             BuildingKind::Stall,
             BuildingKind::Stall,
         ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::Church,
+            BuildingKind::Tavern,
+            BuildingKind::Blacksmith,
+            BuildingKind::StiltHouse,
+            BuildingKind::StiltHouse,
+            BuildingKind::FishMarket,
+            BuildingKind::Cottage,
+            BuildingKind::StiltHouse,
+            BuildingKind::Cottage,
+            BuildingKind::FishMarket,
+            BuildingKind::Barn,
+            BuildingKind::Stall,
+            BuildingKind::Stall,
+            BuildingKind::Stall,
+        ],
+    }
+}
+
+fn boardwalk_plankable(kind: CellKind) -> bool {
+    matches!(
+        kind,
+        CellKind::Empty
+            | CellKind::Green
+            | CellKind::Harbor
+            | CellKind::Dock
+            | CellKind::Eave
+            | CellKind::Plaza
+            | CellKind::Boardwalk
+    )
+}
+
+fn paint_boardwalk_run(occ: &mut Occupancy, x: i32, z: i32, along: Dir) {
+    let side = match along {
+        Dir::North | Dir::South => Dir::East,
+        Dir::East | Dir::West => Dir::South,
+    };
+    occ.set(x, z, CellKind::Boardwalk, true);
+    for dir in [side, side.opposite()] {
+        let nx = x + dir.dx();
+        let nz = z + dir.dz();
+        if boardwalk_plankable(occ.kind(nx, nz)) {
+            occ.set(nx, nz, CellKind::Boardwalk, true);
+        }
+    }
+}
+
+fn connect_lot_boardwalk(occ: &mut Occupancy, lot: &Lot) {
+    let (dx, dz) = (lot.facing.dx(), lot.facing.dz());
+    let (sx, sz) = match lot.facing {
+        Dir::North => (lot.rect.center().0, lot.rect.min_z),
+        Dir::South => (lot.rect.center().0, lot.rect.max_z),
+        Dir::West => (lot.rect.min_x, lot.rect.center().1),
+        Dir::East => (lot.rect.max_x, lot.rect.center().1),
+    };
+    let start = (sx + dx, sz + dz);
+    if occ.kind(start.0, start.1).is_road_surface() {
+        return;
+    }
+    let mut q = VecDeque::from([start]);
+    let mut prev: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+    prev.insert(start, start);
+    let mut found = None;
+    while let Some((x, z)) = q.pop_front() {
+        if prev.len() > 400 {
+            break;
+        }
+        let kind = occ.kind(x, z);
+        if kind.is_road_surface() && kind != CellKind::Boardwalk {
+            found = Some((x, z));
+            break;
+        }
+        if !boardwalk_plankable(kind) && (x, z) != start {
+            continue;
+        }
+        for dir in Dir::ALL {
+            let n = (x + dir.dx(), z + dir.dz());
+            if prev.contains_key(&n) || !occ.bounds.contains(n.0, n.1) {
+                continue;
+            }
+            let nk = occ.kind(n.0, n.1);
+            if nk.is_road_surface() && nk != CellKind::Boardwalk {
+                prev.insert(n, (x, z));
+                found = Some(n);
+                break;
+            }
+            if boardwalk_plankable(nk) {
+                prev.insert(n, (x, z));
+                q.push_back(n);
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some(mut cur) = found else {
+        return;
+    };
+    for _ in 0..512 {
+        if cur == start {
+            break;
+        }
+        let (x, z) = cur;
+        if !occ.kind(x, z).is_road_surface() || occ.kind(x, z) == CellKind::Boardwalk {
+            let along = Dir::ALL
+                .into_iter()
+                .find(|dir| prev.get(&cur) == Some(&(x - dir.dx(), z - dir.dz())))
+                .unwrap_or(lot.facing);
+            paint_boardwalk_run(occ, x, z, along);
+        }
+        let Some(&p) = prev.get(&cur) else {
+            break;
+        };
+        if p == cur {
+            break;
+        }
+        cur = p;
+    }
+    if boardwalk_plankable(occ.kind(start.0, start.1)) {
+        paint_boardwalk_run(occ, start.0, start.1, lot.facing);
+    }
+}
+
+fn paint_boardwalks(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    lots: &[Lot],
+    town: Rect,
+    palette: PaletteKind,
+) {
+    if !palette.is_stilt() {
+        return;
+    }
+    let mut linked = 0;
+    for lot in lots {
+        if linked >= 48 {
+            break;
+        }
+        if !town.inflate(8).intersects(lot.rect) {
+            continue;
+        }
+        if !matches!(
+            lot.kind,
+            BuildingKind::StiltHouse | BuildingKind::FishMarket | BuildingKind::Cottage
+        ) {
+            continue;
+        }
+        connect_lot_boardwalk(occ, lot);
+        linked += 1;
+    }
+    let mut piers = 0;
+    let search = town.inflate(10);
+    for z in search.min_z..=search.max_z {
+        if piers >= 8 {
+            break;
+        }
+        for x in search.min_x..=search.max_x {
+            if piers >= 8 {
+                break;
+            }
+            let kind = occ.kind(x, z);
+            if !kind.is_road_surface() || kind == CellKind::Boardwalk {
+                continue;
+            }
+            for dir in Dir::ALL {
+                let nx = x + dir.dx();
+                let nz = z + dir.dz();
+                let wet = !grid.is_dry(nx, nz)
+                    || matches!(occ.kind(nx, nz), CellKind::Harbor | CellKind::Dock);
+                if !wet && !boardwalk_plankable(occ.kind(nx, nz)) {
+                    continue;
+                }
+                if !boardwalk_plankable(occ.kind(nx, nz)) && occ.kind(nx, nz) != CellKind::Boardwalk
+                {
+                    continue;
+                }
+                let side = match dir {
+                    Dir::North | Dir::South => Dir::East,
+                    Dir::East | Dir::West => Dir::South,
+                };
+                let mut painted = 0;
+                for step in 1..=10 {
+                    let bx = x + dir.dx() * step;
+                    let bz = z + dir.dz() * step;
+                    if !occ.bounds.contains(bx, bz) {
+                        break;
+                    }
+                    if !boardwalk_plankable(occ.kind(bx, bz))
+                        && occ.kind(bx, bz) != CellKind::Boardwalk
+                    {
+                        break;
+                    }
+                    paint_boardwalk_run(occ, bx, bz, dir);
+                    painted += 1;
+                    let sx = bx + side.dx();
+                    let sz = bz + side.dz();
+                    if boardwalk_plankable(occ.kind(sx, sz)) {
+                        occ.set(sx, sz, CellKind::Boardwalk, true);
+                    }
+                }
+                if painted >= 3 {
+                    piers += 1;
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -3930,6 +4203,11 @@ fn pack_jettied_city(
             BuildingKind::Townhouse,
             BuildingKind::Townhouse,
             BuildingKind::Timber,
+        ],
+        PaletteKind::Mangrove => &[
+            BuildingKind::StiltHouse,
+            BuildingKind::StiltHouse,
+            BuildingKind::Cottage,
         ],
     };
     let cap = lots.len() + 280;
@@ -4491,7 +4769,7 @@ mod tests {
 
     #[test]
     fn stale_plan_cache_version_is_ignored() {
-        assert_eq!(PLAN_CACHE_VERSION, 39);
+        assert_eq!(PLAN_CACHE_VERSION, 41);
         let dir = std::env::temp_dir().join(format!(
             "kingdoms-plans-test-{}-{}",
             std::process::id(),
@@ -4529,7 +4807,7 @@ mod tests {
 
     /// Occupancy fingerprint of `build_plan(20_261_025, cell 0, Oak slope)`.
     /// When plan output changes, bump [`PLAN_CACHE_VERSION`] (and this pair).
-    const PLAN_LAYOUT_VERSION: u32 = 39;
+    const PLAN_LAYOUT_VERSION: u32 = 41;
     const PLAN_LAYOUT_HASH: u64 = 0xeb7f_235e_ef21_b970;
 
     #[test]

@@ -165,6 +165,7 @@ pub(crate) fn keeps_planned_timber(kind: CellKind) -> bool {
             | CellKind::Boat
             | CellKind::Crane
             | CellKind::Dock
+            | CellKind::Boardwalk
             | CellKind::MineHead
             | CellKind::MineAdit
             | CellKind::MineRail
@@ -631,6 +632,9 @@ pub fn stamp_column(
                 place_dock(sink, x, ground, z, plan.heights.sea_level, &palette);
             }
         }
+        CellKind::Boardwalk => {
+            place_boardwalk(sink, plan, x, ground, z, plan.heights.sea_level, &palette);
+        }
         CellKind::Bridge => {
             place_bridge(sink, plan, x, ground, z, plan.heights.sea_level, &palette);
         }
@@ -903,6 +907,7 @@ fn occupy_raises(kind: CellKind) -> bool {
             | CellKind::Ford
             | CellKind::Weir
             | CellKind::Slipway
+            | CellKind::Boardwalk
     )
 }
 
@@ -1034,6 +1039,37 @@ pub(crate) fn ridge_floor(plan: &TownPlan, rect: crate::geom::Rect) -> i32 {
         .heights
         .peak(rect.min_x, rect.min_z, rect.max_x, rect.max_z);
     ((mean + peak) / 2 - 1).max(plan.heights.sea_level + 2)
+}
+
+fn place_stilt_post(
+    sink: &mut impl BlockSink,
+    lot: &Lot,
+    x: i32,
+    floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    let r = lot.rect;
+    let along = match lot.facing {
+        Dir::North | Dir::South => x - r.min_x,
+        Dir::East | Dir::West => z - r.min_z,
+    };
+    let post = r.is_corner(x, z) || along % 3 == 0 || r.on_edge(x, z) && (x + z) % 3 == 0;
+    let bed = ground.min(floor) - 2;
+    let start = bed.max(sink.floor_min() + 2);
+    if post {
+        for y in start..floor {
+            sink.put(x, y, z, palette.log);
+        }
+    } else {
+        // Fence, not air: watertight treats the undercroft as closed, and the
+        // mangrove posts still read as stilts from the street.
+        for y in ground.min(floor)..floor {
+            sink.put(x, y, z, palette.fence);
+        }
+    }
+    sink.put(x, floor - 1, z, palette.planks);
 }
 
 fn foundation(
@@ -1213,6 +1249,30 @@ fn place_road(
 fn place_market(sink: &mut impl BlockSink, x: i32, ground: i32, z: i32, palette: &Palette) {
     sink.put(x, ground, z, palette.gravel);
     clear_above(sink, x, ground + 1, ground + 3, z);
+    if palette.kind.is_desert() {
+        if (x + z) % 4 == 0 {
+            sink.put(x, ground + 1, z, palette.fence);
+            sink.put(
+                x,
+                ground + 2,
+                z,
+                if (x + z) % 8 == 0 {
+                    Block::ORANGE_TERRACOTTA.default_state
+                } else {
+                    Block::RED_TERRACOTTA.default_state
+                },
+            );
+            if (x + z) % 12 == 0 {
+                sink.put(x, ground + 3, z, Block::LANTERN.default_state);
+            }
+        }
+        if (x % 9 == 0) && (z % 9 == 0) {
+            sink.put(x, ground, z, palette.bricks);
+            sink.put(x, ground + 1, z, Block::WATER.default_state);
+            sink.put(x, ground + 2, z, palette.brick_wall);
+        }
+        return;
+    }
     if (x + z) % 7 == 0 {
         sink.put(x, ground + 1, z, palette.fence);
         sink.put(x, ground + 2, z, Block::WHITE_WOOL.default_state);
@@ -1513,13 +1573,27 @@ fn place_palisade(
     } else {
         5
     };
+    let (post, rail) = if palette.kind.is_nordic() || palette.kind.is_stilt() {
+        (palette.log, palette.fence)
+    } else {
+        (
+            Block::DARK_OAK_LOG.default_state,
+            Block::DARK_OAK_FENCE.default_state,
+        )
+    };
     sink.put(x, ground, z, palette.cobble);
-    for y in ground + 1..=ground + top {
-        sink.put(x, y, z, Block::DARK_OAK_LOG.default_state);
+    if palette.kind.is_stilt() {
+        let bed = ground.min(plan.heights.sea_level).max(sink.floor_min() + 2);
+        for y in bed..ground {
+            sink.put(x, y, z, palette.log);
+        }
     }
-    sink.put(x, ground + top + 1, z, Block::DARK_OAK_FENCE.default_state);
+    for y in ground + 1..=ground + top {
+        sink.put(x, y, z, post);
+    }
+    sink.put(x, ground + top + 1, z, rail);
     if war_camp && jitter == 0 {
-        sink.put(x, ground + top + 2, z, Block::DARK_OAK_FENCE.default_state);
+        sink.put(x, ground + top + 2, z, rail);
     }
     if bandit {
         if (x + z) % 6 == 0 {
@@ -1527,7 +1601,7 @@ fn place_palisade(
         }
         return;
     }
-    sink.put(x, ground + 7, z, Block::DARK_OAK_FENCE.default_state);
+    sink.put(x, ground + 7, z, rail);
     if (x + z) % 8 == 0 {
         sink.put(x, ground + 8, z, Block::BLACK_BANNER.default_state);
     }
@@ -5403,6 +5477,7 @@ fn roof_cap_block(palette: &Palette) -> &'static BlockState {
         PaletteKind::Oak => Block::DARK_OAK_PLANKS.default_state,
         PaletteKind::Spruce => Block::SPRUCE_PLANKS.default_state,
         PaletteKind::Sandstone => Block::SMOOTH_SANDSTONE.default_state,
+        PaletteKind::Mangrove => Block::MANGROVE_PLANKS.default_state,
     }
 }
 
@@ -6407,7 +6482,12 @@ fn clear_hill_above_roof(
     z: i32,
     keep_chimney: bool,
 ) {
-    if ground <= roof_y || keep_chimney {
+    if ground <= roof_y {
+        return;
+    }
+    if keep_chimney {
+        // Keep the 4-block stack + campfire; air hillside fill above it.
+        clear_above(sink, x, roof_y + 5, ground + 2, z);
         return;
     }
     clear_above(sink, x, roof_y + 1, ground + 2, z);
@@ -6653,7 +6733,9 @@ fn place_building(
             sink.put(x, floor + 1, z, Block::ANVIL.default_state);
             sink.put(x, floor + 2, z, Block::CAMPFIRE.default_state);
         }
-        widen_piling(sink, plan, x, floor, ground, z, palette);
+        if !palette.kind.is_stilt() {
+            widen_piling(sink, plan, x, floor, ground, z, palette);
+        }
         return;
     }
     match lot.kind {
@@ -6690,7 +6772,9 @@ fn place_building(
         }
         _ => place_house(sink, plan, lot, x, floor, ground, z, palette),
     }
-    widen_piling(sink, plan, x, floor, ground, z, palette);
+    if !palette.kind.is_stilt() {
+        widen_piling(sink, plan, x, floor, ground, z, palette);
+    }
 }
 
 fn mill_house_floor(plan: &TownPlan, lot: &Lot) -> i32 {
@@ -6766,11 +6850,16 @@ fn place_house_in(
     z: i32,
     palette: &Palette,
 ) {
-    foundation(sink, x, floor, ground, z, palette);
+    if palette.kind.is_stilt() {
+        place_stilt_post(sink, lot, x, floor, ground, z, palette);
+    } else {
+        foundation(sink, x, floor, ground, z, palette);
+    }
     let r = lot.rect;
     let wall_h = lot.wall_h();
     let eaves = floor + wall_h;
     let desert = palette.kind == PaletteKind::Sandstone;
+    let nordic = palette.kind.is_nordic();
     let pitch = house_pitch(lot, palette);
     let (roof_y, _) = house_roof_y(lot, x, z, eaves, pitch, desert);
     let timber = (lot.kind.timber_frame() || lot.wfc.is_some()) && !desert;
@@ -6847,8 +6936,29 @@ fn place_house_in(
             };
             sink.put(x, y, z, b);
         }
+        if role.is_some_and(|role| role == ModuleRole::WallArch) && !door {
+            sink.put(x, floor + 2, z, Block::GLASS_PANE.default_state);
+            sink.put(x, floor + 3, z, Block::GLASS_PANE.default_state);
+            sink.put(x, floor + 4, z, palette.slab);
+        }
+        if role.is_some_and(|role| role == ModuleRole::WallLattice) && !door {
+            sink.put(x, floor + 2, z, Block::IRON_BARS.default_state);
+            sink.put(x, floor + 3, z, Block::IRON_BARS.default_state);
+        }
+        if role.is_some_and(|role| role == ModuleRole::WallStave) {
+            for y in floor..=wall_top {
+                sink.put(x, y, z, palette.log);
+            }
+        }
         if door {
-            interior::place_door(sink, x, floor + 1, z, lot.facing, false);
+            interior::place_door(
+                sink,
+                x,
+                floor + 1,
+                z,
+                lot.facing,
+                nordic || palette.kind.is_stilt(),
+            );
             sink.put(
                 x,
                 floor + 3,
@@ -7520,7 +7630,9 @@ fn place_church_mass(
         PaletteKind::Spruce => {
             place_romanesque_mass(sink, plan, x, floor, ground, z, palette, kind);
         }
-        PaletteKind::Oak => place_gothic_mass(sink, plan, x, floor, ground, z, palette, kind),
+        PaletteKind::Oak | PaletteKind::Mangrove => {
+            place_gothic_mass(sink, plan, x, floor, ground, z, palette, kind);
+        }
     }
 }
 
@@ -8958,6 +9070,53 @@ fn place_dock(sink: &mut impl BlockSink, x: i32, ground: i32, z: i32, sea: i32, 
         }
     } else if (x + z) % 7 == 0 {
         sink.put(x, y + 1, z, Block::CHEST.default_state);
+    }
+}
+
+fn place_boardwalk(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    x: i32,
+    ground: i32,
+    z: i32,
+    sea: i32,
+    palette: &Palette,
+) {
+    let mut y = if ground < sea {
+        sea + 1
+    } else {
+        ground.max(sea)
+    };
+    for dir in Dir::ALL {
+        let nx = x + dir.dx();
+        let nz = z + dir.dz();
+        if !plan.heights.is_dry(nx, nz) {
+            continue;
+        }
+        let nk = plan.occ.kind(nx, nz);
+        if !nk.is_road_surface() || nk == CellKind::Boardwalk {
+            continue;
+        }
+        let ny = plan.heights.height(nx, nz);
+        if ny > y + 1 {
+            y = ny - 1;
+        }
+    }
+    let bed = ground.min(sea).max(sink.floor_min() + 2);
+    if (x + z) % 3 == 0 {
+        for yy in bed..y {
+            sink.put(x, yy, z, palette.log);
+        }
+    }
+    sink.put(x, y, z, palette.planks);
+    clear_above(sink, x, y + 1, y + 3, z);
+    if (x + z) % 4 == 0 {
+        sink.put(x, y + 1, z, palette.fence);
+        if (x + z) % 8 == 0 {
+            sink.put(x, y + 2, z, Block::LANTERN.default_state);
+        }
+    } else if (x + z) % 11 == 0 {
+        sink.put(x, y + 1, z, Block::BARREL.default_state);
     }
 }
 

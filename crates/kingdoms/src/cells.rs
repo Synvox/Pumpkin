@@ -194,6 +194,8 @@ pub enum CellKind {
     FortressArmoury,
     /// Mountain-fortress barbican on the approach.
     FortressBarbican,
+    /// Walkable swamp boardwalk / pier, connected to the road network.
+    Boardwalk,
 }
 
 impl CellKind {
@@ -253,6 +255,7 @@ impl CellKind {
                 | Self::PalisadeGate
                 | Self::FortressGate
                 | Self::Ford
+                | Self::Boardwalk
         )
     }
 

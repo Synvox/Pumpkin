@@ -208,6 +208,7 @@ fn planned_timber(kind: CellKind) -> bool {
             | CellKind::Boat
             | CellKind::Crane
             | CellKind::Dock
+            | CellKind::Boardwalk
             | CellKind::MineHead
             | CellKind::MineAdit
             | CellKind::MineRail
@@ -1716,9 +1717,11 @@ fn is_ridge_cap(state: &BlockState) -> bool {
     let id = Block::from_state_id(state.id).id;
     id == Block::DARK_OAK_PLANKS.id
         || id == Block::SPRUCE_PLANKS.id
+        || id == Block::MANGROVE_PLANKS.id
         || id == Block::SMOOTH_SANDSTONE.id
         || id == Block::DARK_OAK_SLAB.id
         || id == Block::SPRUCE_SLAB.id
+        || id == Block::MANGROVE_SLAB.id
         || id == Block::SMOOTH_SANDSTONE_SLAB.id
 }
 
@@ -1740,9 +1743,11 @@ fn is_peak_trim(state: &BlockState) -> bool {
     id == Block::STONE_BRICK_WALL.id
         || id == Block::COBBLESTONE_WALL.id
         || id == Block::SANDSTONE_WALL.id
+        || id == Block::MUD_BRICK_WALL.id
         || id == Block::OAK_FENCE.id
         || id == Block::SPRUCE_FENCE.id
         || id == Block::DARK_OAK_FENCE.id
+        || id == Block::MANGROVE_FENCE.id
 }
 
 fn is_strict_interior(x: i32, z: i32, columns: &std::collections::HashSet<(i32, i32)>) -> bool {
@@ -1831,6 +1836,7 @@ fn is_furniture(state: Option<&BlockState>) -> bool {
         || id == Block::CAMPFIRE.id
         || id == Block::OAK_FENCE.id
         || id == Block::SPRUCE_FENCE.id
+        || id == Block::MANGROVE_FENCE.id
         || id == Block::HAY_BLOCK.id
         || id == Block::LADDER.id
         || id == Block::GRINDSTONE.id
@@ -1884,6 +1890,8 @@ fn is_house_roof_cover(state: &BlockState) -> bool {
         || id == Block::DARK_OAK_SLAB.id
         || id == Block::SPRUCE_PLANKS.id
         || id == Block::SPRUCE_SLAB.id
+        || id == Block::MANGROVE_PLANKS.id
+        || id == Block::MANGROVE_SLAB.id
 }
 
 /// Edge columns of a roofed volume must have a roof block on or just above
@@ -2095,12 +2103,14 @@ fn is_chimney_stack(state: &BlockState) -> bool {
         || id == Block::COBBLESTONE.id
         || id == Block::MOSSY_COBBLESTONE.id
         || id == Block::ANDESITE.id
+        || id == Block::PACKED_MUD.id
         || id == Block::TUFF.id
         || id == Block::STONE_BRICKS.id
         || id == Block::MOSSY_STONE_BRICKS.id
         || id == Block::OAK_LOG.id
         || id == Block::SPRUCE_LOG.id
         || id == Block::DARK_OAK_LOG.id
+        || id == Block::MANGROVE_LOG.id
 }
 
 fn is_varied_roof_lot(name: &str) -> bool {
