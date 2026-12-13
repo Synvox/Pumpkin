@@ -275,7 +275,14 @@ pub struct WarTownLine {
     pub column: Option<(f64, f64)>,
     pub occupy_hold: u32,
     pub occupy_need: u32,
+    /// Standing combat garrison (or virtual defenders while mustering).
+    /// The live wired count is `defenders_alive`; this field must not drop
+    /// to 0 just because soldiers have not spawned yet.
+    pub garrison: u32,
     pub defenders: u32,
+    pub defenders_alive: u32,
+    /// Ordered host size (`virt_raiders`). Live bodies are `raiders`.
+    pub army: u32,
     pub raiders: u32,
     pub defenders_killed: u32,
     pub raiders_killed: u32,
@@ -1376,23 +1383,28 @@ impl Director {
                     .or_else(|| war.scene.gates().first().map(|g| (g.x, g.z)));
                 let live = war.raid.as_ref().is_some_and(|r| r.materialized);
                 let standing = u32::from(PopulationSpec::from_scene(&war.scene).combat_garrison());
-                let raiders = war.raid.as_ref().map_or(0, |r| {
-                    if r.materialized {
-                        r.living.len() as u32
-                    } else {
-                        u32::from(r.virt_raiders)
-                    }
-                });
-                let defenders = if live {
+                let virt_def = war
+                    .raid
+                    .as_ref()
+                    .map_or(0, |r| u32::from(r.virt_defenders));
+                let garrison = standing.max(virt_def);
+                let defenders_alive = if live {
                     war.wired
                         .values()
                         .filter(|w| w.faction.is_kingdom())
                         .count() as u32
-                } else if let Some(raid) = war.raid.as_ref() {
-                    u32::from(raid.virt_defenders).max(standing)
                 } else {
-                    standing
+                    0
                 };
+                let army = war.raid.as_ref().map_or(0, |r| u32::from(r.virt_raiders));
+                let raiders = if live {
+                    war.raid.as_ref().map_or(0, |r| r.living.len() as u32)
+                } else {
+                    army
+                };
+                // Director-facing `defenders` stays the standing garrison so a
+                // mustering raid never looks ungarrisoned on /war or the map.
+                let defenders = garrison;
                 WarTownLine {
                     id: war.info_id.clone(),
                     kingdom: war.kingdom.as_str().to_owned(),
@@ -1413,7 +1425,10 @@ impl Director {
                             u32::from(r.virt_raiders)
                         })
                     }),
+                    garrison,
                     defenders,
+                    defenders_alive,
+                    army,
                     raiders,
                     defenders_killed: war.defenders_killed,
                     raiders_killed: war.raiders_killed,
@@ -2311,7 +2326,10 @@ fn idle_town_line(
         column: None,
         occupy_hold: 0,
         occupy_need: 3,
+        garrison: defenders,
         defenders,
+        defenders_alive: 0,
+        army: 0,
         raiders: 0,
         defenders_killed: 0,
         raiders_killed: 0,
@@ -12605,6 +12623,8 @@ mod tests {
         assert_eq!(line.owner, "alder");
         assert_eq!(line.kingdom, "alder");
         assert!(line.defenders >= 8, "defenders={}", line.defenders);
+        assert_eq!(line.garrison, line.defenders);
+        assert_eq!(line.defenders_alive, 0);
         assert!(!line.raid_active);
         assert_eq!(line.flag_status, "idle");
     }

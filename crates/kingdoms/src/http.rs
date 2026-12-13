@@ -1019,7 +1019,10 @@ fn town_line_json(t: &director::WarTownLine) -> Value {
         "column": t.column.map(|(x, z)| xz_f(x, z)),
         "occupy_hold": t.occupy_hold,
         "occupy_need": t.occupy_need,
+        "garrison": t.garrison,
         "defenders": t.defenders,
+        "defenders_alive": t.defenders_alive,
+        "army": t.army,
         "raiders": t.raiders,
         "defenders_killed": t.defenders_killed,
         "raiders_killed": t.raiders_killed,
@@ -1065,7 +1068,11 @@ fn raid_line_json(t: &director::WarTownLine) -> Value {
         "column": t.column.map(|(x, z)| xz_f(x, z)),
         "target": t.gate.map_or_else(|| xz_i(t.keep.0, t.keep.1), |(x, z)| xz_i(x, z)),
         "raiders": t.raiders,
+        "army": t.army,
         "defenders": t.defenders,
+        "defenders_alive": t.defenders_alive,
+        "garrison": t.garrison,
+        "mustering": t.raid_active && !t.live,
         "raiders_killed": t.raiders_killed,
         "defenders_killed": t.defenders_killed,
         "gate_breached": t.gate_breached,
@@ -1127,7 +1134,9 @@ fn war_map_json() -> Value {
                 "z": g.z,
             })).collect::<Vec<_>>(),
             "flag": xz_i(t.flag.0, t.flag.1),
-            "garrison": t.defenders,
+            "garrison": t.garrison,
+            "defenders": t.defenders,
+            "defenders_alive": t.defenders_alive,
             "occupy_hold": t.occupy_hold,
             "occupy_need": t.occupy_need,
             "raid_active": t.raid_active,
@@ -1617,6 +1626,7 @@ mod tests {
             assert!(town.get("flag").is_some());
             assert!(town.get("gates").is_some());
             assert!(town.get("garrison").is_some());
+            assert!(town.get("defenders_alive").is_some());
             assert!(town.get("alarm").is_some());
             assert!(town.get("occupy_hold").is_some());
         }

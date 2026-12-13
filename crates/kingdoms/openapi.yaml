@@ -34,8 +34,11 @@ components:
         raid_active: { type: boolean }
         occupy_hold: { type: integer }
         occupy_need: { type: integer }
-        defenders: { type: integer, description: Standing combat garrison in peacetime, live wired count during a materialized raid }
-        raiders: { type: integer }
+        garrison: { type: integer, description: Standing combat garrison (or virtual defenders while mustering) }
+        defenders: { type: integer, description: Same as garrison; director-facing standing count }
+        defenders_alive: { type: integer, description: Live wired defenders during a materialized raid }
+        army: { type: integer, description: Ordered host size }
+        raiders: { type: integer, description: Living raiders once materialized, otherwise army }
         raid_side: { type: string, nullable: true }
         flag_status: { type: string }
         live: { type: boolean }

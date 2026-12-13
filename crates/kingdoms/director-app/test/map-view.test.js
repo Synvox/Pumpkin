@@ -93,6 +93,137 @@ test("view-model keeps only real towns, camps and columns", () => {
   assert.ok(view.decisions[0].reasons.includes("garrison 12"));
 });
 
+test("raided town never shows garrison 0 while defenders exist", () => {
+  const view = buildMapView({
+    war: {
+      tick: 50,
+      towns: [
+        {
+          id: "20261025:0:0",
+          owner: "alder",
+          raid_active: true,
+          raid_side: "raven",
+          live: true,
+          alarm: true,
+          keep: { x: 1268, z: 665 },
+          flag: { x: 1268, z: 665 },
+          camp: { x: 1580, z: 457 },
+          defenders: 0,
+          garrison: 26,
+          defenders_alive: 0,
+          raiders: 0,
+          army: 41,
+          occupy_hold: 40,
+          occupy_need: 200,
+        },
+      ],
+    },
+    updatedAt: NOW,
+    now: NOW,
+  });
+  assert.equal(view.towns.length, 1);
+  assert.equal(view.towns[0].garrison, 26);
+  assert.notEqual(view.towns[0].garrison, 0);
+  assert.equal(view.towns[0].defendersAlive, 0);
+  assert.equal(view.towns[0].alarm, true);
+  assert.equal(view.towns[0].occupyHold, 40);
+  assert.equal(view.raids.length, 1);
+  assert.equal(view.raids[0].mustering, true);
+  assert.equal(view.raids[0].army, 41);
+  assert.equal(view.raids[0].defenders, 26);
+});
+
+test("live raid with no living raiders is mustering, not 0 vs N", () => {
+  const view = buildMapView({
+    war: {
+      towns: [
+        {
+          id: "20261025:0:-1",
+          owner: "raven",
+          raid_active: true,
+          raid_side: "pillager",
+          live: true,
+          keep: { x: 748, z: -974 },
+          flag: { x: 738, z: -970 },
+          camp: { x: 493, z: -1045 },
+          garrison: 7,
+          defenders: 7,
+          defenders_alive: 7,
+          raiders: 0,
+          army: 24,
+        },
+      ],
+    },
+    updatedAt: NOW,
+    now: NOW,
+  });
+  assert.equal(view.raids[0].mustering, true);
+  assert.equal(view.raids[0].raiders, 0);
+  assert.equal(view.towns[0].garrison, 7);
+});
+
+test("town_alarm webhook marks ALARM even if /war lags", () => {
+  const view = buildMapView({
+    war: {
+      towns: [
+        {
+          id: "20261025:0:0",
+          owner: "alder",
+          alarm: false,
+          keep: { x: 1, z: 1 },
+          flag: { x: 1, z: 1 },
+          defenders: 16,
+        },
+      ],
+    },
+    events: [
+      {
+        event: "town_alarm",
+        note: "20261025:0:0 alarm",
+        ts: Math.floor(NOW / 1000),
+      },
+    ],
+    updatedAt: NOW,
+    now: NOW + 1_000,
+  });
+  assert.equal(view.towns[0].alarm, true);
+});
+
+test("repeated skips collapse so attacks stay on the counsel", () => {
+  const decisions = [];
+  for (let i = 0; i < 20; i++) {
+    decisions.push({
+      kind: "skip",
+      explain: "no quiet enemy town",
+      at: `2026-01-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+    });
+  }
+  decisions.push({
+    kind: "decision",
+    explain: "raven marches on 20261025:0:0",
+    town: "20261025:0:0",
+    at: "2026-01-01T00:01:00.000Z",
+  });
+  decisions.push({
+    kind: "attack",
+    explain: "attack raven 20261025:0:0",
+    town: "20261025:0:0",
+    at: "2026-01-01T00:01:01.000Z",
+  });
+  const view = buildMapView({
+    war: { towns: [] },
+    decisions,
+    updatedAt: NOW,
+    now: NOW,
+  });
+  const skips = view.decisions.filter((d) => d.kind === "skip");
+  assert.equal(skips.length, 1, `too many skips: ${skips.length}`);
+  assert.equal(skips[0].repeat, 20);
+  assert.ok(view.decisions.some((d) => d.kind === "attack"));
+  assert.ok(view.decisions.some((d) => d.kind === "decision"));
+  assert.ok(view.decisions.length < 20);
+});
+
 test("abstract raids do not invent a column", () => {
   const view = buildMapView({
     war: {

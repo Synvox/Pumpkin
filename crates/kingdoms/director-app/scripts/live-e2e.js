@@ -187,8 +187,20 @@ function findChrome() {
   return null;
 }
 
-async function screenshotMap(url, dest) {
+async function screenshotMap(url, dest, snapshot) {
   mkdirSync(dirname(dest), { recursive: true });
+  let shotUrl = url;
+  if (snapshot) {
+    const htmlSrc = join(HERE, "../public/map.html");
+    let html = readFileSync(htmlSrc, "utf8");
+    html = html.replace(
+      "<script>",
+      `<script>window.MAP_SNAPSHOT=${JSON.stringify(snapshot)};`,
+    );
+    const htmlPath = dest.replace(/\.png$/, ".shot.html");
+    writeFileSync(htmlPath, html);
+    shotUrl = `file://${htmlPath}`;
+  }
   const chrome = findChrome();
   if (chrome) {
     const r = spawnSync(
@@ -202,8 +214,8 @@ async function screenshotMap(url, dest) {
         "--force-device-scale-factor=1",
         "--window-size=1400,900",
         `--screenshot=${dest}`,
-        "--virtual-time-budget=8000",
-        url,
+        "--virtual-time-budget=2500",
+        shotUrl,
       ],
       { encoding: "utf8", timeout: 45_000 },
     );
@@ -217,7 +229,7 @@ async function screenshotMap(url, dest) {
     const { chromium } = await import("playwright");
     const browser = await chromium.launch({ args: ["--no-sandbox"] });
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-    await page.goto(url, { waitUntil: "networkidle", timeout: 20_000 });
+    await page.goto(shotUrl, { waitUntil: "networkidle", timeout: 20_000 });
     await page.waitForTimeout(1500);
     await page.screenshot({ path: dest, fullPage: true });
     await browser.close();
@@ -519,7 +531,7 @@ async function main() {
     );
     const peaceMap = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
     writeFileSync(join(artifactDir, "round28-peacetime.json"), `${JSON.stringify(peaceMap.json, null, 2)}\n`);
-    await screenshotMap(mapUrl, join(artifactDir, "round28-peacetime.png"));
+    await screenshotMap(mapUrl, join(artifactDir, "round28-peacetime.png"), peaceMap.json);
     log("captured peacetime map");
 
     const launchedAttack = await waitFor(
@@ -570,6 +582,9 @@ async function main() {
       ravenCapital: false,
       townCaptured: false,
       midSiegeShot: false,
+      alarmedShot: false,
+      holdShot: false,
+      captureShot: false,
     };
     const outcome = await waitFor(
       async () => {
@@ -606,14 +621,78 @@ async function main() {
           (map.json?.raids || []).length > 0 ||
           capital?.gate_breached ||
           (capital?.occupy_hold || 0) > 0;
-        if (!latched.midSiegeShot && siege) {
+        const mapTowns = map.json?.towns || [];
+        const mapRaids = map.json?.raids || [];
+        const capitalMap =
+          mapTowns.find((t) => isCapital(t.id)) || mapTowns[0] || {};
+        const raidOnCapital =
+          mapRaids.find((r) => isCapital(r.town)) || mapRaids[0];
+        const garrisonShown = (capitalMap.garrison || 0) > 0;
+        const campNextToTown = Boolean(raidOnCapital?.camp && capitalMap.keep);
+        const alarmed = capitalMap.alarm === true;
+        const richSiege =
+          siege &&
+          garrisonShown &&
+          campNextToTown &&
+          (alarmed ||
+            (raidOnCapital?.raiders || 0) > 0 ||
+            (capitalMap.defendersAlive || 0) > 0 ||
+            raidOnCapital?.mustering === true);
+        const retakeForAlarm = latched.midSiegeShot && alarmed && !latched.alarmedShot;
+        if ((!latched.midSiegeShot && richSiege) || retakeForAlarm) {
           writeFileSync(
             join(artifactDir, "round28-mid-siege.json"),
             `${JSON.stringify(map.json, null, 2)}\n`,
           );
-          await screenshotMap(mapUrl, join(artifactDir, "round28-mid-siege.png"));
+          await screenshotMap(
+            mapUrl,
+            join(artifactDir, "round28-mid-siege.png"),
+            map.json,
+          );
           latched.midSiegeShot = true;
-          log("captured mid-siege map");
+          if (alarmed) {
+            latched.alarmedShot = true;
+          }
+          log(
+            `captured mid-siege map garrison=${capitalMap.garrison} alarm=${alarmed} mustering=${raidOnCapital?.mustering} camp=${JSON.stringify(raidOnCapital?.camp)}`,
+          );
+        }
+        const holdingTown = mapTowns.find(
+          (t) => (t.occupyHold || 0) >= 20 || ((t.occupyHold || 0) > 0 && (t.occupyNeed || 0) >= 40),
+        );
+        if (!latched.holdShot && holdingTown) {
+          writeFileSync(
+            join(artifactDir, "round28-hold.json"),
+            `${JSON.stringify(map.json, null, 2)}\n`,
+          );
+          await screenshotMap(
+            mapUrl,
+            join(artifactDir, "round28-hold.png"),
+            map.json,
+          );
+          latched.holdShot = true;
+          log(
+            `captured hold map ${holdingTown.id} hold ${holdingTown.occupyHold}/${holdingTown.occupyNeed}`,
+          );
+        }
+        if (
+          latched.ravenCapital &&
+          latched.townCaptured &&
+          !latched.captureShot
+        ) {
+          writeFileSync(
+            join(artifactDir, "round28-capture.json"),
+            `${JSON.stringify(map.json, null, 2)}\n`,
+          );
+          await screenshotMap(
+            mapUrl,
+            join(artifactDir, "round28-capture.png"),
+            map.json,
+          );
+          latched.captureShot = true;
+          log(
+            `captured after-capture map owner=${owner} towns=${mapTowns.map((t) => `${t.id}:${t.owner}`).join(",")}`,
+          );
         }
         if (
           launchedAttack.attack &&
@@ -621,7 +700,8 @@ async function main() {
           latched.bothKills &&
           soldiers &&
           latched.ravenCapital &&
-          latched.townCaptured
+          latched.townCaptured &&
+          latched.captureShot
         ) {
           return {
             attack: launchedAttack.attack,
@@ -648,15 +728,25 @@ async function main() {
     log(`attacks=${JSON.stringify(outcome.launched)}`);
     log(`fight ${JSON.stringify(outcome.kills)}`);
     log(`capture ${JSON.stringify({ owner: outcome.owner, event: outcome.townCaptured })}`);
-    const captureMap = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
-    writeFileSync(
-      join(artifactDir, "round28-capture.json"),
-      `${JSON.stringify(captureMap.json, null, 2)}\n`,
-    );
-    await screenshotMap(mapUrl, join(artifactDir, "round28-capture.png"));
-    log("captured after-capture map");
+    if (!latched.captureShot) {
+      const captureMap = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+      writeFileSync(
+        join(artifactDir, "round28-capture.json"),
+        `${JSON.stringify(captureMap.json, null, 2)}\n`,
+      );
+      await screenshotMap(
+        mapUrl,
+        join(artifactDir, "round28-capture.png"),
+        captureMap.json,
+      );
+      latched.captureShot = true;
+      log("captured after-capture map (fallback)");
+    }
     if (!latched.midSiegeShot) {
       throw new Error("mid-siege map screenshot was not taken");
+    }
+    if (!latched.holdShot) {
+      throw new Error("capture-hold map screenshot was not taken");
     }
 
     const chatBody = JSON.stringify({
@@ -693,6 +783,11 @@ async function main() {
     const traffic = await getJson(`http://127.0.0.1:${directorPort}/traffic`);
     writeFileSync(trafficLog, `${JSON.stringify(traffic.json, null, 2)}\n`);
     log(`traffic ${JSON.stringify(traffic.json)}`);
+    const byStatus = traffic.json?.api?.byStatus || {};
+    const unavailable = byStatus["503"] || 0;
+    log(
+      `503s=${unavailable} (POST /attacks plan-not-ready warmup; Retry-After: 2; not the map)`,
+    );
     const hooks = traffic.json?.webhooks || {};
     const received = hooks.received || 0;
     const replay = hooks.replay || 0;

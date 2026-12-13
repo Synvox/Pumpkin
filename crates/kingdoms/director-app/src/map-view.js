@@ -101,6 +101,36 @@ function sourceOf({ updatedAt, now, error, staleMs }) {
   };
 }
 
+function finiteCount(...candidates) {
+  for (const c of candidates) {
+    const n = Number(c);
+    if (Number.isFinite(n) && n > 0) {
+      return n;
+    }
+  }
+  for (const c of candidates) {
+    const n = Number(c);
+    if (Number.isFinite(n)) {
+      return n;
+    }
+  }
+  return 0;
+}
+
+function townGarrison(t) {
+  return finiteCount(t.garrison, t.defenders, t.defenders_alive);
+}
+
+function defendersAliveOf(t) {
+  if (t.defenders_alive != null && Number.isFinite(Number(t.defenders_alive))) {
+    return Number(t.defenders_alive);
+  }
+  if (t.live === true && t.garrison == null && t.defenders != null) {
+    return Number(t.defenders) || 0;
+  }
+  return t.live === true ? 0 : null;
+}
+
 function townView(t) {
   const id = String(t?.id || "").trim();
   const keep = xz(t.keep);
@@ -120,20 +150,25 @@ function townView(t) {
       gates.push({ kind: "town", ...g });
     }
   }
+  const raidActive = t.raid_active === true;
+  const live = t.live === true;
+  const garrison = townGarrison(t);
+  const defendersAlive = defendersAliveOf(t);
   return {
     id,
     kingdom: String(t.kingdom || t.owner || "").toLowerCase(),
     owner: String(t.owner || t.kingdom || "").toLowerCase(),
-    alarm: t.alarm === true,
+    alarm: t.alarm === true || t._alarmHook === true,
     keep,
     gates,
     flag,
-    garrison: Number(t.defenders ?? t.garrison ?? 0) || 0,
+    garrison,
+    defendersAlive,
     occupyHold: Number(t.occupy_hold ?? 0) || 0,
     occupyNeed: Number(t.occupy_need ?? 0) || 0,
     flagStatus: String(t.flag_status || "idle"),
-    raidActive: t.raid_active === true,
-    live: t.live === true,
+    raidActive,
+    live,
     capital: isCapital(id),
   };
 }
@@ -145,18 +180,28 @@ function raidView(t) {
   const camp = xz(t.camp);
   const column = xz(t.column);
   const target = xz(t.gate) || xz(t.flag) || xz(t.keep);
+  const live = t.live === true;
+  const army = finiteCount(t.army, live ? 0 : t.raiders);
+  const raiders = Number.isFinite(Number(t.raiders)) ? Number(t.raiders) : 0;
+  const defendersAlive = defendersAliveOf(t);
+  const defCount = defendersAlive ?? finiteCount(t.defenders);
+  const mustering =
+    t.mustering === true || !live || raiders === 0;
   return {
     town: String(t.id || ""),
     camp,
     column,
     target,
-    raiders: Number(t.raiders ?? 0) || 0,
-    defenders: Number(t.defenders ?? 0) || 0,
+    army,
+    raiders,
+    defenders: finiteCount(t.garrison, t.defenders),
+    defendersAlive: defCount,
     raidersKilled: Number(t.raiders_killed ?? 0) || 0,
     defendersKilled: Number(t.defenders_killed ?? 0) || 0,
     gateBreached: t.gate_breached === true,
     raidSide: String(t.raid_side || "").toLowerCase() || null,
-    live: t.live === true,
+    live,
+    mustering,
     occupyHold: Number(t.occupy_hold ?? 0) || 0,
     occupyNeed: Number(t.occupy_need ?? 0) || 0,
   };
@@ -191,7 +236,7 @@ function timelineFrom(events) {
 }
 
 function decisionsFrom(entries) {
-  return asArray(entries)
+  const mapped = asArray(entries)
     .map((d) => {
       if (typeof d === "string") {
         try {
@@ -202,8 +247,14 @@ function decisionsFrom(entries) {
       }
       return d && typeof d === "object" ? d : null;
     })
-    .filter((d) => d && (d.kind === "decision" || d.kind === "attack" || d.kind === "skip" || d.kind === "warmup"))
-    .slice(-24)
+    .filter(
+      (d) =>
+        d &&
+        (d.kind === "decision" ||
+          d.kind === "attack" ||
+          d.kind === "skip" ||
+          d.kind === "warmup"),
+    )
     .map((d) => ({
       at: d.at || null,
       kind: d.kind,
@@ -214,6 +265,30 @@ function decisionsFrom(entries) {
       reasons: asArray(d.reasons),
       explain: d.explain || d.reason || null,
     }));
+  const collapsed = [];
+  const skipByKey = new Map();
+  for (const d of mapped) {
+    if (d.kind === "skip") {
+      const key = `${d.kingdom || ""}|${d.explain}`;
+      const prev = skipByKey.get(key);
+      if (prev) {
+        prev.repeat = (prev.repeat || 1) + 1;
+        prev.at = d.at;
+        continue;
+      }
+      const row = { ...d, repeat: 1 };
+      skipByKey.set(key, row);
+      collapsed.push(row);
+      continue;
+    }
+    collapsed.push({ ...d, repeat: undefined });
+  }
+  const meaningful = collapsed.filter(
+    (d) => d.kind === "decision" || d.kind === "attack",
+  );
+  const skips = collapsed.filter((d) => d.kind === "skip").slice(-2);
+  const keep = new Set([...meaningful.slice(-8), ...skips]);
+  return collapsed.filter((d) => keep.has(d)).slice(-12);
 }
 
 function scoresFrom(war, kingdoms) {
@@ -245,7 +320,30 @@ export function buildMapView(input = {}) {
     ? input.kingdoms
     : asArray(input.kingdoms?.kingdoms);
   const townsIn = asArray(war.towns);
-  const towns = townsIn.map(townView).filter((t) => t.id && t.keep);
+  const nowMs = Number.isFinite(input.now) ? input.now : Date.now();
+  const alarmed = new Set();
+  for (const ev of asArray(input.events)) {
+    if (eventName(ev) !== "town_alarm") {
+      continue;
+    }
+    const tsMs = Number.isFinite(Number(ev.ts))
+      ? Number(ev.ts) * 1000
+      : Date.parse(ev.at || "") || 0;
+    if (tsMs && nowMs - tsMs > 20_000) {
+      continue;
+    }
+    const id = String(ev.town || townIdFromNote(ev.note) || "");
+    if (id) {
+      alarmed.add(id);
+    }
+  }
+  const towns = townsIn
+    .map((t) =>
+      townView(
+        alarmed.has(String(t?.id || "")) ? { ...t, _alarmHook: true } : t,
+      ),
+    )
+    .filter((t) => t.id && t.keep);
   const raids = townsIn.map(raidView).filter(Boolean);
   const source = sourceOf({
     updatedAt: input.updatedAt || 0,

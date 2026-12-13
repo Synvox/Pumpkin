@@ -67,8 +67,41 @@ export class WarModel {
     if (name === "raid_started" && event.note) {
       const towns = Array.isArray(this.war.towns) ? this.war.towns : [];
       this.war.towns = towns.map((t) => {
-        if (event.note.includes(t.id)) {
-          return { ...t, raid_active: true, raiders: event.other ?? t.raiders };
+        if (event.note.includes(t.id) || event.town === t.id) {
+          const camp =
+            Number.isFinite(Number(event.x)) && Number.isFinite(Number(event.z))
+              ? { x: Number(event.x), z: Number(event.z) }
+              : t.camp;
+          return {
+            ...t,
+            raid_active: true,
+            raiders: event.other ?? t.raiders,
+            camp,
+          };
+        }
+        return t;
+      });
+    }
+    if (name === "capture_progress") {
+      const towns = Array.isArray(this.war.towns) ? this.war.towns : [];
+      this.war.towns = towns.map((t) => {
+        if (event.note?.includes(t.id) || event.town === t.id) {
+          const hold = Number.isFinite(Number(event.actor))
+            ? Number(event.actor)
+            : t.occupy_hold;
+          const need = Number.isFinite(Number(event.other))
+            ? Number(event.other)
+            : t.occupy_need;
+          return { ...t, occupy_hold: hold, occupy_need: need };
+        }
+        return t;
+      });
+    }
+    if (name === "town_alarm") {
+      const towns = Array.isArray(this.war.towns) ? this.war.towns : [];
+      this.war.towns = towns.map((t) => {
+        if (event.note?.includes(t.id) || event.town === t.id) {
+          return { ...t, alarm: true };
         }
         return t;
       });

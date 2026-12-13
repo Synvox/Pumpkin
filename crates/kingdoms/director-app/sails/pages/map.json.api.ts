@@ -36,6 +36,18 @@ function readLines(path: string): object[] {
   }
 }
 
+function finiteCount(...candidates: unknown[]) {
+  for (const c of candidates) {
+    const n = Number(c);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  for (const c of candidates) {
+    const n = Number(c);
+    if (Number.isFinite(n)) return n;
+  }
+  return 0;
+}
+
 function xz(point: { x?: number; z?: number } | null | undefined) {
   if (!point) return null;
   const x = Number(point.x);
@@ -119,6 +131,7 @@ const towns = townsIn
       gate?: { x: number; z: number };
       gates?: { kind?: string; x: number; z: number }[];
       defenders?: number;
+      defenders_alive?: number;
       garrison?: number;
       occupy_hold?: number;
       occupy_need?: number;
@@ -147,7 +160,13 @@ const towns = townsIn
       keep,
       gates,
       flag: xz(t.flag) || keep,
-      garrison: Number(t.defenders ?? t.garrison ?? 0) || 0,
+      garrison: finiteCount(t.garrison, t.defenders, t.defenders_alive),
+      defendersAlive:
+        t.defenders_alive != null && Number.isFinite(Number(t.defenders_alive))
+          ? Number(t.defenders_alive)
+          : t.live === true
+            ? Number(t.defenders ?? 0) || 0
+            : null,
       occupyHold: Number(t.occupy_hold ?? 0) || 0,
       occupyNeed: Number(t.occupy_need ?? 0) || 0,
       flagStatus: String(t.flag_status || "idle"),
@@ -169,7 +188,11 @@ const raids = townsIn
       flag?: { x: number; z: number };
       keep?: { x: number; z: number };
       raiders?: number;
+      army?: number;
       defenders?: number;
+      defenders_alive?: number;
+      garrison?: number;
+      mustering?: boolean;
       raiders_killed?: number;
       defenders_killed?: number;
       gate_breached?: boolean;
@@ -184,8 +207,16 @@ const raids = townsIn
       camp: xz(t.camp),
       column: xz(t.column),
       target: xz(t.gate) || xz(t.flag) || xz(t.keep),
+      army: finiteCount(t.army, t.live ? 0 : t.raiders),
       raiders: Number(t.raiders ?? 0) || 0,
-      defenders: Number(t.defenders ?? 0) || 0,
+      defenders: finiteCount(t.garrison, t.defenders),
+      defendersAlive: Number.isFinite(Number(t.defenders_alive))
+        ? Number(t.defenders_alive)
+        : t.live
+          ? Number(t.defenders ?? 0) || 0
+          : 0,
+      mustering:
+        t.mustering === true || t.live !== true || (Number(t.raiders) || 0) === 0,
       raidersKilled: Number(t.raiders_killed ?? 0) || 0,
       defendersKilled: Number(t.defenders_killed ?? 0) || 0,
       gateBreached: t.gate_breached === true,
@@ -234,12 +265,11 @@ const timeline = events
   .filter(Boolean)
   .slice(-64);
 
-const decisions = decisionLines
+const mappedDecisions = decisionLines
   .filter((d) => {
     const kind = String((d as { kind?: string }).kind || "");
     return kind === "decision" || kind === "attack" || kind === "skip" || kind === "warmup";
   })
-  .slice(-24)
   .map((d) => {
     const row = d as {
       at?: string;
@@ -261,8 +291,30 @@ const decisions = decisionLines
       status: row.status ?? null,
       reasons: Array.isArray(row.reasons) ? row.reasons : [],
       explain: row.explain || row.reason || null,
+      repeat: undefined as number | undefined,
     };
   });
+const collapsedDecisions: typeof mappedDecisions = [];
+for (const d of mappedDecisions) {
+  const last = collapsedDecisions[collapsedDecisions.length - 1];
+  if (
+    d.kind === "skip" &&
+    last &&
+    last.kind === "skip" &&
+    last.explain === d.explain &&
+    last.kingdom === d.kingdom
+  ) {
+    last.repeat = (last.repeat || 1) + 1;
+    last.at = d.at;
+    continue;
+  }
+  collapsedDecisions.push({ ...d, repeat: d.kind === "skip" ? 1 : undefined });
+}
+const meaningful = collapsedDecisions.filter((d) => d.kind === "decision" || d.kind === "attack");
+const keep = new Set<(typeof collapsedDecisions)[number]>();
+for (const d of meaningful.slice(-8)) keep.add(d);
+for (const d of collapsedDecisions.slice(-6)) keep.add(d);
+const decisions = collapsedDecisions.filter((d) => keep.has(d)).slice(-12);
 
 const kingdomRows = Array.isArray(kingdomsDoc.kingdoms) ? kingdomsDoc.kingdoms : [];
 const payload = {

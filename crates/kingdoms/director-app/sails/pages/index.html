@@ -199,16 +199,14 @@
       const pts = [];
       for (const t of view.towns || []) {
         if (t.keep) pts.push(t.keep);
-        if (t.flag) pts.push(t.flag);
-        for (const g of t.gates || []) pts.push(g);
+        if (t.flag && t.flag !== t.keep) pts.push(t.flag);
       }
       for (const r of view.raids || []) {
         if (r.camp) pts.push(r.camp);
         if (r.column) pts.push(r.column);
-        if (r.target) pts.push(r.target);
       }
       if (pts.length === 0) {
-        return { minX: -64, maxX: 64, minZ: -64, maxZ: 64 };
+        return { minX: -240, maxX: 240, minZ: -168, maxZ: 168 };
       }
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
       for (const p of pts) {
@@ -217,8 +215,88 @@
         minZ = Math.min(minZ, p.z);
         maxZ = Math.max(maxZ, p.z);
       }
-      const pad = Math.max(80, (maxX - minX + maxZ - minZ) * 0.08);
+      const MIN = 480;
+      const cx = (minX + maxX) / 2;
+      const cz = (minZ + maxZ) / 2;
+      if (maxX - minX < MIN) {
+        minX = cx - MIN / 2;
+        maxX = cx + MIN / 2;
+      }
+      if (maxZ - minZ < MIN) {
+        minZ = cz - MIN / 2;
+        maxZ = cz + MIN / 2;
+      }
+      const aspect = 1000 / 700;
+      let dx = maxX - minX;
+      let dz = maxZ - minZ;
+      if (dx / dz > aspect) {
+        const want = dx / aspect;
+        minZ = cz - want / 2;
+        maxZ = cz + want / 2;
+        dz = want;
+      } else {
+        const want = dz * aspect;
+        minX = cx - want / 2;
+        maxX = cx + want / 2;
+        dx = want;
+      }
+      const pad = Math.max(48, Math.max(dx, dz) * 0.1);
       return { minX: minX - pad, maxX: maxX + pad, minZ: minZ - pad, maxZ: maxZ + pad };
+    }
+
+    function labelBox(lab) {
+      const w = Math.max(48, String(lab.text || "").length * lab.size * 0.62);
+      const h = lab.size + 8;
+      const x = lab.anchor === "end" ? lab.x - w : lab.x;
+      return { x, y: lab.y - lab.size + 2, w, h };
+    }
+
+    function boxesOverlap(a, b) {
+      return a.x < b.x + b.w + 10 && a.x + a.w + 10 > b.x && a.y < b.y + b.h + 4 && a.y + a.h + 4 > b.y;
+    }
+
+    function placeLabels(labels) {
+      const placed = [];
+      const LINE = 18;
+      for (const lab of labels) {
+        let { x, y } = lab;
+        let guard = 0;
+        while (guard++ < 28) {
+          const box = labelBox({ ...lab, x, y });
+          if (!placed.some((p) => boxesOverlap(box, labelBox(p)))) {
+            break;
+          }
+          y += LINE;
+          if (guard === 8) {
+            x += lab.anchor === "end" ? -22 : 22;
+            y = lab.y;
+          }
+        }
+        placed.push({ ...lab, x, y });
+      }
+      return placed;
+    }
+
+    function townCaption(t) {
+      const bits = [t.id, t.owner, `garrison ${t.garrison}`];
+      if (t.raidActive && t.defendersAlive != null) {
+        bits.push(`defenders alive ${t.defendersAlive}`);
+      }
+      if (t.alarm) bits.push("ALARM");
+      if (t.occupyNeed > 0 && t.occupyHold > 0) {
+        bits.push(`hold ${t.occupyHold}/${t.occupyNeed}`);
+      }
+      return bits.join(" · ");
+    }
+
+    function raidCaption(r) {
+      const side = r.raidSide || "";
+      if (r.mustering || (Number(r.raiders) || 0) === 0) {
+        const host = r.army > 0 ? ` · host ${r.army}` : "";
+        return `camp ${side} mustering${host}`.trim();
+      }
+      const vs = r.defendersAlive != null ? r.defendersAlive : r.defenders;
+      return `camp ${side} ${r.raiders} vs ${vs}`.trim();
     }
 
     function project(b, x, z, w, h) {
@@ -254,8 +332,9 @@
       decisions.innerHTML = dec.length
         ? dec.slice().reverse().map((d) => {
             const head = d.explain || d.reason || `${d.kind} ${d.kingdom || ""} ${d.town || ""}`.trim();
+            const skipN = d.kind === "skip" && d.repeat > 1 ? ` × ${d.repeat}` : "";
             const reasons = (d.reasons || []).map((r) => `<div class="muted">${esc(r)}</div>`).join("");
-            return `<li><strong>${esc(d.kind)}</strong> — ${esc(head)}${reasons}</li>`;
+            return `<li><strong>${esc(d.kind)}${esc(skipN)}</strong> — ${esc(head)}${reasons}</li>`;
           }).join("")
         : `<li class="muted">The marshal has not yet spoken.</li>`;
 
@@ -273,12 +352,14 @@
       g.push(`<text x="16" y="24" fill="#5c4630" font-size="13">west ← x → east · north ↑ z south (world)</text>`);
       g.push(`<text x="16" y="${h - 14}" fill="#5c4630" font-size="12">tick ${esc(view.tick || 0)}</text>`);
 
+      const labels = [];
       for (const t of view.towns || []) {
         if (!t.keep) continue;
         const fill = COLOUR[t.owner] || "#5c4630";
         const keep = project(b, t.keep.x, t.keep.z, w, h);
         if (t.alarm) {
-          g.push(`<circle cx="${keep.x}" cy="${keep.y}" r="28" fill="none" stroke="#a33b24" stroke-width="2" opacity="0.8"/>`);
+          g.push(`<circle cx="${keep.x}" cy="${keep.y}" r="34" fill="none" stroke="#a33b24" stroke-width="3" opacity="0.85"/>`);
+          g.push(`<circle cx="${keep.x}" cy="${keep.y}" r="42" fill="none" stroke="#a33b24" stroke-width="1.5" opacity="0.45"/>`);
         }
         for (const gate of t.gates || []) {
           const p = project(b, gate.x, gate.z, w, h);
@@ -289,12 +370,22 @@
           g.push(`<polygon points="${p.x},${p.y - 14} ${p.x + 12},${p.y - 8} ${p.x},${p.y - 2}" fill="${fill}" stroke="#2a1d12"/>`);
           g.push(`<line x1="${p.x}" y1="${p.y - 14}" x2="${p.x}" y2="${p.y + 6}" stroke="#2a1d12" stroke-width="2"/>`);
         }
-        g.push(`<rect x="${keep.x - 9}" y="${keep.y - 9}" width="18" height="18" fill="${fill}" stroke="#2a1d12" stroke-width="1.5"/>`);
-        const hold = t.occupyNeed > 0 && t.occupyHold > 0
-          ? ` hold ${t.occupyHold}/${t.occupyNeed}`
-          : "";
-        const label = `${t.id} · ${t.owner} · garrison ${t.garrison}${t.alarm ? " · ALARM" : ""}${hold}`;
-        g.push(`<text x="${keep.x + 14}" y="${keep.y - 10}" fill="#2a1d12" font-size="12">${esc(label)}</text>`);
+        g.push(`<rect x="${keep.x - 10}" y="${keep.y - 10}" width="20" height="20" fill="${fill}" stroke="#2a1d12" stroke-width="1.5"/>`);
+        if (t.occupyNeed > 0 && t.occupyHold > 0) {
+          const bar = 40;
+          const fillw = bar * Math.min(1, t.occupyHold / t.occupyNeed);
+          g.push(`<rect x="${keep.x - 20}" y="${keep.y + 14}" width="${bar}" height="5" fill="#c9b48a" stroke="#2a1d12"/>`);
+          g.push(`<rect x="${keep.x - 20}" y="${keep.y + 14}" width="${fillw}" height="5" fill="#a33b24"/>`);
+        }
+        const townRight = keep.x > w * 0.82;
+        labels.push({
+          x: townRight ? keep.x - 16 : keep.x + 16,
+          y: keep.y - 12,
+          fill: t.alarm ? "#a33b24" : "#2a1d12",
+          size: 12,
+          anchor: townRight ? "end" : "start",
+          text: townCaption(t),
+        });
       }
 
       for (const r of view.raids || []) {
@@ -302,20 +393,55 @@
         if (r.camp) {
           const p = project(b, r.camp.x, r.camp.z, w, h);
           g.push(`<path d="M ${p.x - 10} ${p.y + 6} L ${p.x} ${p.y - 12} L ${p.x + 10} ${p.y + 6} Z" fill="${fill}" stroke="#2a1d12"/>`);
-          g.push(`<text x="${p.x + 12}" y="${p.y + 4}" fill="#2a1d12" font-size="11">camp ${esc(r.raidSide || "")} ${r.raiders} vs ${r.defenders}</text>`);
+          labels.push({
+            x: p.x - 12,
+            y: p.y + 4,
+            fill: "#2a1d12",
+            size: 11,
+            anchor: "end",
+            text: raidCaption(r),
+          });
+          if (!r.column) {
+            labels.push({
+              x: p.x - 12,
+              y: p.y + 18,
+              fill: "#5c4630",
+              size: 11,
+              anchor: "end",
+              text: "column unknown (abstract front)",
+            });
+          }
         }
         if (r.column) {
           const p = project(b, r.column.x, r.column.z, w, h);
           g.push(`<polygon points="${p.x + 10},${p.y} ${p.x - 6},${p.y - 8} ${p.x - 6},${p.y + 8}" fill="${fill}" stroke="#2a1d12"/>`);
-          g.push(`<text x="${p.x + 12}" y="${p.y - 8}" fill="#2a1d12" font-size="11">column kills ${r.defendersKilled}/${r.raidersKilled}${r.gateBreached ? " · gate down" : ""}</text>`);
-        } else if (r.camp) {
-          const p = project(b, r.camp.x, r.camp.z, w, h);
-          g.push(`<text x="${p.x + 12}" y="${p.y + 16}" fill="#5c4630" font-size="11">column unknown (abstract front)</text>`);
+          labels.push({
+            x: p.x + 12,
+            y: p.y - 8,
+            fill: "#2a1d12",
+            size: 11,
+            anchor: "start",
+            text: `column kills ${r.defendersKilled}/${r.raidersKilled}${r.gateBreached ? " · gate down" : ""}`,
+          });
         }
         if (r.target) {
           const p = project(b, r.target.x, r.target.z, w, h);
           g.push(`<circle cx="${p.x}" cy="${p.y}" r="5" fill="none" stroke="${fill}" stroke-dasharray="3 2"/>`);
         }
+        if (r.occupyNeed > 0 && r.occupyHold > 0 && !r.camp) {
+          labels.push({
+            x: 24,
+            y: 40,
+            fill: "#a33b24",
+            size: 12,
+            text: `hold ${r.occupyHold}/${r.occupyNeed}`,
+          });
+        }
+      }
+
+      for (const lab of placeLabels(labels)) {
+        const anchor = lab.anchor || "start";
+        g.push(`<text x="${lab.x}" y="${lab.y}" fill="${lab.fill}" font-size="${lab.size}" text-anchor="${anchor}">${esc(lab.text)}</text>`);
       }
 
       svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
@@ -342,8 +468,12 @@
       }
     }
 
-    poll();
-    setInterval(poll, POLL_MS);
+    if (window.MAP_SNAPSHOT) {
+      draw(window.MAP_SNAPSHOT);
+    } else {
+      poll();
+      setInterval(poll, POLL_MS);
+    }
   </script>
 </body>
 </html>
