@@ -249,6 +249,14 @@ pub struct WarFront {
     pub towns: Vec<WarTownLine>,
 }
 
+/// One gate on the Sails war map (world XZ, never interpolated).
+#[derive(Clone, Debug)]
+pub struct WarGate {
+    pub kind: String,
+    pub x: i32,
+    pub z: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct WarTownLine {
     pub id: String,
@@ -259,10 +267,31 @@ pub struct WarTownLine {
     pub gate_breached: bool,
     pub keep: (i32, i32),
     pub gate: Option<(i32, i32)>,
+    /// Every planned gate. Empty only when the spawn capital has no plan yet.
+    pub gates: Vec<WarGate>,
+    /// Raid camp when a raid is running. `None` in peacetime.
+    pub camp: Option<(i32, i32)>,
+    /// Mean XZ of living/ghost raiders. `None` when the front is abstract.
+    pub column: Option<(f64, f64)>,
     pub occupy_hold: u32,
     pub occupy_need: u32,
+    /// Ticks on the flag plate needed to flip (`hold_ticks()`, default 200).
+    pub hold_ticks: u32,
+    /// Same as `hold_ticks` (director alias).
+    pub occupy_ticks: u32,
+    /// Defender reclaim ticks. Unrelated to `occupy_need`.
+    pub retake_hold: u32,
+    /// Standing combat garrison (or virtual defenders while mustering).
+    /// The live wired count is `defenders_alive`; this field must not drop
+    /// to 0 just because soldiers have not spawned yet.
+    pub garrison: u32,
     pub defenders: u32,
+    pub defenders_alive: u32,
+    /// Ordered host size (`virt_raiders`). Live bodies are `raiders`.
+    pub army: u32,
     pub raiders: u32,
+    pub defenders_killed: u32,
+    pub raiders_killed: u32,
     pub raid_side: Option<String>,
     pub repair_until: u32,
     pub repair_queued: u32,
@@ -310,6 +339,9 @@ pub struct BattleState {
     pub gate_breached: bool,
     pub occupy_hold: u32,
     pub occupy_need: u32,
+    pub hold_ticks: u32,
+    pub occupy_ticks: u32,
+    pub retake_hold: u32,
     pub ram_hp: f32,
     pub flag: (i32, i32),
     pub flag_status: String,
@@ -1308,6 +1340,9 @@ impl Director {
                     u32::from(r.virt_raiders)
                 })
             }),
+            hold_ticks: hold_ticks(),
+            occupy_ticks: hold_ticks(),
+            retake_hold: war.retake_hold,
             ram_hp: war.ram.as_ref().map_or(0.0, |r| r.hp),
             flag: (war.scene.flag().x, war.scene.flag().z),
             flag_status: flag_status_of(war).to_owned(),
@@ -1360,23 +1395,25 @@ impl Director {
                     .or_else(|| war.scene.gates().first().map(|g| (g.x, g.z)));
                 let live = war.raid.as_ref().is_some_and(|r| r.materialized);
                 let standing = u32::from(PopulationSpec::from_scene(&war.scene).combat_garrison());
-                let raiders = war.raid.as_ref().map_or(0, |r| {
-                    if r.materialized {
-                        r.living.len() as u32
-                    } else {
-                        u32::from(r.virt_raiders)
-                    }
-                });
-                let defenders = if live {
+                let virt_def = war.raid.as_ref().map_or(0, |r| u32::from(r.virt_defenders));
+                let garrison = standing.max(virt_def);
+                let defenders_alive = if live {
                     war.wired
                         .values()
                         .filter(|w| w.faction.is_kingdom())
                         .count() as u32
-                } else if let Some(raid) = war.raid.as_ref() {
-                    u32::from(raid.virt_defenders).max(standing)
                 } else {
-                    standing
+                    0
                 };
+                let army = war.raid.as_ref().map_or(0, |r| u32::from(r.virt_raiders));
+                let raiders = if live {
+                    war.raid.as_ref().map_or(0, |r| r.living.len() as u32)
+                } else {
+                    army
+                };
+                // Director-facing `defenders` stays the standing garrison so a
+                // mustering raid never looks ungarrisoned on /war or the map.
+                let defenders = garrison;
                 WarTownLine {
                     id: war.info_id.clone(),
                     kingdom: war.kingdom.as_str().to_owned(),
@@ -1386,6 +1423,9 @@ impl Director {
                     gate_breached: war.gate_breached,
                     keep: (keep.x, keep.z),
                     gate,
+                    gates: scene_gates(&war.scene),
+                    camp: war.raid.as_ref().map(|r| (r.camp.x, r.camp.z)),
+                    column: raid_column_of(war),
                     occupy_hold: war.occupy_hold,
                     occupy_need: war.raid.as_ref().map_or(3, |r| {
                         capture_need(if r.materialized {
@@ -1394,8 +1434,16 @@ impl Director {
                             u32::from(r.virt_raiders)
                         })
                     }),
+                    hold_ticks: hold_ticks(),
+                    occupy_ticks: hold_ticks(),
+                    retake_hold: war.retake_hold,
+                    garrison,
                     defenders,
+                    defenders_alive,
+                    army,
                     raiders,
+                    defenders_killed: war.defenders_killed,
+                    raiders_killed: war.raiders_killed,
                     raid_side: war.raid.as_ref().map(|r| r.spec.side.as_str().to_owned()),
                     repair_until: war.repair_until,
                     repair_queued: u32::try_from(war.repair_jobs.len() + war.repair_assigned.len())
@@ -2196,6 +2244,7 @@ fn planned_town_line(info: TownInfo) -> WarTownLine {
         (keep.x, keep.z),
         (flag.x, flag.z),
         gate,
+        scene_gates(&scene),
         defenders,
     )
 }
@@ -2211,8 +2260,59 @@ fn spawn_capital_line(seed: u64) -> WarTownLine {
         (pos.x, pos.z),
         (pos.x, pos.z),
         Some((pos.x, pos.z)),
+        vec![WarGate {
+            kind: "town".to_owned(),
+            x: pos.x,
+            z: pos.z,
+        }],
         STANDING_COMBAT_FALLBACK,
     )
+}
+
+fn scene_gates(scene: &TownInfoScene) -> Vec<WarGate> {
+    scene
+        .gates()
+        .iter()
+        .map(|g| WarGate {
+            kind: match g.kind {
+                GateKind::Town => "town".to_owned(),
+                GateKind::Castle => "castle".to_owned(),
+            },
+            x: g.x,
+            z: g.z,
+        })
+        .collect()
+}
+
+/// Mean XZ of real soldier positions. Empty input is unknown, not interpolated.
+#[must_use]
+pub fn raid_column_xz(positions: &[(f64, f64)]) -> Option<(f64, f64)> {
+    if positions.is_empty() {
+        return None;
+    }
+    let n = positions.len() as f64;
+    let x = positions.iter().map(|p| p.0).sum::<f64>() / n;
+    let z = positions.iter().map(|p| p.1).sum::<f64>() / n;
+    Some((x, z))
+}
+
+fn raid_column_of(war: &TownWar) -> Option<(f64, f64)> {
+    let raid = war.raid.as_ref()?;
+    if !raid.materialized {
+        return None;
+    }
+    let mut positions = Vec::new();
+    for w in war.wired.values() {
+        if w.raider {
+            positions.push((w.x, w.z));
+        }
+    }
+    for g in &raid.ghosts {
+        if g.raider {
+            positions.push((g.x, g.z));
+        }
+    }
+    raid_column_xz(&positions)
 }
 
 fn idle_town_line(
@@ -2221,6 +2321,7 @@ fn idle_town_line(
     keep: (i32, i32),
     flag: (i32, i32),
     gate: Option<(i32, i32)>,
+    gates: Vec<WarGate>,
     defenders: u32,
 ) -> WarTownLine {
     WarTownLine {
@@ -2232,10 +2333,21 @@ fn idle_town_line(
         gate_breached: false,
         keep,
         gate,
+        gates,
+        camp: None,
+        column: None,
         occupy_hold: 0,
         occupy_need: 3,
+        hold_ticks: hold_ticks(),
+        occupy_ticks: hold_ticks(),
+        retake_hold: 0,
+        garrison: defenders,
         defenders,
+        defenders_alive: 0,
+        army: 0,
         raiders: 0,
+        defenders_killed: 0,
+        raiders_killed: 0,
         raid_side: None,
         repair_until: 0,
         repair_queued: 0,
@@ -12486,6 +12598,15 @@ mod tests {
     }
 
     #[test]
+    fn raid_column_is_mean_of_real_positions_and_empty_is_none() {
+        assert_eq!(raid_column_xz(&[]), None);
+        assert_eq!(
+            raid_column_xz(&[(10.0, 20.0), (30.0, 40.0)]),
+            Some((20.0, 30.0))
+        );
+    }
+
+    #[test]
     fn capture_scars_then_ruins_and_builders_step_back() {
         let id = "director-capture-damage:0:0";
         crate::damage::set_damage_state(id, crate::damage::DamageState::Intact);
@@ -12517,6 +12638,8 @@ mod tests {
         assert_eq!(line.owner, "alder");
         assert_eq!(line.kingdom, "alder");
         assert!(line.defenders >= 8, "defenders={}", line.defenders);
+        assert_eq!(line.garrison, line.defenders);
+        assert_eq!(line.defenders_alive, 0);
         assert!(!line.raid_active);
         assert_eq!(line.flag_status, "idle");
     }
@@ -13631,6 +13754,9 @@ mod tests {
             gate_breached: true,
             occupy_hold: 40,
             occupy_need: 3,
+            hold_ticks: 200,
+            occupy_ticks: 200,
+            retake_hold: 0,
             ram_hp: 12.0,
             flag: (10, 20),
             flag_status: "capturing".to_owned(),

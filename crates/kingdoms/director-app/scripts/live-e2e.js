@@ -15,6 +15,7 @@ import {
   writeFileSync,
   createWriteStream,
   readFileSync,
+  existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
@@ -24,7 +25,7 @@ import { signatureHeader } from "../src/hmac.js";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CRATE_ROOT = resolve(HERE, "../..");
 const REPO_ROOT = resolve(CRATE_ROOT, "../..");
-const TOKEN = "round27-director-e2e-token-32ch!!";
+const TOKEN = "round28-director-e2e-token-32ch!!";
 const SECRET = TOKEN;
 const SEED = 20261025;
 
@@ -167,6 +168,79 @@ use_tty = false
 `;
 }
 
+function findChrome() {
+  for (const name of [
+    process.env.CHROME_BIN,
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+  ]) {
+    if (!name) {
+      continue;
+    }
+    const r = spawnSync("which", [name], { encoding: "utf8" });
+    if (r.status === 0) {
+      return r.stdout.trim();
+    }
+  }
+  return null;
+}
+
+async function screenshotMap(url, dest, snapshot) {
+  mkdirSync(dirname(dest), { recursive: true });
+  let shotUrl = url;
+  if (snapshot) {
+    const htmlSrc = join(HERE, "../public/map.html");
+    let html = readFileSync(htmlSrc, "utf8");
+    html = html.replace(
+      "<script>",
+      `<script>window.MAP_SNAPSHOT=${JSON.stringify(snapshot)};`,
+    );
+    const htmlPath = dest.replace(/\.png$/, ".shot.html");
+    writeFileSync(htmlPath, html);
+    shotUrl = `file://${htmlPath}`;
+  }
+  const chrome = findChrome();
+  if (chrome) {
+    const r = spawnSync(
+      chrome,
+      [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--hide-scrollbars",
+        "--force-device-scale-factor=1",
+        "--window-size=1400,900",
+        `--screenshot=${dest}`,
+        "--virtual-time-budget=2500",
+        shotUrl,
+      ],
+      { encoding: "utf8", timeout: 45_000 },
+    );
+    if (r.status === 0 && existsSync(dest)) {
+      log(`screenshot ${dest} via ${chrome}`);
+      return dest;
+    }
+    log(`chrome screenshot failed status=${r.status} ${r.stderr || r.stdout || ""}`);
+  }
+  try {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch({ args: ["--no-sandbox"] });
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await page.goto(shotUrl, { waitUntil: "networkidle", timeout: 20_000 });
+    await page.waitForTimeout(1500);
+    await page.screenshot({ path: dest, fullPage: true });
+    await browser.close();
+    log(`screenshot ${dest} via playwright`);
+    return dest;
+  } catch (err) {
+    log(`playwright screenshot failed: ${err && err.message ? err.message : err}`);
+  }
+  throw new Error(`could not capture ${dest} from ${url}`);
+}
+
 function pickPort() {
   return new Promise((resolve) => {
     const s = createServer();
@@ -212,9 +286,9 @@ async function main() {
     process.env.KINGDOMS_ARTIFACT_DIR ||
     "/opt/cursor/artifacts";
   mkdirSync(artifactDir, { recursive: true });
-  const e2eLog = join(artifactDir, "round27-e2e.log");
-  const decisionLog = join(artifactDir, "round27-decision-trace.log");
-  const trafficLog = join(artifactDir, "round27-traffic.json");
+  const e2eLog = join(artifactDir, "round28-e2e.log");
+  const decisionLog = join(artifactDir, "round28-decision-trace.log");
+  const trafficLog = join(artifactDir, "round28-traffic.json");
   writeFileSync(e2eLog, "");
   globalThis.__e2eLog = createWriteStream(e2eLog, { flags: "a" });
 
@@ -447,6 +521,19 @@ async function main() {
       )}`,
     );
 
+    const mapUrl = `http://127.0.0.1:${directorPort}/map`;
+    await waitFor(
+      async () => {
+        const map = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+        return map.status === 200 && (map.json?.towns || []).length > 0 ? map.json : null;
+      },
+      { timeoutMs: 30_000, label: "map.json towns" },
+    );
+    const peaceMap = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+    writeFileSync(join(artifactDir, "round28-peacetime.json"), `${JSON.stringify(peaceMap.json, null, 2)}\n`);
+    await screenshotMap(mapUrl, join(artifactDir, "round28-peacetime.png"), peaceMap.json);
+    log("captured peacetime map");
+
     const launchedAttack = await waitFor(
       async () => {
         const model = await getJson(`http://127.0.0.1:${directorPort}/model`);
@@ -494,6 +581,10 @@ async function main() {
       bothKills: null,
       ravenCapital: false,
       townCaptured: false,
+      midSiegeShot: false,
+      alarmedShot: false,
+      holdShot: false,
+      captureShot: false,
     };
     const outcome = await waitFor(
       async () => {
@@ -524,13 +615,96 @@ async function main() {
         if (owner === "pillager") {
           throw new Error("capital captured by pillager, not the director kingdom");
         }
+        const map = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+        const siege =
+          capital?.raid_active ||
+          (map.json?.raids || []).length > 0 ||
+          capital?.gate_breached ||
+          (capital?.occupy_hold || 0) > 0;
+        const mapTowns = map.json?.towns || [];
+        const mapRaids = map.json?.raids || [];
+        const capitalMap =
+          mapTowns.find((t) => isCapital(t.id)) || mapTowns[0] || {};
+        const raidOnCapital =
+          mapRaids.find((r) => isCapital(r.town)) || mapRaids[0];
+        const garrisonShown = (capitalMap.garrison || 0) > 0;
+        const campNextToTown = Boolean(raidOnCapital?.camp && capitalMap.keep);
+        const alarmed = capitalMap.alarm === true;
+        const richSiege =
+          siege &&
+          garrisonShown &&
+          campNextToTown &&
+          (alarmed ||
+            (raidOnCapital?.raiders || 0) > 0 ||
+            (capitalMap.defendersAlive || 0) > 0 ||
+            raidOnCapital?.mustering === true);
+        const retakeForAlarm = latched.midSiegeShot && alarmed && !latched.alarmedShot;
+        if ((!latched.midSiegeShot && richSiege) || retakeForAlarm) {
+          writeFileSync(
+            join(artifactDir, "round28-mid-siege.json"),
+            `${JSON.stringify(map.json, null, 2)}\n`,
+          );
+          await screenshotMap(
+            mapUrl,
+            join(artifactDir, "round28-mid-siege.png"),
+            map.json,
+          );
+          latched.midSiegeShot = true;
+          if (alarmed) {
+            latched.alarmedShot = true;
+          }
+          log(
+            `captured mid-siege map garrison=${capitalMap.garrison} alarm=${alarmed} mustering=${raidOnCapital?.mustering} camp=${JSON.stringify(raidOnCapital?.camp)}`,
+          );
+        }
+        const holdingTown = mapTowns.find((t) => {
+          const ticks = t.holdTicks || 200;
+          const hold = t.occupyHold || 0;
+          const pct = t.barWidth != null ? t.barWidth : hold / ticks;
+          return hold > 0 && pct > 0.1 && pct < 0.95;
+        });
+        if (!latched.holdShot && holdingTown) {
+          writeFileSync(
+            join(artifactDir, "round28-hold.json"),
+            `${JSON.stringify(map.json, null, 2)}\n`,
+          );
+          await screenshotMap(
+            mapUrl,
+            join(artifactDir, "round28-hold.png"),
+            map.json,
+          );
+          latched.holdShot = true;
+          log(
+            `captured hold map ${holdingTown.id} ${holdingTown.captureCaption || holdingTown.caption} bar=${holdingTown.barWidth}`,
+          );
+        }
+        if (
+          latched.ravenCapital &&
+          latched.townCaptured &&
+          !latched.captureShot
+        ) {
+          writeFileSync(
+            join(artifactDir, "round28-capture.json"),
+            `${JSON.stringify(map.json, null, 2)}\n`,
+          );
+          await screenshotMap(
+            mapUrl,
+            join(artifactDir, "round28-capture.png"),
+            map.json,
+          );
+          latched.captureShot = true;
+          log(
+            `captured after-capture map owner=${owner} towns=${mapTowns.map((t) => `${t.id}:${t.owner}`).join(",")}`,
+          );
+        }
         if (
           launchedAttack.attack &&
           launchedAttack.attack.defenders > 0 &&
           latched.bothKills &&
           soldiers &&
           latched.ravenCapital &&
-          latched.townCaptured
+          latched.townCaptured &&
+          latched.captureShot
         ) {
           return {
             attack: launchedAttack.attack,
@@ -557,6 +731,26 @@ async function main() {
     log(`attacks=${JSON.stringify(outcome.launched)}`);
     log(`fight ${JSON.stringify(outcome.kills)}`);
     log(`capture ${JSON.stringify({ owner: outcome.owner, event: outcome.townCaptured })}`);
+    if (!latched.captureShot) {
+      const captureMap = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+      writeFileSync(
+        join(artifactDir, "round28-capture.json"),
+        `${JSON.stringify(captureMap.json, null, 2)}\n`,
+      );
+      await screenshotMap(
+        mapUrl,
+        join(artifactDir, "round28-capture.png"),
+        captureMap.json,
+      );
+      latched.captureShot = true;
+      log("captured after-capture map (fallback)");
+    }
+    if (!latched.midSiegeShot) {
+      throw new Error("mid-siege map screenshot was not taken");
+    }
+    if (!latched.holdShot) {
+      throw new Error("capture-hold map screenshot was not taken");
+    }
 
     const chatBody = JSON.stringify({
       event: "player_chat",
@@ -592,6 +786,11 @@ async function main() {
     const traffic = await getJson(`http://127.0.0.1:${directorPort}/traffic`);
     writeFileSync(trafficLog, `${JSON.stringify(traffic.json, null, 2)}\n`);
     log(`traffic ${JSON.stringify(traffic.json)}`);
+    const byStatus = traffic.json?.api?.byStatus || {};
+    const unavailable = byStatus["503"] || 0;
+    log(
+      `503s=${unavailable} (POST /attacks plan-not-ready warmup; Retry-After: 2; not the map)`,
+    );
     const hooks = traffic.json?.webhooks || {};
     const received = hooks.received || 0;
     const replay = hooks.replay || 0;

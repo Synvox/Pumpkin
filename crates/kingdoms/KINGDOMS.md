@@ -124,6 +124,7 @@ These live in Pumpkin crates and do nothing when unused:
 crates/kingdoms/
   KINGDOMS.md
   DIRECTOR.md          Sails HTTP / webhook contract (round 26)
+  director-app/        Sails/Node AI director + public parchment war map
   openapi.yaml         machine-readable copy of that contract
   src/lib.rs           install() + WorldInit attach
   src/http.rs          authenticated director API (localhost by default)
@@ -453,7 +454,7 @@ Pauses the clock. `{ "kind": "bandit_raid"|"road_raid", "town": "0,0", "size": 8
 | `ram_destroyed` | defenders wreck the ram | |
 | `rout` | a side breaks | |
 | `capture_started` | attackers on the plate begin the hold | `actor` is on-plate count |
-| `capture_progress` | hold advances (every 40 ticks) | `actor` is hold ticks, `other` is need |
+| `capture_progress` | hold advances (every 40 ticks) | `actor` is `occupy_hold.max(retake_hold)` ticks, `other` is `occupy_need` (raiders on the plate, not the hold length). Note is `flag capture {meter}/{hold_ticks}` (`hold_ticks()` default 200). |
 | `capture_paused` | a defender is on or near the plate | |
 | `flag_changed` | the pole banner swaps on flip | |
 | `town_captured` | occupy or retake hold completes | capture and retake share this name; `note` says who |

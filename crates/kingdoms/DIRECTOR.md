@@ -14,16 +14,17 @@ Machine-readable copy: [`openapi.yaml`](openapi.yaml). This is the server side o
 
 No token, or a token shorter than 32 characters, refuses to bind. Bodies over 16 KiB return 413. More than 20 requests per second return 429. Auth is `Authorization: Bearer <token>`, compared in constant time.
 
-Observational GETs (`/war`, `/kingdoms`, `/towns`, `/sieges`, `/army`, `/players`, `/chat`, `/lines`, `/heroes`, `/openapi.yaml`) do **not** pause the in-game war clock. Mutating calls that succeed with a bearer token pause it for 30 s.
+Observational GETs (`/war`, `/war/map`, `/kingdoms`, `/towns`, `/sieges`, `/army`, `/players`, `/chat`, `/lines`, `/heroes`, `/openapi.yaml`) do **not** pause the in-game war clock. Mutating calls that succeed with a bearer token pause it for 30 s.
 
 ## State
 
 | Method | Path | |
 | --- | --- | --- |
-| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes, webhook counters (`enqueued`/`dropped`/`sent`/`failed`/`retried`). Observational. Towns include the spawn capital and any cached plans even while hinterland warmup is still running. Peacetime `defenders` is the standing combat garrison (guards, spearmen, archers, captains, golems), not zero. |
+| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes, webhook counters (`enqueued`/`dropped`/`sent`/`failed`/`retried`). Observational. Towns include the spawn capital and any cached plans even while hinterland warmup is still running. `garrison` / `defenders` is the standing combat garrison (or virtual defenders while mustering), never a live 0 before soldiers spawn. `defenders_alive` is the wired count during a materialized raid. `army` is the ordered host size; `raiders` is living bodies once the raid is live, otherwise `army`. Capture progress is `occupy_hold` ticks toward `hold_ticks` (alias `occupy_ticks`, from `hold_ticks()`, default 200). `occupy_need` is raiders required on the plate, not the hold length. `retake_hold` is defender reclaim ticks. Each town also has `gates`, `camp` / `column` (null unless a raid is live with real soldier positions), and `defenders_killed` / `raiders_killed`. |
+| GET | `/war/map` | Compact observational snapshot for a war map: towns (keep, gates, flag, garrison, defenders_alive, alarm, occupy_hold / hold_ticks / occupy_need) and active raids (camp, column, target, army/live counts, mustering, kills, gate breached). `column` is the mean XZ of living/ghost raiders; it is omitted (null) for abstract fronts so the map never interpolates a march. |
 | GET | `/state` | Battles, players, squads, morale, events, army, webhook counters. Pauses the clock. |
 | GET | `/kingdoms` | `{ kingdoms: [{ id, score, towns, garrison }] }` for alder, raven, pillager. |
-| GET | `/towns` | Towns with `owner`, `occupy_hold` / `occupy_need` (capture progress), `defenders` (garrison). |
+| GET | `/towns` | Towns with `owner`, `occupy_hold` / `hold_ticks` / `occupy_need` (plate ticks, hold length, raiders needed), `defenders` (garrison). |
 | GET | `/towns/{id}` | One battle object. 404 if unknown. |
 | GET | `/sieges` | Towns with `raid_active: true`. |
 | GET | `/army` | `{ size, defenders, live_budget, spawn_batch, overridden }`. |

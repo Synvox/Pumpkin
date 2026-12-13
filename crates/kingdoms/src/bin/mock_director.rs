@@ -633,6 +633,7 @@ async fn main() -> ExitCode {
 
     for path in [
         "/war",
+        "/war/map",
         "/kingdoms",
         "/towns",
         "/sieges",

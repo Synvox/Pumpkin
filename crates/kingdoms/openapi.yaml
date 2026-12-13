@@ -6,9 +6,10 @@ info:
     Authenticated HTTP surface on the Minecraft server for an external AI game
     director (Sails). Off unless `KINGDOMS_HTTP_TOKEN` (or `KINGDOMS_DIRECTOR_TOKEN`)
     is at least 32 characters. Binds `127.0.0.1:8742` by default so a Cloudflare
-    Tunnel can expose it. Observational GETs (`/war`, `/kingdoms`, `/towns`,
-    `/sieges`, `/army`, `/players`, `/chat`, `/lines`, `/heroes`, `/openapi.yaml`)
-    authenticate but do not pause the in-game war clock. Mutating calls do for 30 s.
+    Tunnel can expose it. Observational GETs (`/war`, `/war/map`, `/kingdoms`,
+    `/towns`, `/sieges`, `/army`, `/players`, `/chat`, `/lines`, `/heroes`,
+    `/openapi.yaml`) authenticate but do not pause the in-game war clock.
+    Mutating calls do for 30 s.
 servers:
   - url: http://127.0.0.1:8742
 security:
@@ -31,10 +32,16 @@ components:
         kingdom: { type: string, example: alder }
         owner: { type: string, example: alder }
         raid_active: { type: boolean }
-        occupy_hold: { type: integer }
-        occupy_need: { type: integer }
-        defenders: { type: integer, description: Standing combat garrison in peacetime, live wired count during a materialized raid }
-        raiders: { type: integer }
+        occupy_hold: { type: integer, description: Ticks on the flag plate toward a flip (0..hold_ticks). Not raiders-needed. }
+        occupy_need: { type: integer, description: Raiders required on the plate (capture_need), not the hold length }
+        hold_ticks: { type: integer, description: Ticks needed to flip the flag (hold_ticks(), default 200) }
+        occupy_ticks: { type: integer, description: Same as hold_ticks }
+        retake_hold: { type: integer, description: Defender reclaim ticks on the plate }
+        garrison: { type: integer, description: Standing combat garrison (or virtual defenders while mustering) }
+        defenders: { type: integer, description: Same as garrison; director-facing standing count }
+        defenders_alive: { type: integer, description: Live wired defenders during a materialized raid }
+        army: { type: integer, description: Ordered host size }
+        raiders: { type: integer, description: Living raiders once materialized, otherwise army }
         raid_side: { type: string, nullable: true }
         flag_status: { type: string }
         live: { type: boolean }
@@ -132,6 +139,18 @@ paths:
       responses:
         "200":
           description: War map
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /war/map:
+    get:
+      tags: [state]
+      summary: Compact war-map snapshot (does not pause the war clock)
+      description: >
+        Towns with keep/gates/flag/garrison/alarm/capture hold, plus active
+        raids with camp, column (real soldier mean, never interpolated),
+        target, counts, kills, and gate_breached.
+      responses:
+        "200":
+          description: Compact map
         "401": { $ref: "#/components/responses/Unauthorized" }
   /state:
     get:

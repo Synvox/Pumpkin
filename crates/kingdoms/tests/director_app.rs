@@ -35,6 +35,7 @@ fn director_app_unit_tests() {
         "test/strategy.test.js",
         "test/backoff.test.js",
         "test/loop.test.js",
+        "test/map-view.test.js",
     ]);
     eprintln!("{text}");
     assert_eq!(code, 0, "director-app node tests failed:\n{text}");

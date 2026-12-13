@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The War Map of Alder and Raven</title>
+  <style>
+    :root {
+      --parchment: #e8d5b0;
+      --parchment-dark: #c9b48a;
+      --ink: #2a1d12;
+      --ink-faint: #5c4630;
+      --rule: #8a6a3b;
+      --alder: #2d5a27;
+      --alder-gold: #c9a227;
+      --raven: #1c2a4a;
+      --raven-silver: #c5c9d4;
+      --pillager: #3a2a2a;
+      --pillager-ash: #7a6a4a;
+      --alarm: #a33b24;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: #3d2a16;
+      color: var(--ink);
+      font-family: Palatino, "Palatino Linotype", "Book Antiqua", Georgia, serif;
+    }
+    body {
+      background:
+        radial-gradient(ellipse at 20% 10%, #5a3d22 0%, transparent 50%),
+        radial-gradient(ellipse at 80% 90%, #2a1a0c 0%, transparent 55%),
+        #3d2a16;
+    }
+    header {
+      padding: 1.1rem 1.5rem 0.6rem;
+      text-align: center;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(1.4rem, 3vw, 2.1rem);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 0.25rem 0 0;
+      font-style: italic;
+      color: var(--ink-faint);
+    }
+    #banner {
+      margin: 0.7rem auto 0;
+      max-width: 52rem;
+      padding: 0.4rem 0.9rem;
+      border: 1px solid var(--rule);
+      background: rgba(255, 248, 230, 0.55);
+      font-size: 0.95rem;
+    }
+    #banner.live { border-color: var(--alder); }
+    #banner.stale { border-color: var(--alder-gold); background: #f3e0b0; }
+    #banner.unreachable { border-color: var(--alarm); background: #f0d0c0; }
+    main {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem);
+      gap: 1rem;
+      padding: 0.8rem 1.2rem 1.4rem;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+    .sheet {
+      background:
+        linear-gradient(180deg, rgba(255,255,255,0.18), transparent 30%),
+        repeating-linear-gradient(90deg, transparent, transparent 11px, rgba(90,60,20,0.03) 12px),
+        var(--parchment);
+      border: 3px solid #5a3d22;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.35), inset 0 0 40px rgba(90,60,20,0.18);
+      position: relative;
+    }
+    .sheet::before, .sheet::after {
+      content: "";
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      border: 2px solid var(--rule);
+      pointer-events: none;
+    }
+    .sheet::before { top: 6px; left: 6px; border-right: 0; border-bottom: 0; }
+    .sheet::after { bottom: 6px; right: 6px; border-left: 0; border-top: 0; }
+    #map-wrap {
+      min-height: 70vh;
+      padding: 0.6rem;
+    }
+    svg { width: 100%; height: 70vh; display: block; }
+    aside { display: flex; flex-direction: column; gap: 0.8rem; }
+    .panel { padding: 0.7rem 0.85rem 0.9rem; max-height: 36vh; overflow: auto; }
+    h2 {
+      margin: 0 0 0.45rem;
+      font-size: 0.95rem;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      border-bottom: 1px solid var(--rule);
+      padding-bottom: 0.25rem;
+    }
+    .scores {
+      display: flex;
+      gap: 0.5rem;
+      justify-content: space-around;
+      padding: 0.5rem 0.8rem 0.7rem;
+    }
+    .score { text-align: center; flex: 1; }
+    .score b { display: block; font-size: 1.4rem; }
+    .alder { color: var(--alder); }
+    .raven { color: var(--raven); }
+    .pillager { color: var(--pillager); }
+    ol, ul { margin: 0; padding-left: 1.1rem; }
+    li { margin: 0.28rem 0; font-size: 0.88rem; line-height: 1.35; }
+    .muted { color: var(--ink-faint); font-style: italic; }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem 1rem;
+      padding: 0.4rem 0.8rem 0.7rem;
+      font-size: 0.82rem;
+    }
+    .swatch {
+      display: inline-block;
+      width: 0.75rem;
+      height: 0.75rem;
+      border: 1px solid var(--ink);
+      margin-right: 0.3rem;
+      vertical-align: -1px;
+    }
+    .swatch.alder { background: var(--alder); }
+    .swatch.raven { background: var(--raven); }
+    .swatch.pillager { background: var(--pillager); }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+      svg, #map-wrap { height: 55vh; min-height: 22rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>The War Map of Alder and Raven</h1>
+    <p class="subtitle">A parchment of keeps, banners, and marching hosts. Drawn from true reports only.</p>
+    <div id="banner" class="unreachable">The scouts have not yet returned.</div>
+  </header>
+  <main>
+    <section class="sheet" id="map-wrap">
+      <svg id="map" viewBox="0 0 1000 700" role="img" aria-label="War map in world coordinates"></svg>
+    </section>
+    <aside>
+      <div class="sheet scores" id="scores">
+        <div class="score alder"><span>Alder</span><b>0</b></div>
+        <div class="score raven"><span>Raven</span><b>0</b></div>
+        <div class="score pillager"><span>Pillager</span><b>0</b></div>
+      </div>
+      <div class="sheet legend">
+        <span><i class="swatch alder"></i>Alder</span>
+        <span><i class="swatch raven"></i>Raven</span>
+        <span><i class="swatch pillager"></i>Pillager</span>
+        <span>□ keep · ∧ gate · ▴ flag · △ camp · › column</span>
+      </div>
+      <div class="sheet panel">
+        <h2>Chronicle</h2>
+        <ol id="timeline"><li class="muted">No sealed events yet.</li></ol>
+      </div>
+      <div class="sheet panel">
+        <h2>Marshal’s counsel</h2>
+        <ul id="decisions"><li class="muted">The marshal has not yet spoken.</li></ul>
+      </div>
+    </aside>
+  </main>
+  <script>
+    const DATA_URL = window.MAP_DATA_URL || "/map.json";
+    const POLL_MS = 3000;
+    const DEFAULT_HOLD_TICKS = 200;
+    const PLOT_W = 1000;
+    const PLOT_H = 700;
+    const PLOT_MARGIN = 12;
+    const KEEP_R = 12;
+    const FLAG_R = 16;
+    const CAMP_R = 14;
+    const COLUMN_R = 12;
+    const svg = document.getElementById("map");
+    const banner = document.getElementById("banner");
+    const timeline = document.getElementById("timeline");
+    const decisions = document.getElementById("decisions");
+    const scoresEl = document.getElementById("scores");
+
+    const COLOUR = {
+      alder: "#2d5a27",
+      raven: "#1c2a4a",
+      pillager: "#3a2a2a",
+    };
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function holdTicksOf(row) {
+      const n = Number(row && (row.holdTicks || row.hold_ticks || row.occupyTicks || row.occupy_ticks));
+      return Number.isFinite(n) && n > 0 ? n : DEFAULT_HOLD_TICKS;
+    }
+
+    function captureBarWidth(hold, ticks) {
+      const h = Number(hold);
+      const t = Number(ticks);
+      if (!Number.isFinite(h) || h <= 0 || !Number.isFinite(t) || t <= 0) return 0;
+      return Math.min(1, Math.max(0, h / t));
+    }
+
+    function townCaption(t) {
+      if (t.caption) return t.caption;
+      const bits = [t.id, t.owner, `garrison ${t.garrison}`];
+      if (t.raidActive && t.defendersAlive != null) bits.push(`defenders alive ${t.defendersAlive}`);
+      if (t.alarm) bits.push("ALARM");
+      if (t.captureCaption) bits.push(t.captureCaption);
+      return bits.join(" · ");
+    }
+
+    function raidCaption(r) {
+      if (r.caption) return r.caption;
+      const side = r.raidSide || "";
+      if (r.mustering || (Number(r.raiders) || 0) === 0) {
+        const host = r.army > 0 ? ` · host ${r.army}` : "";
+        return `camp ${side} mustering${host}`.trim();
+      }
+      const vs = r.defendersAlive != null ? r.defendersAlive : r.defenders;
+      return `camp ${side} ${r.raiders} vs ${vs}`.trim();
+    }
+
+    function boundsOf(view) {
+      const pts = [];
+      const towns = view.towns || [];
+      for (const t of towns) {
+        if (t.keep) pts.push(t.keep);
+        if (t.flag && (t.flag.x !== t.keep?.x || t.flag.z !== t.keep?.z)) pts.push(t.flag);
+      }
+      for (const r of view.raids || []) {
+        if (r.camp) pts.push(r.camp);
+        if (r.column) pts.push(r.column);
+      }
+      if (pts.length === 0) {
+        return { minX: -240, maxX: 240, minZ: -168, maxZ: 168 };
+      }
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const p of pts) {
+        minX = Math.min(minX, p.x);
+        maxX = Math.max(maxX, p.x);
+        minZ = Math.min(minZ, p.z);
+        maxZ = Math.max(maxZ, p.z);
+      }
+      const cx = (minX + maxX) / 2;
+      const cz = (minZ + maxZ) / 2;
+      const uniqueKeeps = new Set(towns.filter((t) => t.keep).map((t) => `${t.keep.x},${t.keep.z}`));
+      const raidPts = (view.raids || []).filter((r) => r.camp || r.column).length;
+      if (uniqueKeeps.size <= 1 && raidPts === 0) {
+        const MIN = 480;
+        if (maxX - minX < MIN) { minX = cx - MIN / 2; maxX = cx + MIN / 2; }
+        if (maxZ - minZ < MIN) { minZ = cz - MIN / 2; maxZ = cz + MIN / 2; }
+      }
+      const aspect = PLOT_W / PLOT_H;
+      let dx = Math.max(1, maxX - minX);
+      let dz = Math.max(1, maxZ - minZ);
+      if (dx / dz > aspect) {
+        const want = dx / aspect;
+        minZ = cz - want / 2; maxZ = cz + want / 2; dz = want;
+      } else {
+        const want = dz * aspect;
+        minX = cx - want / 2; maxX = cx + want / 2; dx = want;
+      }
+      const pad = Math.max(20, Math.max(dx, dz) * 0.04);
+      return { minX: minX - pad, maxX: maxX + pad, minZ: minZ - pad, maxZ: maxZ + pad };
+    }
+
+    function labelBox(lab) {
+      const size = lab.size || 12;
+      const w = Math.max(40, String(lab.text || "").length * size * 0.58);
+      const h = size + 8;
+      const x = lab.anchor === "end" ? lab.x - w : lab.x;
+      return { x, y: lab.y - size + 2, w, h };
+    }
+
+    function boxesOverlap(a, b, pad) {
+      const p = pad == null ? 4 : pad;
+      return a.x < b.x + b.w + p && a.x + a.w + p > b.x && a.y < b.y + b.h + p && a.y + a.h + p > b.y;
+    }
+
+    function markerBoxes(view, b, w, h) {
+      const boxes = [];
+      const add = (cx, cy, r) => boxes.push({ x: cx - r, y: cy - r, w: r * 2, h: r * 2 });
+      for (const t of view.towns || []) {
+        if (!t.keep) continue;
+        const keep = project(b, t.keep.x, t.keep.z, w, h);
+        add(keep.x, keep.y, KEEP_R);
+        if (t.flag) {
+          const f = project(b, t.flag.x, t.flag.z, w, h);
+          add(f.x + 4, f.y - 6, FLAG_R);
+        }
+      }
+      for (const r of view.raids || []) {
+        if (r.camp) {
+          const p = project(b, r.camp.x, r.camp.z, w, h);
+          add(p.x, p.y, CAMP_R);
+        }
+        if (r.column) {
+          const p = project(b, r.column.x, r.column.z, w, h);
+          add(p.x, p.y, COLUMN_R);
+        }
+      }
+      return boxes;
+    }
+
+    function clampLabel(lab, plot) {
+      const box = labelBox(lab);
+      let { x, y, anchor } = lab;
+      if (box.x < PLOT_MARGIN) {
+        if (anchor === "end") { anchor = "start"; x = PLOT_MARGIN; }
+        else x += PLOT_MARGIN - box.x;
+      }
+      const box2 = labelBox({ ...lab, x, y, anchor });
+      if (box2.x + box2.w > plot.w - PLOT_MARGIN) {
+        anchor = "end";
+        x = plot.w - PLOT_MARGIN;
+      }
+      const box3 = labelBox({ ...lab, x, y, anchor });
+      if (box3.y < PLOT_MARGIN) y += PLOT_MARGIN - box3.y;
+      const box4 = labelBox({ ...lab, x, y, anchor });
+      if (box4.y + box4.h > plot.h - PLOT_MARGIN) y -= box4.y + box4.h - (plot.h - PLOT_MARGIN);
+      return { ...lab, x, y, anchor };
+    }
+
+    function placeLabels(labels, markers, plot) {
+      const placed = [];
+      const LINE = 16;
+      for (const raw of labels) {
+        let lab = { ...raw };
+        let guard = 0;
+        while (guard++ < 36) {
+          lab = clampLabel(lab, plot);
+          const box = labelBox(lab);
+          const hitPlaced = placed.some((p) => boxesOverlap(box, labelBox(p)));
+          const hitMark = (markers || []).some((m) => boxesOverlap(box, m, 6));
+          const inPlot = box.x >= PLOT_MARGIN - 0.5 && box.y >= PLOT_MARGIN - 0.5 &&
+            box.x + box.w <= plot.w - PLOT_MARGIN + 0.5 && box.y + box.h <= plot.h - PLOT_MARGIN + 0.5;
+          if (!hitPlaced && !hitMark && inPlot) break;
+          lab.y += LINE;
+          if (guard === 10) { lab.x += lab.anchor === "end" ? -20 : 20; lab.y = raw.y; }
+          if (guard === 20) { lab.anchor = lab.anchor === "end" ? "start" : "end"; lab.x = raw.x; lab.y = raw.y + LINE; }
+        }
+        placed.push(clampLabel(lab, plot));
+      }
+      return placed;
+    }
+
+    function project(b, x, z, w, h) {
+      const dx = b.maxX - b.minX || 1;
+      const dz = b.maxZ - b.minZ || 1;
+      return {
+        x: ((x - b.minX) / dx) * w,
+        y: ((z - b.minZ) / dz) * h,
+      };
+    }
+
+    function draw(view) {
+      const src = view.source || {};
+      banner.className = src.state || "unreachable";
+      banner.textContent = src.message || "The scouts have not yet returned.";
+
+      const sc = view.scores || {};
+      scoresEl.innerHTML = ["alder", "raven", "pillager"]
+        .map((id) => `<div class="score ${id}"><span>${id}</span><b>${esc(sc[id] ?? 0)}</b></div>`)
+        .join("");
+
+      const tl = view.timeline || [];
+      timeline.innerHTML = tl.length
+        ? tl.slice().reverse().map((e) => {
+            const label = e.event.replace(/_/g, " ");
+            const where = e.town || (e.x != null ? `${e.x},${e.z}` : "");
+            const tick = e.tick != null ? ` tick ${e.tick}` : "";
+            return `<li><strong>${esc(label)}</strong>${where ? ` — ${esc(where)}` : ""}${esc(tick)}${e.note ? `<div class="muted">${esc(e.note)}</div>` : ""}</li>`;
+          }).join("")
+        : `<li class="muted">No sealed events yet.</li>`;
+
+      const dec = view.decisions || [];
+      decisions.innerHTML = dec.length
+        ? dec.slice().reverse().map((d) => {
+            const head = d.explain || d.reason || `${d.kind} ${d.kingdom || ""} ${d.town || ""}`.trim();
+            const skipN = d.kind === "skip" && d.repeat > 1 ? ` × ${d.repeat}` : "";
+            const reasons = (d.reasons || []).map((r) => `<div class="muted">${esc(r)}</div>`).join("");
+            return `<li><strong>${esc(d.kind)}${esc(skipN)}</strong> — ${esc(head)}${reasons}</li>`;
+          }).join("")
+        : `<li class="muted">The marshal has not yet spoken.</li>`;
+
+      const w = PLOT_W, h = PLOT_H;
+      const b = boundsOf(view);
+      const plot = { w, h };
+      const markers = markerBoxes(view, b, w, h);
+      const ns = "http://www.w3.org/2000/svg";
+      const g = [];
+      g.push(`<rect width="${w}" height="${h}" fill="#e8d5b0"/>`);
+      for (let i = 0; i < 8; i++) {
+        const y = (h / 8) * i;
+        const x = (w / 8) * i;
+        g.push(`<line x1="0" y1="${y}" x2="${w}" y2="${y}" stroke="#c9b48a" stroke-width="1"/>`);
+        g.push(`<line x1="${x}" y1="0" x2="${x}" y2="${h}" stroke="#c9b48a" stroke-width="1"/>`);
+      }
+      g.push(`<text x="16" y="24" fill="#5c4630" font-size="13">west ← x → east · north ↑ z south (world)</text>`);
+      g.push(`<text x="16" y="${h - 14}" fill="#5c4630" font-size="12">tick ${esc(view.tick || 0)}</text>`);
+
+      const labels = [];
+      for (const t of view.towns || []) {
+        if (!t.keep) continue;
+        const fill = COLOUR[t.owner] || "#5c4630";
+        const keep = project(b, t.keep.x, t.keep.z, w, h);
+        if (t.alarm) {
+          g.push(`<circle cx="${keep.x}" cy="${keep.y}" r="34" fill="none" stroke="#a33b24" stroke-width="3" opacity="0.85"/>`);
+          g.push(`<circle cx="${keep.x}" cy="${keep.y}" r="42" fill="none" stroke="#a33b24" stroke-width="1.5" opacity="0.45"/>`);
+        }
+        for (const gate of t.gates || []) {
+          const p = project(b, gate.x, gate.z, w, h);
+          g.push(`<path d="M ${p.x - 6} ${p.y + 6} L ${p.x} ${p.y - 8} L ${p.x + 6} ${p.y + 6} Z" fill="none" stroke="${fill}" stroke-width="2"/>`);
+        }
+        if (t.flag) {
+          const p = project(b, t.flag.x, t.flag.z, w, h);
+          g.push(`<polygon points="${p.x},${p.y - 14} ${p.x + 12},${p.y - 8} ${p.x},${p.y - 2}" fill="${fill}" stroke="#2a1d12"/>`);
+          g.push(`<line x1="${p.x}" y1="${p.y - 14}" x2="${p.x}" y2="${p.y + 6}" stroke="#2a1d12" stroke-width="2"/>`);
+        }
+        g.push(`<rect x="${keep.x - 10}" y="${keep.y - 10}" width="20" height="20" fill="${fill}" stroke="#2a1d12" stroke-width="1.5"/>`);
+        const hold = (t.occupyHold > 0 ? t.occupyHold : t.retakeHold) || 0;
+        const ticks = holdTicksOf(t);
+        const barFrac = t.barWidth != null ? t.barWidth : captureBarWidth(hold, ticks);
+        if (barFrac > 0) {
+          const bar = 40;
+          const fillw = bar * Math.min(1, Math.max(0, barFrac));
+          g.push(`<rect x="${keep.x - 20}" y="${keep.y + 14}" width="${bar}" height="5" fill="#c9b48a" stroke="#2a1d12"/>`);
+          g.push(`<rect x="${keep.x - 20}" y="${keep.y + 14}" width="${fillw}" height="5" fill="#a33b24"/>`);
+        }
+        const east = keep.x > w * 0.82;
+        labels.push({
+          x: east ? keep.x - (KEEP_R + FLAG_R) : keep.x + KEEP_R + FLAG_R,
+          y: keep.y - 8,
+          fill: t.alarm ? "#a33b24" : "#2a1d12",
+          size: 12,
+          anchor: east ? "end" : "start",
+          text: townCaption(t),
+        });
+      }
+
+      for (const r of view.raids || []) {
+        const fill = COLOUR[r.raidSide] || "#7a6a4a";
+        if (r.camp) {
+          const p = project(b, r.camp.x, r.camp.z, w, h);
+          g.push(`<path d="M ${p.x - 10} ${p.y + 6} L ${p.x} ${p.y - 12} L ${p.x + 10} ${p.y + 6} Z" fill="${fill}" stroke="#2a1d12"/>`);
+          labels.push({
+            x: p.x + CAMP_R + 4,
+            y: p.y + CAMP_R + 12,
+            fill: "#2a1d12",
+            size: 11,
+            anchor: "start",
+            text: raidCaption(r),
+          });
+          if (!r.column) {
+            labels.push({
+              x: p.x + CAMP_R + 4,
+              y: p.y + CAMP_R + 26,
+              fill: "#5c4630",
+              size: 11,
+              anchor: "start",
+              text: "column unknown (abstract front)",
+            });
+          }
+        }
+        if (r.column) {
+          const p = project(b, r.column.x, r.column.z, w, h);
+          g.push(`<polygon points="${p.x + 10},${p.y} ${p.x - 6},${p.y - 8} ${p.x - 6},${p.y + 8}" fill="${fill}" stroke="#2a1d12"/>`);
+          labels.push({
+            x: p.x + COLUMN_R + 4,
+            y: p.y - COLUMN_R - 4,
+            fill: "#2a1d12",
+            size: 11,
+            anchor: "start",
+            text: r.columnCaption || `column kills ${r.defendersKilled}/${r.raidersKilled}${r.gateBreached ? " · gate down" : ""}`,
+          });
+        }
+        if (r.target) {
+          const p = project(b, r.target.x, r.target.z, w, h);
+          g.push(`<circle cx="${p.x}" cy="${p.y}" r="5" fill="none" stroke="${fill}" stroke-dasharray="3 2"/>`);
+        }
+        if (r.captureCaption && !r.camp) {
+          labels.push({
+            x: 24,
+            y: 40,
+            fill: "#a33b24",
+            size: 12,
+            anchor: "start",
+            text: r.captureCaption,
+          });
+        }
+      }
+
+      for (const lab of placeLabels(labels, markers, plot)) {
+        const anchor = lab.anchor || "start";
+        g.push(`<text x="${lab.x}" y="${lab.y}" fill="${lab.fill}" font-size="${lab.size}" text-anchor="${anchor}">${esc(lab.text)}</text>`);
+      }
+
+      svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+      svg.innerHTML = g.join("");
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch(DATA_URL, { cache: "no-store" });
+        const view = await res.json();
+        draw(view);
+      } catch (err) {
+        draw({
+          source: {
+            state: "unreachable",
+            message: `The scouts cannot reach the chronicle (${err && err.message ? err.message : err}).`,
+          },
+          scores: { alder: 0, raven: 0, pillager: 0 },
+          towns: [],
+          raids: [],
+          timeline: [],
+          decisions: [],
+        });
+      }
+    }
+
+    if (window.MAP_SNAPSHOT) {
+      draw(window.MAP_SNAPSHOT);
+    } else {
+      poll();
+      setInterval(poll, POLL_MS);
+    }
+  </script>
+</body>
+</html>

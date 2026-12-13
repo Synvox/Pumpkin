@@ -101,6 +101,8 @@ export class Director {
     const war = await this.client.get("/war");
     if (war.status === 200) {
       this.model.applyWar(war.json);
+    } else {
+      this.model.lastError = `GET /war ${war.status || "failed"}`;
     }
     const kingdoms = await this.client.get("/kingdoms");
     if (kingdoms.status === 200) {

@@ -224,6 +224,15 @@ test("plan-not-ready 503 does not start the attack cooldown", async () => {
   assert.equal(dir.launched.length, 1);
 });
 
+test("empty /war does not probe town 0,0", async () => {
+  const state = { towns: [], calls: [], attacks: [], chat: [] };
+  const { dir, trace } = directorWith(state);
+  const out = await dir.tick();
+  assert.equal(state.attacks.length, 0);
+  assert.equal((out.decisions || []).length, 0);
+  assert.match(trace.dump(), /waiting for plan cache/);
+});
+
 test("409 already resolved refreshes /war and does not retry that town", async () => {
   const warTowns = [
     { id: "seed:0:0", owner: "alder", raid_active: false, defenders: 20 },

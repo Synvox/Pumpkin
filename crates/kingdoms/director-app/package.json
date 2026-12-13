@@ -1,6 +1,6 @@
 {
   "name": "kingdoms-director-app",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "private": true,
   "type": "module",
   "description": "Sails AI game director for the Pumpkin kingdoms HTTP API.",
