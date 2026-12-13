@@ -312,6 +312,34 @@ pub fn request_plan(seed: u64, cell_x: i32, cell_z: i32) {
     }
 }
 
+/// Move a cell to the front of the plan queue so an HTTP attack on it
+/// does not wait behind hinterland warmup cells. No-op if already generating.
+pub fn prioritize_plan(seed: u64, cell_x: i32, cell_z: i32) {
+    if cached_plan(seed, cell_x, cell_z).is_some()
+        || cached_town_info(seed, cell_x, cell_z).is_some()
+    {
+        return;
+    }
+    ensure_worker();
+    let job = (seed, cell_x, cell_z);
+    let (lock, cond) = queue();
+    let mut q = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if q.jobs.iter().any(|j| *j == job) {
+        q.jobs.retain(|j| *j != job);
+        q.jobs.push_front(job);
+        cond.notify_one();
+        return;
+    }
+    if q.pending.contains(&job) {
+        return;
+    }
+    q.pending.insert(job);
+    q.jobs.push_front(job);
+    cond.notify_one();
+}
+
 fn warmup_cells(seed: u64, spawn_x: i32, spawn_z: i32, extra: &[(i32, i32)]) -> Vec<(i32, i32)> {
     let spawn = town_containing(seed, spawn_x, spawn_z);
     let mut cells = HashSet::new();

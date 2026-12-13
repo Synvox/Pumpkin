@@ -226,16 +226,35 @@ pub fn faction_from_tags(entity: &pumpkin_core::entity::Entity) -> Option<Factio
         .scoreboard_tags
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if tags.iter().any(|t| t == TAG_RAIDER) {
-        return Some(Faction::Pillager);
-    }
-    for tag in tags.iter() {
-        if let Some(rest) = tag.strip_prefix(&format!("{TAG_KINGDOM}:")) {
-            return Some(Faction::Kingdom(KingdomId::new(rest)));
+    faction_from_tag_strs(tags.iter().map(String::as_str))
+}
+
+/// Kingdom soldiers on a march also carry `kingdoms:raider`. That tag means
+/// "attacking column", not pillager, when a kingdom tag is present. Otherwise
+/// a raven siege scores as pillager on the flag plate.
+pub(crate) fn faction_from_tag_strs<'a, I>(tags: I) -> Option<Faction>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut raider = false;
+    let mut kingdom = None;
+    let mut citizen = false;
+    for tag in tags {
+        if tag == TAG_RAIDER {
+            raider = true;
+        } else if tag == TAG_CITIZEN || tag == TAG_GOLEM {
+            citizen = true;
+        } else if let Some(rest) = tag.strip_prefix("kingdoms:kingdom:") {
+            kingdom = Some(rest);
         }
     }
-    if tags.iter().any(|t| t == TAG_CITIZEN || t == TAG_GOLEM) {
-        // Citizen without a kingdom tag: treat as allied to nobody extra.
+    if let Some(name) = kingdom {
+        return Some(Faction::Kingdom(KingdomId::new(name)));
+    }
+    if raider {
+        return Some(Faction::Pillager);
+    }
+    if citizen {
         return Some(Faction::Neutral);
     }
     None
@@ -346,6 +365,18 @@ mod tests {
         assert!(!is_hostile(&Faction::Neutral, &alder()));
         assert!(!is_hostile(&alder(), &Faction::Neutral));
         assert!(!is_allied(&Faction::Neutral, &Faction::Neutral));
+    }
+
+    #[test]
+    fn kingdom_marchers_keep_their_banner() {
+        assert!(matches!(
+            faction_from_tag_strs(["kingdoms:raider", "kingdoms:kingdom:raven"]),
+            Some(Faction::Kingdom(k)) if k.as_str() == "raven"
+        ));
+        assert!(matches!(
+            faction_from_tag_strs(["kingdoms:raider"]),
+            Some(Faction::Pillager)
+        ));
     }
 
     #[test]

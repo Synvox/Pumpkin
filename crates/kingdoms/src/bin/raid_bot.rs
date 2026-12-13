@@ -357,7 +357,7 @@ impl Bot {
         let keep_id = CKeepAlive::to_id(CURRENT_MC_VERSION);
         let mut saw_play_login = false;
         let mut saw_initial_pos = false;
-        let play_deadline = Instant::now() + Duration::from_secs(15);
+        let play_deadline = Instant::now() + Duration::from_secs(30);
         while !(saw_play_login && saw_initial_pos) {
             if Instant::now() > play_deadline {
                 return Err(format!(
@@ -1432,7 +1432,7 @@ async fn main() -> ExitCode {
         "joined at {}, {}, {}",
         bot.position.x, bot.position.y, bot.position.z
     );
-    let stand = Vector3::new(args.x, args.y, args.z);
+    let mut stand = Vector3::new(args.x, args.y, args.z);
     let skip_walk = args
         .commands
         .iter()
@@ -1572,6 +1572,17 @@ async fn main() -> ExitCode {
             Err(_) => {}
         }
         if last_stand.elapsed() >= Duration::from_secs(2) {
+            if bot.last_tp.elapsed() < Duration::from_secs(4) {
+                let dx = bot.position.x - stand.x;
+                let dz = bot.position.z - stand.z;
+                if dx * dx + dz * dz > 64.0 {
+                    stand = bot.position;
+                    println!(
+                        "stand follows TELEPORT {}, {}, {}",
+                        stand.x, stand.y, stand.z
+                    );
+                }
+            }
             if let Err(err) = bot.move_to(stand).await {
                 eprintln!("move failed: {err}");
                 return ExitCode::from(1);
