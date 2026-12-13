@@ -290,6 +290,7 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/state", get(get_state))
         .route("/war", get(get_war))
+        .route("/war/map", get(get_war_map))
         .route("/kingdoms", get(get_kingdoms))
         .route("/towns", get(get_towns))
         .route("/towns/{id}", get(get_town))
@@ -384,6 +385,14 @@ async fn get_war(State(state): State<AppState>, headers: HeaderMap) -> Response 
         return err;
     }
     json_ok(war_json())
+}
+
+/// Compact observational snapshot for the Sails war map. Does not pause the clock.
+async fn get_war_map(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(err) = gate_observe(&headers, &state) {
+        return err;
+    }
+    json_ok(war_map_json())
 }
 
 async fn get_kingdoms(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -975,6 +984,98 @@ fn battle_json(b: &director::BattleState) -> Value {
     value
 }
 
+fn xz_i(x: i32, z: i32) -> Value {
+    json!({ "x": x, "z": z })
+}
+
+fn xz_f(x: f64, z: f64) -> Value {
+    json!({ "x": x, "z": z })
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn town_line_json(t: &director::WarTownLine) -> Value {
+    let mut town = json!({
+        "id": t.id,
+        "kingdom": t.kingdom,
+        "owner": t.owner,
+        "alarm": t.alarm,
+        "raid_active": t.raid_active,
+        "gate_breached": t.gate_breached,
+        "keep": xz_i(t.keep.0, t.keep.1),
+        "gate": t.gate.map(|(x, z)| xz_i(x, z)),
+        "gates": t.gates.iter().map(|g| json!({
+            "kind": g.kind,
+            "x": g.x,
+            "z": g.z,
+        })).collect::<Vec<_>>(),
+        "camp": t.camp.map(|(x, z)| xz_i(x, z)),
+        "column": t.column.map(|(x, z)| xz_f(x, z)),
+        "occupy_hold": t.occupy_hold,
+        "occupy_need": t.occupy_need,
+        "defenders": t.defenders,
+        "raiders": t.raiders,
+        "defenders_killed": t.defenders_killed,
+        "raiders_killed": t.raiders_killed,
+        "raid_side": t.raid_side,
+        "repair_until": t.repair_until,
+        "repair_queued": t.repair_queued,
+        "repair_placed": t.repair_placed,
+        "repair_pct": t.repair_pct,
+        "repair_started": t.repair_started,
+        "live": t.live,
+        "flag": xz_i(t.flag.0, t.flag.1),
+        "flag_status": t.flag_status,
+        "flag_paused": t.flag_paused,
+        "flag_attackers": t.flag_attackers,
+        "flag_defenders": t.flag_defenders,
+        "morale": t.morale,
+        "bounty": t.bounty,
+        "cutoff": t.cutoff,
+        "explosions": t.explosions,
+        "sappers_planted": t.sappers_planted,
+        "sappers_detonated": t.sappers_detonated,
+        "blast_destroyed": t.blast_destroyed,
+        "blast_queued": t.blast_queued,
+    });
+    insert_siege_tactics(
+        &mut town,
+        &t.approach,
+        &t.gate_state,
+        t.gate_hp,
+        t.ladders_placed,
+        t.ladders_toppled,
+        t.ram_hits,
+        t.gate_breaks,
+        t.gate_repairs,
+    );
+    town
+}
+
+fn raid_line_json(t: &director::WarTownLine) -> Value {
+    json!({
+        "town": t.id,
+        "camp": t.camp.map(|(x, z)| xz_i(x, z)),
+        "column": t.column.map(|(x, z)| xz_f(x, z)),
+        "target": t.gate.map_or_else(|| xz_i(t.keep.0, t.keep.1), |(x, z)| xz_i(x, z)),
+        "raiders": t.raiders,
+        "defenders": t.defenders,
+        "raiders_killed": t.raiders_killed,
+        "defenders_killed": t.defenders_killed,
+        "gate_breached": t.gate_breached,
+        "raid_side": t.raid_side,
+        "live": t.live,
+        "occupy_hold": t.occupy_hold,
+        "occupy_need": t.occupy_need,
+    })
+}
+
 fn war_json() -> Value {
     let front = director::war_front();
     json!({
@@ -987,56 +1088,52 @@ fn war_json() -> Value {
             "last_tick": front.last_clock_tick,
         },
         "next_raid_id": front.next_raid_id,
-        "towns": front.towns.iter().map(|t| {
-            let mut town = json!({
-                "id": t.id,
-                "kingdom": t.kingdom,
-                "owner": t.owner,
-                "alarm": t.alarm,
-                "raid_active": t.raid_active,
-                "gate_breached": t.gate_breached,
-                "keep": { "x": t.keep.0, "z": t.keep.1 },
-                "gate": t.gate.map(|(x, z)| json!({ "x": x, "z": z })),
-                "occupy_hold": t.occupy_hold,
-                "occupy_need": t.occupy_need,
-                "defenders": t.defenders,
-                "raiders": t.raiders,
-                "raid_side": t.raid_side,
-                "repair_until": t.repair_until,
-                "repair_queued": t.repair_queued,
-                "repair_placed": t.repair_placed,
-                "repair_pct": t.repair_pct,
-                "repair_started": t.repair_started,
-                "live": t.live,
-                "flag": { "x": t.flag.0, "z": t.flag.1 },
-                "flag_status": t.flag_status,
-                "flag_paused": t.flag_paused,
-                "flag_attackers": t.flag_attackers,
-                "flag_defenders": t.flag_defenders,
-                "morale": t.morale,
-                "bounty": t.bounty,
-                "cutoff": t.cutoff,
-                "explosions": t.explosions,
-                "sappers_planted": t.sappers_planted,
-                "sappers_detonated": t.sappers_detonated,
-                "blast_destroyed": t.blast_destroyed,
-                "blast_queued": t.blast_queued,
-            });
-            insert_siege_tactics(
-                &mut town,
-                &t.approach,
-                &t.gate_state,
-                t.gate_hp,
-                t.ladders_placed,
-                t.ladders_toppled,
-                t.ram_hits,
-                t.gate_breaks,
-                t.gate_repairs,
-            );
-            town
-        }).collect::<Vec<_>>(),
+        "towns": front.towns.iter().map(town_line_json).collect::<Vec<_>>(),
         "fronts": front.fronts,
         "heroes": director::all_heroes().iter().map(hero_json).collect::<Vec<_>>(),
+        "webhook": webhook_json(),
+    })
+}
+
+/// Compact front-line snapshot. Observational; built from the same `war_front`
+/// cache as `GET /war` (no extra world reads, nothing invented).
+fn war_map_json() -> Value {
+    let front = director::war_front();
+    let raids: Vec<Value> = front
+        .towns
+        .iter()
+        .filter(|t| t.raid_active)
+        .map(raid_line_json)
+        .collect();
+    json!({
+        "tick": front.tick,
+        "as_of_ms": unix_millis(),
+        "scores": front.scores,
+        "clock": {
+            "enabled": front.clock_enabled,
+            "period": front.clock_period,
+            "overridden": front.clock_overridden,
+            "last_tick": front.last_clock_tick,
+        },
+        "towns": front.towns.iter().map(|t| json!({
+            "id": t.id,
+            "kingdom": t.kingdom,
+            "owner": t.owner,
+            "alarm": t.alarm,
+            "keep": xz_i(t.keep.0, t.keep.1),
+            "gates": t.gates.iter().map(|g| json!({
+                "kind": g.kind,
+                "x": g.x,
+                "z": g.z,
+            })).collect::<Vec<_>>(),
+            "flag": xz_i(t.flag.0, t.flag.1),
+            "garrison": t.defenders,
+            "occupy_hold": t.occupy_hold,
+            "occupy_need": t.occupy_need,
+            "raid_active": t.raid_active,
+            "live": t.live,
+        })).collect::<Vec<_>>(),
+        "raids": raids,
         "webhook": webhook_json(),
     })
 }
@@ -1506,6 +1603,26 @@ mod tests {
     }
 
     #[test]
+    fn war_map_json_is_compact_and_has_no_invented_columns() {
+        let v = war_map_json();
+        assert!(v.get("tick").is_some());
+        assert!(v.get("as_of_ms").is_some());
+        assert!(v.get("scores").is_some());
+        assert!(v["towns"].is_array());
+        assert!(v["raids"].is_array());
+        assert_eq!(v["raids"].as_array().map(Vec::len), Some(0));
+        assert!(v.get("webhook").is_some());
+        for town in v["towns"].as_array().cloned().unwrap_or_default() {
+            assert!(town.get("keep").is_some());
+            assert!(town.get("flag").is_some());
+            assert!(town.get("gates").is_some());
+            assert!(town.get("garrison").is_some());
+            assert!(town.get("alarm").is_some());
+            assert!(town.get("occupy_hold").is_some());
+        }
+    }
+
+    #[test]
     fn director_state_includes_repair_summary() {
         let v = director_state();
         assert!(v.get("repair").is_some());
@@ -1596,6 +1713,16 @@ mod tests {
         assert!(war_json.get("heroes").is_some());
         assert_eq!(war_json["webhook"]["dropped"], 0);
         assert_eq!(war_json["webhook"]["retried"], 0);
+
+        let denied_map = get_war_map(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(denied_map.status(), StatusCode::UNAUTHORIZED);
+        let (map_status, map_json) =
+            response_json(get_war_map(State(state.clone()), bearer_headers(&token)).await).await;
+        assert_eq!(map_status, StatusCode::OK);
+        assert!(map_json.get("as_of_ms").is_some());
+        assert!(map_json["towns"].is_array());
+        assert!(map_json["raids"].is_array());
+        assert!(map_json.get("scores").is_some());
 
         let (status, state_json) =
             response_json(get_state(State(state.clone()), bearer_headers(&token)).await).await;

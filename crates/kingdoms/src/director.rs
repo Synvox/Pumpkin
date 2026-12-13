@@ -249,6 +249,14 @@ pub struct WarFront {
     pub towns: Vec<WarTownLine>,
 }
 
+/// One gate on the Sails war map (world XZ, never interpolated).
+#[derive(Clone, Debug)]
+pub struct WarGate {
+    pub kind: String,
+    pub x: i32,
+    pub z: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct WarTownLine {
     pub id: String,
@@ -259,10 +267,18 @@ pub struct WarTownLine {
     pub gate_breached: bool,
     pub keep: (i32, i32),
     pub gate: Option<(i32, i32)>,
+    /// Every planned gate. Empty only when the spawn capital has no plan yet.
+    pub gates: Vec<WarGate>,
+    /// Raid camp when a raid is running. `None` in peacetime.
+    pub camp: Option<(i32, i32)>,
+    /// Mean XZ of living/ghost raiders. `None` when the front is abstract.
+    pub column: Option<(f64, f64)>,
     pub occupy_hold: u32,
     pub occupy_need: u32,
     pub defenders: u32,
     pub raiders: u32,
+    pub defenders_killed: u32,
+    pub raiders_killed: u32,
     pub raid_side: Option<String>,
     pub repair_until: u32,
     pub repair_queued: u32,
@@ -1386,6 +1402,9 @@ impl Director {
                     gate_breached: war.gate_breached,
                     keep: (keep.x, keep.z),
                     gate,
+                    gates: scene_gates(&war.scene),
+                    camp: war.raid.as_ref().map(|r| (r.camp.x, r.camp.z)),
+                    column: raid_column_of(war),
                     occupy_hold: war.occupy_hold,
                     occupy_need: war.raid.as_ref().map_or(3, |r| {
                         capture_need(if r.materialized {
@@ -1396,6 +1415,8 @@ impl Director {
                     }),
                     defenders,
                     raiders,
+                    defenders_killed: war.defenders_killed,
+                    raiders_killed: war.raiders_killed,
                     raid_side: war.raid.as_ref().map(|r| r.spec.side.as_str().to_owned()),
                     repair_until: war.repair_until,
                     repair_queued: u32::try_from(war.repair_jobs.len() + war.repair_assigned.len())
@@ -2196,6 +2217,7 @@ fn planned_town_line(info: TownInfo) -> WarTownLine {
         (keep.x, keep.z),
         (flag.x, flag.z),
         gate,
+        scene_gates(&scene),
         defenders,
     )
 }
@@ -2211,8 +2233,59 @@ fn spawn_capital_line(seed: u64) -> WarTownLine {
         (pos.x, pos.z),
         (pos.x, pos.z),
         Some((pos.x, pos.z)),
+        vec![WarGate {
+            kind: "town".to_owned(),
+            x: pos.x,
+            z: pos.z,
+        }],
         STANDING_COMBAT_FALLBACK,
     )
+}
+
+fn scene_gates(scene: &TownInfoScene) -> Vec<WarGate> {
+    scene
+        .gates()
+        .iter()
+        .map(|g| WarGate {
+            kind: match g.kind {
+                GateKind::Town => "town".to_owned(),
+                GateKind::Castle => "castle".to_owned(),
+            },
+            x: g.x,
+            z: g.z,
+        })
+        .collect()
+}
+
+/// Mean XZ of real soldier positions. Empty input is unknown, not interpolated.
+#[must_use]
+pub fn raid_column_xz(positions: &[(f64, f64)]) -> Option<(f64, f64)> {
+    if positions.is_empty() {
+        return None;
+    }
+    let n = positions.len() as f64;
+    let x = positions.iter().map(|p| p.0).sum::<f64>() / n;
+    let z = positions.iter().map(|p| p.1).sum::<f64>() / n;
+    Some((x, z))
+}
+
+fn raid_column_of(war: &TownWar) -> Option<(f64, f64)> {
+    let raid = war.raid.as_ref()?;
+    if !raid.materialized {
+        return None;
+    }
+    let mut positions = Vec::new();
+    for w in war.wired.values() {
+        if w.raider {
+            positions.push((w.x, w.z));
+        }
+    }
+    for g in &raid.ghosts {
+        if g.raider {
+            positions.push((g.x, g.z));
+        }
+    }
+    raid_column_xz(&positions)
 }
 
 fn idle_town_line(
@@ -2221,6 +2294,7 @@ fn idle_town_line(
     keep: (i32, i32),
     flag: (i32, i32),
     gate: Option<(i32, i32)>,
+    gates: Vec<WarGate>,
     defenders: u32,
 ) -> WarTownLine {
     WarTownLine {
@@ -2232,10 +2306,15 @@ fn idle_town_line(
         gate_breached: false,
         keep,
         gate,
+        gates,
+        camp: None,
+        column: None,
         occupy_hold: 0,
         occupy_need: 3,
         defenders,
         raiders: 0,
+        defenders_killed: 0,
+        raiders_killed: 0,
         raid_side: None,
         repair_until: 0,
         repair_queued: 0,
@@ -12483,6 +12562,15 @@ mod tests {
         assert!(front.towns.is_empty());
         assert!(front.clock_period > 0);
         assert!(front.fronts >= 1);
+    }
+
+    #[test]
+    fn raid_column_is_mean_of_real_positions_and_empty_is_none() {
+        assert_eq!(raid_column_xz(&[]), None);
+        assert_eq!(
+            raid_column_xz(&[(10.0, 20.0), (30.0, 40.0)]),
+            Some((20.0, 30.0))
+        );
     }
 
     #[test]

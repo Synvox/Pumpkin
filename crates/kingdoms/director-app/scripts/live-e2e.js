@@ -15,6 +15,7 @@ import {
   writeFileSync,
   createWriteStream,
   readFileSync,
+  existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
@@ -24,7 +25,7 @@ import { signatureHeader } from "../src/hmac.js";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CRATE_ROOT = resolve(HERE, "../..");
 const REPO_ROOT = resolve(CRATE_ROOT, "../..");
-const TOKEN = "round27-director-e2e-token-32ch!!";
+const TOKEN = "round28-director-e2e-token-32ch!!";
 const SECRET = TOKEN;
 const SEED = 20261025;
 
@@ -167,6 +168,67 @@ use_tty = false
 `;
 }
 
+function findChrome() {
+  for (const name of [
+    process.env.CHROME_BIN,
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+  ]) {
+    if (!name) {
+      continue;
+    }
+    const r = spawnSync("which", [name], { encoding: "utf8" });
+    if (r.status === 0) {
+      return r.stdout.trim();
+    }
+  }
+  return null;
+}
+
+async function screenshotMap(url, dest) {
+  mkdirSync(dirname(dest), { recursive: true });
+  const chrome = findChrome();
+  if (chrome) {
+    const r = spawnSync(
+      chrome,
+      [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--hide-scrollbars",
+        "--force-device-scale-factor=1",
+        "--window-size=1400,900",
+        `--screenshot=${dest}`,
+        "--virtual-time-budget=8000",
+        url,
+      ],
+      { encoding: "utf8", timeout: 45_000 },
+    );
+    if (r.status === 0 && existsSync(dest)) {
+      log(`screenshot ${dest} via ${chrome}`);
+      return dest;
+    }
+    log(`chrome screenshot failed status=${r.status} ${r.stderr || r.stdout || ""}`);
+  }
+  try {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch({ args: ["--no-sandbox"] });
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await page.goto(url, { waitUntil: "networkidle", timeout: 20_000 });
+    await page.waitForTimeout(1500);
+    await page.screenshot({ path: dest, fullPage: true });
+    await browser.close();
+    log(`screenshot ${dest} via playwright`);
+    return dest;
+  } catch (err) {
+    log(`playwright screenshot failed: ${err && err.message ? err.message : err}`);
+  }
+  throw new Error(`could not capture ${dest} from ${url}`);
+}
+
 function pickPort() {
   return new Promise((resolve) => {
     const s = createServer();
@@ -212,9 +274,9 @@ async function main() {
     process.env.KINGDOMS_ARTIFACT_DIR ||
     "/opt/cursor/artifacts";
   mkdirSync(artifactDir, { recursive: true });
-  const e2eLog = join(artifactDir, "round27-e2e.log");
-  const decisionLog = join(artifactDir, "round27-decision-trace.log");
-  const trafficLog = join(artifactDir, "round27-traffic.json");
+  const e2eLog = join(artifactDir, "round28-e2e.log");
+  const decisionLog = join(artifactDir, "round28-decision-trace.log");
+  const trafficLog = join(artifactDir, "round28-traffic.json");
   writeFileSync(e2eLog, "");
   globalThis.__e2eLog = createWriteStream(e2eLog, { flags: "a" });
 
@@ -447,6 +509,19 @@ async function main() {
       )}`,
     );
 
+    const mapUrl = `http://127.0.0.1:${directorPort}/map`;
+    await waitFor(
+      async () => {
+        const map = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+        return map.status === 200 && (map.json?.towns || []).length > 0 ? map.json : null;
+      },
+      { timeoutMs: 30_000, label: "map.json towns" },
+    );
+    const peaceMap = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+    writeFileSync(join(artifactDir, "round28-peacetime.json"), `${JSON.stringify(peaceMap.json, null, 2)}\n`);
+    await screenshotMap(mapUrl, join(artifactDir, "round28-peacetime.png"));
+    log("captured peacetime map");
+
     const launchedAttack = await waitFor(
       async () => {
         const model = await getJson(`http://127.0.0.1:${directorPort}/model`);
@@ -494,6 +569,7 @@ async function main() {
       bothKills: null,
       ravenCapital: false,
       townCaptured: false,
+      midSiegeShot: false,
     };
     const outcome = await waitFor(
       async () => {
@@ -523,6 +599,21 @@ async function main() {
         const owner = String(capital?.owner || "");
         if (owner === "pillager") {
           throw new Error("capital captured by pillager, not the director kingdom");
+        }
+        const map = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+        const siege =
+          capital?.raid_active ||
+          (map.json?.raids || []).length > 0 ||
+          capital?.gate_breached ||
+          (capital?.occupy_hold || 0) > 0;
+        if (!latched.midSiegeShot && siege) {
+          writeFileSync(
+            join(artifactDir, "round28-mid-siege.json"),
+            `${JSON.stringify(map.json, null, 2)}\n`,
+          );
+          await screenshotMap(mapUrl, join(artifactDir, "round28-mid-siege.png"));
+          latched.midSiegeShot = true;
+          log("captured mid-siege map");
         }
         if (
           launchedAttack.attack &&
@@ -557,6 +648,16 @@ async function main() {
     log(`attacks=${JSON.stringify(outcome.launched)}`);
     log(`fight ${JSON.stringify(outcome.kills)}`);
     log(`capture ${JSON.stringify({ owner: outcome.owner, event: outcome.townCaptured })}`);
+    const captureMap = await getJson(`http://127.0.0.1:${directorPort}/map.json`);
+    writeFileSync(
+      join(artifactDir, "round28-capture.json"),
+      `${JSON.stringify(captureMap.json, null, 2)}\n`,
+    );
+    await screenshotMap(mapUrl, join(artifactDir, "round28-capture.png"));
+    log("captured after-capture map");
+    if (!latched.midSiegeShot) {
+      throw new Error("mid-siege map screenshot was not taken");
+    }
 
     const chatBody = JSON.stringify({
       event: "player_chat",

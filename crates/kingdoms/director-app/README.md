@@ -20,6 +20,8 @@ Standalone director for the kingdoms HTTP API. It verifies signed webhooks, keep
 | `KINGDOMS_DECISION_LOG` | Append-only JSON lines of why each target was picked. |
 | `KINGDOMS_TRAFFIC_LOG` | JSON snapshot of webhook/API counts, 429s, retries. |
 
+The parchment war map is public and read-only: `GET /map` (HTML) and `GET /map.json` (view-model). It never sees the bearer token or webhook secret. On Sails the same page is the site root and `/map.json`.
+
 No API keys are stored in this tree. Set `KINGDOMS_LLM_TOKEN` only in the process environment or a Sails secret.
 
 ## Local run
@@ -47,6 +49,7 @@ export KINGDOMS_HTTP_TOKEN=$TOKEN
 export KINGDOMS_HTTP_WEBHOOK_SECRET=$TOKEN
 export KINGDOMS_DIRECTOR_BIND=127.0.0.1:8743
 node crates/kingdoms/director-app/src/server.js
+# then open http://127.0.0.1:8743/map
 ```
 
 Tests (no Minecraft, no network keys):
@@ -100,8 +103,9 @@ Sails has no npm. This app is zero-dependency ESM so the same `src/` files can r
 4. `ship create --path sails` (or the directory you copied `sails/` into).
 5. Cron the tick: `echo 'curl -sS https://<site>/tick' | cron '*/2 * * * *'`
 6. Set `KINGDOMS_HTTP_WEBHOOK=https://<site>/webhooks/kingdoms` on the Minecraft host.
+7. Open `https://<site>/` for the live war map (`/map.json` is the public snapshot).
 
-Webhook POSTs are verified on Sails and return quickly. The tick handler polls `/war` and `/kingdoms`, then POSTs `/attacks` and `/chat`. LLM narrative stays off unless you also store `KINGDOMS_LLM_TOKEN` against the LLM origin.
+Webhook POSTs are verified on Sails and return quickly. The tick handler polls `/war` and `/kingdoms`, then POSTs `/attacks` and `/chat`. It waits when `/war` has no towns (no `0,0` probe). LLM narrative stays off unless you also store `KINGDOMS_LLM_TOKEN` against the LLM origin. The map page is public; tick and webhook routes keep the secrets.
 
 ## Strategy
 

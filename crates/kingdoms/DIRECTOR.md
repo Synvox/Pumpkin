@@ -14,13 +14,14 @@ Machine-readable copy: [`openapi.yaml`](openapi.yaml). This is the server side o
 
 No token, or a token shorter than 32 characters, refuses to bind. Bodies over 16 KiB return 413. More than 20 requests per second return 429. Auth is `Authorization: Bearer <token>`, compared in constant time.
 
-Observational GETs (`/war`, `/kingdoms`, `/towns`, `/sieges`, `/army`, `/players`, `/chat`, `/lines`, `/heroes`, `/openapi.yaml`) do **not** pause the in-game war clock. Mutating calls that succeed with a bearer token pause it for 30 s.
+Observational GETs (`/war`, `/war/map`, `/kingdoms`, `/towns`, `/sieges`, `/army`, `/players`, `/chat`, `/lines`, `/heroes`, `/openapi.yaml`) do **not** pause the in-game war clock. Mutating calls that succeed with a bearer token pause it for 30 s.
 
 ## State
 
 | Method | Path | |
 | --- | --- | --- |
-| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes, webhook counters (`enqueued`/`dropped`/`sent`/`failed`/`retried`). Observational. Towns include the spawn capital and any cached plans even while hinterland warmup is still running. Peacetime `defenders` is the standing combat garrison (guards, spearmen, archers, captains, golems), not zero. |
+| GET | `/war` | Front-line map: tick, scores, clock, towns, heroes, webhook counters (`enqueued`/`dropped`/`sent`/`failed`/`retried`). Observational. Towns include the spawn capital and any cached plans even while hinterland warmup is still running. Peacetime `defenders` is the standing combat garrison (guards, spearmen, archers, captains, golems), not zero. Each town also has `gates`, `camp` / `column` (null unless a raid is live with real soldier positions), and `defenders_killed` / `raiders_killed`. |
+| GET | `/war/map` | Compact observational snapshot for a war map: towns (keep, gates, flag, garrison, alarm, occupy hold) and active raids (camp, column, target, counts, kills, gate breached). `column` is the mean XZ of living/ghost raiders; it is omitted (null) for abstract fronts so the map never interpolates a march. |
 | GET | `/state` | Battles, players, squads, morale, events, army, webhook counters. Pauses the clock. |
 | GET | `/kingdoms` | `{ kingdoms: [{ id, score, towns, garrison }] }` for alder, raven, pillager. |
 | GET | `/towns` | Towns with `owner`, `occupy_hold` / `occupy_need` (capture progress), `defenders` (garrison). |

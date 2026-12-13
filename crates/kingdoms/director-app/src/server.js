@@ -7,13 +7,19 @@
  */
 
 import { createServer } from "node:http";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig, assertToken } from "./config.js";
 import { KingdomsClient } from "./client.js";
 import { createTraffic } from "./traffic.js";
 import { createLlm } from "./llm.js";
 import { DecisionTrace } from "./trace.js";
 import { Director } from "./loop.js";
+import { buildMapView, publicMapPayload } from "./map-view.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const MAP_HTML = readFileSync(join(HERE, "../public/map.html"), "utf8");
 
 function readRaw(req) {
   return new Promise((resolve, reject) => {
@@ -94,6 +100,36 @@ export function createApp(opts = {}) {
       send(res, 200, { ok: true, launched: director.launched.length }, "application/json");
       return;
     }
+    if (req.method === "GET" && (path === "/map" || path === "/map.html")) {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+      });
+      res.end(MAP_HTML);
+      return;
+    }
+    if (req.method === "GET" && path === "/map.json") {
+      send(res, 200, mapPayload(director), "application/json");
+      return;
+    }
+    if (req.method === "GET" && path === "/map/stream") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+      });
+      const push = () => {
+        try {
+          res.write(`data: ${JSON.stringify(mapPayload(director))}\n\n`);
+        } catch {
+          // client gone
+        }
+      };
+      push();
+      const timer = setInterval(push, cfg.pollMs || 5_000);
+      req.on("close", () => clearInterval(timer));
+      return;
+    }
     if (req.method === "GET" && path === "/model") {
       send(
         res,
@@ -146,7 +182,20 @@ export function createApp(opts = {}) {
     send(res, 404, "not found");
   });
 
-  return { cfg, server, director, traffic, trace };
+  return { cfg, server, director, traffic, trace, mapPayload: () => mapPayload(director) };
+}
+
+export function mapPayload(director) {
+  return publicMapPayload(
+    buildMapView({
+      war: director.model.war,
+      kingdoms: director.model.kingdoms,
+      events: director.model.events,
+      decisions: director.trace.lines,
+      updatedAt: director.model.updatedAt,
+      error: director.model.lastError,
+    }),
+  );
 }
 
 export async function listen(app) {

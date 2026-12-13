@@ -124,6 +124,7 @@ These live in Pumpkin crates and do nothing when unused:
 crates/kingdoms/
   KINGDOMS.md
   DIRECTOR.md          Sails HTTP / webhook contract (round 26)
+  director-app/        Sails/Node AI director + public parchment war map
   openapi.yaml         machine-readable copy of that contract
   src/lib.rs           install() + WorldInit attach
   src/http.rs          authenticated director API (localhost by default)

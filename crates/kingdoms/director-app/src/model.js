@@ -8,6 +8,7 @@ export class WarModel {
     this.players = [];
     this.events = [];
     this.updatedAt = 0;
+    this.lastError = null;
   }
 
   applyWar(war) {
@@ -20,6 +21,7 @@ export class WarModel {
       towns: Array.isArray(war.towns) ? war.towns : this.war.towns,
     };
     this.updatedAt = Date.now();
+    this.lastError = null;
   }
 
   applyKingdoms(payload) {
@@ -84,6 +86,7 @@ export class WarModel {
       chat: this.chat.slice(-16),
       events: this.events.slice(-16),
       updatedAt: this.updatedAt,
+      lastError: this.lastError,
     };
   }
 }
