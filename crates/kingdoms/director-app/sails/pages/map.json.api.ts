@@ -36,6 +36,21 @@ function readLines(path: string): object[] {
   }
 }
 
+const DEFAULT_HOLD_TICKS = 200;
+
+function captureBarWidth(hold: number, ticks: number) {
+  if (!Number.isFinite(hold) || hold <= 0 || !Number.isFinite(ticks) || ticks <= 0) return 0;
+  return Math.min(1, Math.max(0, hold / ticks));
+}
+
+function holdTicksOf(row: { hold_ticks?: number; occupy_ticks?: number }, war: { hold_ticks?: number; occupy_ticks?: number }) {
+  for (const c of [row.hold_ticks, row.occupy_ticks, war.hold_ticks, war.occupy_ticks]) {
+    const n = Number(c);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return DEFAULT_HOLD_TICKS;
+}
+
 function finiteCount(...candidates: unknown[]) {
   for (const c of candidates) {
     const n = Number(c);
@@ -72,6 +87,8 @@ const war = readJson("data/war.json", { tick: 0, towns: [], scores: {} }) as {
   tick?: number;
   scores?: object;
   towns?: object[];
+  hold_ticks?: number;
+  occupy_ticks?: number;
 };
 const kingdomsDoc = readJson("data/kingdoms.json", { kingdoms: [] }) as { kingdoms?: object[] };
 const meta = readJson("data/meta.json", { updatedAt: 0, error: null }) as {
@@ -135,6 +152,9 @@ const towns = townsIn
       garrison?: number;
       occupy_hold?: number;
       occupy_need?: number;
+      hold_ticks?: number;
+      occupy_ticks?: number;
+      retake_hold?: number;
       flag_status?: string;
       raid_active?: boolean;
       live?: boolean;
@@ -169,6 +189,34 @@ const towns = townsIn
             : null,
       occupyHold: Number(t.occupy_hold ?? 0) || 0,
       occupyNeed: Number(t.occupy_need ?? 0) || 0,
+      holdTicks: holdTicksOf(t, war as { hold_ticks?: number; occupy_ticks?: number }),
+      retakeHold: Number(t.retake_hold ?? 0) || 0,
+      capturePct: captureBarWidth(
+        (Number(t.occupy_hold ?? 0) || 0) > 0
+          ? Number(t.occupy_hold ?? 0) || 0
+          : Number(t.retake_hold ?? 0) || 0,
+        holdTicksOf(t, war as { hold_ticks?: number; occupy_ticks?: number }),
+      ),
+      barWidth: captureBarWidth(
+        (Number(t.occupy_hold ?? 0) || 0) > 0
+          ? Number(t.occupy_hold ?? 0) || 0
+          : Number(t.retake_hold ?? 0) || 0,
+        holdTicksOf(t, war as { hold_ticks?: number; occupy_ticks?: number }),
+      ),
+      captureCaption: (() => {
+        const occupyHold = Number(t.occupy_hold ?? 0) || 0;
+        const retakeHold = Number(t.retake_hold ?? 0) || 0;
+        const hold = occupyHold > 0 ? occupyHold : retakeHold;
+        if (hold <= 0) return null;
+        const ticks = holdTicksOf(t, war as { hold_ticks?: number; occupy_ticks?: number });
+        const pct = Math.round(captureBarWidth(hold, ticks) * 100);
+        const need = Number(t.occupy_need ?? 0) || 3;
+        const verb =
+          t.flag_status === "reclaiming" || (retakeHold > 0 && occupyHold <= 0)
+            ? "reclaiming"
+            : "capturing";
+        return `${verb} ${pct}% · needs ${need} on the plate`;
+      })(),
       flagStatus: String(t.flag_status || "idle"),
       raidActive: t.raid_active === true,
       live: t.live === true,

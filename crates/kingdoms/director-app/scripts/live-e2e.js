@@ -657,9 +657,12 @@ async function main() {
             `captured mid-siege map garrison=${capitalMap.garrison} alarm=${alarmed} mustering=${raidOnCapital?.mustering} camp=${JSON.stringify(raidOnCapital?.camp)}`,
           );
         }
-        const holdingTown = mapTowns.find(
-          (t) => (t.occupyHold || 0) >= 20 || ((t.occupyHold || 0) > 0 && (t.occupyNeed || 0) >= 40),
-        );
+        const holdingTown = mapTowns.find((t) => {
+          const ticks = t.holdTicks || 200;
+          const hold = t.occupyHold || 0;
+          const pct = t.barWidth != null ? t.barWidth : hold / ticks;
+          return hold > 0 && pct > 0.1 && pct < 0.95;
+        });
         if (!latched.holdShot && holdingTown) {
           writeFileSync(
             join(artifactDir, "round28-hold.json"),
@@ -672,7 +675,7 @@ async function main() {
           );
           latched.holdShot = true;
           log(
-            `captured hold map ${holdingTown.id} hold ${holdingTown.occupyHold}/${holdingTown.occupyNeed}`,
+            `captured hold map ${holdingTown.id} ${holdingTown.captureCaption || holdingTown.caption} bar=${holdingTown.barWidth}`,
           );
         }
         if (

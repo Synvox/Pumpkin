@@ -83,16 +83,30 @@ export class WarModel {
       });
     }
     if (name === "capture_progress") {
+      // HUD note is `flag capture {occupy.max(retake)}/{hold_ticks}`; actor is
+      // that meter, other is occupy_need (raiders on the plate). Never treat
+      // actor/other as a progress fraction.
       const towns = Array.isArray(this.war.towns) ? this.war.towns : [];
+      const parsed = String(event.note || "").match(/flag capture (\d+)\/(\d+)/);
       this.war.towns = towns.map((t) => {
         if (event.note?.includes(t.id) || event.town === t.id) {
-          const hold = Number.isFinite(Number(event.actor))
-            ? Number(event.actor)
-            : t.occupy_hold;
-          const need = Number.isFinite(Number(event.other))
-            ? Number(event.other)
-            : t.occupy_need;
-          return { ...t, occupy_hold: hold, occupy_need: need };
+          const meter = parsed
+            ? Number(parsed[1])
+            : Number(event.actor);
+          const ticks = parsed
+            ? Number(parsed[2])
+            : t.hold_ticks || t.occupy_ticks;
+          const occupy = Number(t.occupy_hold) || 0;
+          const retake = Number(t.retake_hold) || 0;
+          const next = {
+            ...t,
+            hold_ticks: ticks || t.hold_ticks,
+            occupy_ticks: ticks || t.occupy_ticks,
+          };
+          if (occupy === 0 && Number.isFinite(meter) && meter > 0) {
+            next.retake_hold = Math.max(retake, meter);
+          }
+          return next;
         }
         return t;
       });

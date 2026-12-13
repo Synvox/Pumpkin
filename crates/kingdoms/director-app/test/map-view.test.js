@@ -1,10 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildMapView, publicMapPayload, MAP_STALE_MS } from "../src/map-view.js";
+import {
+  buildMapView,
+  publicMapPayload,
+  MAP_STALE_MS,
+  captureBarWidth,
+  layoutMap,
+  labelBox,
+  boxesOverlap,
+  boundsOf,
+} from "../src/map-view.js";
 import { createApp } from "../src/server.js";
 import { KingdomsClient } from "../src/client.js";
 import { createTraffic } from "../src/traffic.js";
 import { DecisionTrace } from "../src/trace.js";
+import { WarModel } from "../src/model.js";
 
 const TOKEN = "a".repeat(32);
 const NOW = 1_700_000_000_000;
@@ -47,7 +57,7 @@ function warTowns() {
       defenders_killed: 4,
       raiders_killed: 2,
       occupy_hold: 40,
-      occupy_need: 200,
+      occupy_need: 3,
       live: true,
     },
   ];
@@ -114,7 +124,8 @@ test("raided town never shows garrison 0 while defenders exist", () => {
           raiders: 0,
           army: 41,
           occupy_hold: 40,
-          occupy_need: 200,
+          occupy_need: 3,
+          hold_ticks: 200,
         },
       ],
     },
@@ -131,6 +142,173 @@ test("raided town never shows garrison 0 while defenders exist", () => {
   assert.equal(view.raids[0].mustering, true);
   assert.equal(view.raids[0].army, 41);
   assert.equal(view.raids[0].defenders, 26);
+});
+
+test("1759/3 is never a capture progress fraction", () => {
+  const view = buildMapView({
+    war: {
+      hold_ticks: 200,
+      towns: [
+        {
+          id: "20261025:0:0",
+          owner: "alder",
+          keep: { x: 1268, z: 665 },
+          flag: { x: 1278, z: 656 },
+          occupy_hold: 1759,
+          occupy_need: 3,
+          hold_ticks: 200,
+          occupy_ticks: 200,
+          retake_hold: 0,
+        },
+      ],
+    },
+    updatedAt: NOW,
+    now: NOW,
+  });
+  const t = view.towns[0];
+  assert.equal(t.holdTicks, 200);
+  assert.equal(t.occupyNeed, 3);
+  assert.equal(t.occupyHold, 1759);
+  assert.equal(t.barWidth, 1);
+  assert.equal(t.capturePct, 1);
+  assert.equal(captureBarWidth(1759, 200), 1);
+  assert.equal(captureBarWidth(40, 200), 0.2);
+  assert.equal(captureBarWidth(0, 200), 0);
+  assert.match(t.captureCaption, /capturing 100%/);
+  assert.match(t.captureCaption, /needs 3 on the plate/);
+  assert.doesNotMatch(t.captureCaption, /1759/);
+  assert.doesNotMatch(t.caption, /1759\/3/);
+  assert.doesNotMatch(t.caption, /hold 1759/);
+});
+
+test("capture bar width is occupy_hold over hold_ticks clamped to 0..1", () => {
+  assert.equal(captureBarWidth(76, 200), 0.38);
+  assert.equal(captureBarWidth(200, 200), 1);
+  assert.equal(captureBarWidth(400, 200), 1);
+  assert.equal(captureBarWidth(1759, 3), 1);
+});
+
+test("capture_progress webhook does not treat 1759/3 as occupy_hold/occupy_need", () => {
+  const model = new WarModel();
+  model.applyWar({
+    hold_ticks: 200,
+    towns: [
+      {
+        id: "20261025:0:0",
+        keep: { x: 1268, z: 665 },
+        occupy_hold: 0,
+        occupy_need: 3,
+        retake_hold: 0,
+        hold_ticks: 200,
+        flag_status: "reclaiming",
+      },
+    ],
+  });
+  model.applyEvent({
+    event: "capture_progress",
+    town: "20261025:0:0",
+    actor: 1759,
+    other: 3,
+    note: "20261025:0:0 flag capture 1759/200",
+  });
+  const t = model.war.towns[0];
+  assert.equal(t.occupy_hold, 0);
+  assert.equal(t.occupy_need, 3);
+  assert.equal(t.hold_ticks, 200);
+  assert.equal(t.retake_hold, 1759);
+  const view = buildMapView({ war: { towns: model.war.towns, hold_ticks: 200 }, updatedAt: NOW, now: NOW });
+  assert.equal(view.towns[0].occupyHold, 0);
+  assert.equal(view.towns[0].barWidth, 1);
+  assert.match(view.towns[0].captureCaption, /reclaiming 100%/);
+  assert.doesNotMatch(view.towns[0].caption, /1759\/3/);
+});
+
+test("single-town peacetime uses a 480 min span; a camp drops the floor", () => {
+  const peace = buildMapView({
+    war: {
+      towns: [
+        {
+          id: "20261025:0:0",
+          owner: "alder",
+          keep: { x: 1268, z: 665 },
+          flag: { x: 1268, z: 665 },
+          defenders: 16,
+        },
+      ],
+    },
+    updatedAt: NOW,
+    now: NOW,
+  });
+  const pb = boundsOf(peace);
+  assert.ok(pb.maxX - pb.minX >= 480, `peace dx ${pb.maxX - pb.minX}`);
+  const siege = buildMapView({
+    war: {
+      towns: [
+        {
+          id: "20261025:0:0",
+          owner: "alder",
+          raid_active: true,
+          live: true,
+          keep: { x: 1268, z: 665 },
+          flag: { x: 1268, z: 665 },
+          camp: { x: 1580, z: 457 },
+          column: { x: 1400, z: 560 },
+          raiders: 18,
+          defenders: 52,
+        },
+      ],
+    },
+    updatedAt: NOW,
+    now: NOW,
+  });
+  const sb = boundsOf(siege);
+  assert.ok(sb.maxX - sb.minX < pb.maxX - pb.minX, `siege should zoom in ${sb.maxX - sb.minX} vs peace ${pb.maxX - pb.minX}`);
+});
+
+test("labels miss marker glyphs and stay inside the plot", () => {
+  const view = buildMapView({
+    war: {
+      hold_ticks: 200,
+      towns: [
+        {
+          id: "20261025:0:0",
+          owner: "alder",
+          alarm: true,
+          raid_active: true,
+          live: true,
+          keep: { x: 1268, z: 665 },
+          flag: { x: 1278, z: 656 },
+          camp: { x: 1580, z: 457 },
+          column: { x: 1400, z: 560 },
+          garrison: 52,
+          defenders: 52,
+          defenders_alive: 52,
+          raiders: 18,
+          occupy_hold: 76,
+          occupy_need: 3,
+          hold_ticks: 200,
+        },
+      ],
+    },
+    updatedAt: NOW,
+    now: NOW,
+  });
+  const laid = layoutMap(view);
+  assert.ok(laid.labels.length >= 2);
+  for (const lab of laid.labels) {
+    const box = labelBox(lab);
+    assert.ok(box.x >= 11.5, `left clip ${lab.text} x=${box.x}`);
+    assert.ok(box.y >= 11.5, `top clip ${lab.text} y=${box.y}`);
+    assert.ok(box.x + box.w <= laid.plot.w - 11.5, `right clip ${lab.text}`);
+    assert.ok(box.y + box.h <= laid.plot.h - 11.5, `bottom clip ${lab.text}`);
+    for (const m of laid.markers) {
+      assert.equal(
+        boxesOverlap(box, m, 0),
+        false,
+        `label "${lab.text}" hits a marker`,
+      );
+    }
+  }
 });
 
 test("live raid with no living raiders is mustering, not 0 vs N", () => {

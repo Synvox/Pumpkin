@@ -4,7 +4,20 @@
  * a missing column stays null; an unreachable server is labelled as such.
  */
 
+import { captureFields } from "./map-layout.js";
+
 export const MAP_STALE_MS = 15_000;
+export {
+  captureBarWidth,
+  captureCaption,
+  boundsOf,
+  layoutMap,
+  placeLabels,
+  markerBoxes,
+  labelBox,
+  boxesOverlap,
+  DEFAULT_HOLD_TICKS,
+} from "./map-layout.js";
 
 export const TIMELINE_EVENTS = [
   "raid_started",
@@ -131,7 +144,7 @@ function defendersAliveOf(t) {
   return t.live === true ? 0 : null;
 }
 
-function townView(t) {
+function townView(t, war) {
   const id = String(t?.id || "").trim();
   const keep = xz(t.keep);
   const flag = xz(t.flag) || keep;
@@ -154,6 +167,17 @@ function townView(t) {
   const live = t.live === true;
   const garrison = townGarrison(t);
   const defendersAlive = defendersAliveOf(t);
+  const cap = captureFields(t, war);
+  const bits = [id, String(t.owner || t.kingdom || "").toLowerCase(), `garrison ${garrison}`];
+  if (raidActive && defendersAlive != null) {
+    bits.push(`defenders alive ${defendersAlive}`);
+  }
+  if (t.alarm === true || t._alarmHook === true) {
+    bits.push("ALARM");
+  }
+  if (cap.captureCaption) {
+    bits.push(cap.captureCaption);
+  }
   return {
     id,
     kingdom: String(t.kingdom || t.owner || "").toLowerCase(),
@@ -164,16 +188,22 @@ function townView(t) {
     flag,
     garrison,
     defendersAlive,
-    occupyHold: Number(t.occupy_hold ?? 0) || 0,
-    occupyNeed: Number(t.occupy_need ?? 0) || 0,
-    flagStatus: String(t.flag_status || "idle"),
+    occupyHold: cap.occupyHold,
+    occupyNeed: cap.occupyNeed,
+    holdTicks: cap.holdTicks,
+    retakeHold: cap.retakeHold,
+    capturePct: cap.capturePct,
+    barWidth: cap.barWidth,
+    captureCaption: cap.captureCaption,
+    caption: bits.join(" · "),
+    flagStatus: cap.flagStatus,
     raidActive,
     live,
     capital: isCapital(id),
   };
 }
 
-function raidView(t) {
+function raidView(t, war) {
   if (!t || t.raid_active !== true) {
     return null;
   }
@@ -187,6 +217,11 @@ function raidView(t) {
   const defCount = defendersAlive ?? finiteCount(t.defenders);
   const mustering =
     t.mustering === true || !live || raiders === 0;
+  const cap = captureFields(t, war);
+  const side = String(t.raid_side || "").toLowerCase();
+  const caption = mustering
+    ? `camp ${side} mustering${army > 0 ? ` · host ${army}` : ""}`.trim()
+    : `camp ${side} ${raiders} vs ${defCount}`.trim();
   return {
     town: String(t.id || ""),
     camp,
@@ -199,11 +234,18 @@ function raidView(t) {
     raidersKilled: Number(t.raiders_killed ?? 0) || 0,
     defendersKilled: Number(t.defenders_killed ?? 0) || 0,
     gateBreached: t.gate_breached === true,
-    raidSide: String(t.raid_side || "").toLowerCase() || null,
+    raidSide: side || null,
     live,
     mustering,
-    occupyHold: Number(t.occupy_hold ?? 0) || 0,
-    occupyNeed: Number(t.occupy_need ?? 0) || 0,
+    occupyHold: cap.occupyHold,
+    occupyNeed: cap.occupyNeed,
+    holdTicks: cap.holdTicks,
+    retakeHold: cap.retakeHold,
+    capturePct: cap.capturePct,
+    barWidth: cap.barWidth,
+    captureCaption: cap.captureCaption,
+    caption,
+    columnCaption: `column kills ${Number(t.defenders_killed ?? 0) || 0}/${Number(t.raiders_killed ?? 0) || 0}${t.gate_breached === true ? " · gate down" : ""}`,
   };
 }
 
@@ -341,10 +383,11 @@ export function buildMapView(input = {}) {
     .map((t) =>
       townView(
         alarmed.has(String(t?.id || "")) ? { ...t, _alarmHook: true } : t,
+        war,
       ),
     )
     .filter((t) => t.id && t.keep);
-  const raids = townsIn.map(raidView).filter(Boolean);
+  const raids = townsIn.map((t) => raidView(t, war)).filter(Boolean);
   const source = sourceOf({
     updatedAt: input.updatedAt || 0,
     now: input.now,

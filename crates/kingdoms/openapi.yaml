@@ -32,8 +32,11 @@ components:
         kingdom: { type: string, example: alder }
         owner: { type: string, example: alder }
         raid_active: { type: boolean }
-        occupy_hold: { type: integer }
-        occupy_need: { type: integer }
+        occupy_hold: { type: integer, description: Ticks on the flag plate toward a flip (0..hold_ticks). Not raiders-needed. }
+        occupy_need: { type: integer, description: Raiders required on the plate (capture_need), not the hold length }
+        hold_ticks: { type: integer, description: Ticks needed to flip the flag (hold_ticks(), default 200) }
+        occupy_ticks: { type: integer, description: Same as hold_ticks }
+        retake_hold: { type: integer, description: Defender reclaim ticks on the plate }
         garrison: { type: integer, description: Standing combat garrison (or virtual defenders while mustering) }
         defenders: { type: integer, description: Same as garrison; director-facing standing count }
         defenders_alive: { type: integer, description: Live wired defenders during a materialized raid }

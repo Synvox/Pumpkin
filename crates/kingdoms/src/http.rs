@@ -950,6 +950,9 @@ fn battle_json(b: &director::BattleState) -> Value {
         "gate_breached": b.gate_breached,
         "occupy_hold": b.occupy_hold,
         "occupy_need": b.occupy_need,
+        "hold_ticks": b.hold_ticks,
+        "occupy_ticks": b.occupy_ticks,
+        "retake_hold": b.retake_hold,
         "ram_hp": b.ram_hp,
         "repair_until": b.repair_until,
         "repair_queued": b.repair_queued,
@@ -1047,6 +1050,11 @@ fn town_line_json(t: &director::WarTownLine) -> Value {
         "blast_destroyed": t.blast_destroyed,
         "blast_queued": t.blast_queued,
     });
+    if let Some(map) = town.as_object_mut() {
+        map.insert("hold_ticks".into(), json!(t.hold_ticks));
+        map.insert("occupy_ticks".into(), json!(t.occupy_ticks));
+        map.insert("retake_hold".into(), json!(t.retake_hold));
+    }
     insert_siege_tactics(
         &mut town,
         &t.approach,
@@ -1080,6 +1088,9 @@ fn raid_line_json(t: &director::WarTownLine) -> Value {
         "live": t.live,
         "occupy_hold": t.occupy_hold,
         "occupy_need": t.occupy_need,
+        "hold_ticks": t.hold_ticks,
+        "occupy_ticks": t.occupy_ticks,
+        "retake_hold": t.retake_hold,
     })
 }
 
@@ -1087,6 +1098,8 @@ fn war_json() -> Value {
     let front = director::war_front();
     json!({
         "tick": front.tick,
+        "hold_ticks": crate::siege::hold_ticks(),
+        "occupy_ticks": crate::siege::hold_ticks(),
         "scores": front.scores,
         "clock": {
             "enabled": front.clock_enabled,
@@ -1115,6 +1128,8 @@ fn war_map_json() -> Value {
     json!({
         "tick": front.tick,
         "as_of_ms": unix_millis(),
+        "hold_ticks": crate::siege::hold_ticks(),
+        "occupy_ticks": crate::siege::hold_ticks(),
         "scores": front.scores,
         "clock": {
             "enabled": front.clock_enabled,
@@ -1139,6 +1154,9 @@ fn war_map_json() -> Value {
             "defenders_alive": t.defenders_alive,
             "occupy_hold": t.occupy_hold,
             "occupy_need": t.occupy_need,
+            "hold_ticks": t.hold_ticks,
+            "occupy_ticks": t.occupy_ticks,
+            "retake_hold": t.retake_hold,
             "raid_active": t.raid_active,
             "live": t.live,
         })).collect::<Vec<_>>(),
@@ -1629,6 +1647,11 @@ mod tests {
             assert!(town.get("defenders_alive").is_some());
             assert!(town.get("alarm").is_some());
             assert!(town.get("occupy_hold").is_some());
+            assert!(town.get("hold_ticks").is_some());
+            assert!(town.get("occupy_ticks").is_some());
+            assert_eq!(town.get("hold_ticks"), town.get("occupy_ticks"));
+            assert!(town.get("occupy_need").is_some());
+            assert!(town.get("retake_hold").is_some());
         }
     }
 

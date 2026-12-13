@@ -275,6 +275,12 @@ pub struct WarTownLine {
     pub column: Option<(f64, f64)>,
     pub occupy_hold: u32,
     pub occupy_need: u32,
+    /// Ticks on the flag plate needed to flip (`hold_ticks()`, default 200).
+    pub hold_ticks: u32,
+    /// Same as `hold_ticks` (director alias).
+    pub occupy_ticks: u32,
+    /// Defender reclaim ticks. Unrelated to `occupy_need`.
+    pub retake_hold: u32,
     /// Standing combat garrison (or virtual defenders while mustering).
     /// The live wired count is `defenders_alive`; this field must not drop
     /// to 0 just because soldiers have not spawned yet.
@@ -333,6 +339,9 @@ pub struct BattleState {
     pub gate_breached: bool,
     pub occupy_hold: u32,
     pub occupy_need: u32,
+    pub hold_ticks: u32,
+    pub occupy_ticks: u32,
+    pub retake_hold: u32,
     pub ram_hp: f32,
     pub flag: (i32, i32),
     pub flag_status: String,
@@ -1331,6 +1340,9 @@ impl Director {
                     u32::from(r.virt_raiders)
                 })
             }),
+            hold_ticks: hold_ticks(),
+            occupy_ticks: hold_ticks(),
+            retake_hold: war.retake_hold,
             ram_hp: war.ram.as_ref().map_or(0.0, |r| r.hp),
             flag: (war.scene.flag().x, war.scene.flag().z),
             flag_status: flag_status_of(war).to_owned(),
@@ -1383,10 +1395,7 @@ impl Director {
                     .or_else(|| war.scene.gates().first().map(|g| (g.x, g.z)));
                 let live = war.raid.as_ref().is_some_and(|r| r.materialized);
                 let standing = u32::from(PopulationSpec::from_scene(&war.scene).combat_garrison());
-                let virt_def = war
-                    .raid
-                    .as_ref()
-                    .map_or(0, |r| u32::from(r.virt_defenders));
+                let virt_def = war.raid.as_ref().map_or(0, |r| u32::from(r.virt_defenders));
                 let garrison = standing.max(virt_def);
                 let defenders_alive = if live {
                     war.wired
@@ -1425,6 +1434,9 @@ impl Director {
                             u32::from(r.virt_raiders)
                         })
                     }),
+                    hold_ticks: hold_ticks(),
+                    occupy_ticks: hold_ticks(),
+                    retake_hold: war.retake_hold,
                     garrison,
                     defenders,
                     defenders_alive,
@@ -2326,6 +2338,9 @@ fn idle_town_line(
         column: None,
         occupy_hold: 0,
         occupy_need: 3,
+        hold_ticks: hold_ticks(),
+        occupy_ticks: hold_ticks(),
+        retake_hold: 0,
         garrison: defenders,
         defenders,
         defenders_alive: 0,
@@ -13739,6 +13754,9 @@ mod tests {
             gate_breached: true,
             occupy_hold: 40,
             occupy_need: 3,
+            hold_ticks: 200,
+            occupy_ticks: 200,
+            retake_hold: 0,
             ram_hp: 12.0,
             flag: (10, 20),
             flag_status: "capturing".to_owned(),
