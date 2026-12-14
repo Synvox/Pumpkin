@@ -208,6 +208,7 @@ fn planned_timber(kind: CellKind) -> bool {
             | CellKind::Boat
             | CellKind::Crane
             | CellKind::Dock
+            | CellKind::Boardwalk
             | CellKind::MineHead
             | CellKind::MineAdit
             | CellKind::MineRail
@@ -1272,7 +1273,7 @@ fn check_columns(
         };
     }
     let set: std::collections::HashSet<(i32, i32)> = columns.iter().copied().collect();
-    let seed = find_seed(&columns, volume);
+    let seed = find_seed(&columns, volume, plan.palette.is_stilt());
     let leak = seed.and_then(|s| flood_leak(s, &set, volume, plan));
     let floating_roofs = count_floating_roofs(&columns, volume);
     let keep_or_hall = name.contains("keep") || name.contains("hall");
@@ -1427,12 +1428,43 @@ fn check_mill_connected(plan: &TownPlan, mill: &Lot, volume: &VolumeSink) -> Bui
     }
 }
 
-fn find_seed(columns: &[(i32, i32)], volume: &VolumeSink) -> Option<(i32, i32, i32)> {
+fn find_seed(columns: &[(i32, i32)], volume: &VolumeSink, stilt: bool) -> Option<(i32, i32, i32)> {
+    let set: std::collections::HashSet<(i32, i32)> = columns.iter().copied().collect();
     let mut best: Option<(i32, i32, i32, i32)> = None;
     for &(x, z) in columns {
         let Some((top, _)) = volume.top(x, z) else {
             continue;
         };
+        if stilt {
+            let mut y = volume.min_y;
+            while y < top {
+                while y <= top && !is_envelope_solid(volume.get(x, y, z)) {
+                    y += 1;
+                }
+                if y >= top {
+                    break;
+                }
+                y += 1;
+                let mut run = 0;
+                let mut first_air = None;
+                while y < top && is_air(volume, x, y, z) {
+                    if first_air.is_none() {
+                        first_air = Some(y);
+                    }
+                    run += 1;
+                    y += 1;
+                }
+                if run >= 2
+                    && let Some(air_y) = first_air
+                    && is_living_deck(volume.get(x, air_y - 1, z))
+                    && !undercroft_open(air_y, x, z, &set, volume)
+                    && best.is_none_or(|(_, sy, _, _)| air_y < sy)
+                {
+                    best = Some((x, air_y, z, run));
+                }
+            }
+            continue;
+        }
         let mut floor = None;
         let mut roof = None;
         for y in volume.min_y..=top {
@@ -1470,6 +1502,69 @@ fn find_seed(columns: &[(i32, i32)], volume: &VolumeSink) -> Option<(i32, i32, i
         }
     }
     best.map(|(x, y, z, _)| (x, y, z))
+}
+
+fn is_living_deck(state: Option<&BlockState>) -> bool {
+    let Some(state) = state else {
+        return false;
+    };
+    if state.is_air() {
+        return false;
+    }
+    let id = Block::from_state_id(state.id).id;
+    id == Block::OAK_PLANKS.id
+        || id == Block::SPRUCE_PLANKS.id
+        || id == Block::MANGROVE_PLANKS.id
+        || id == Block::DARK_OAK_PLANKS.id
+        || id == Block::BIRCH_PLANKS.id
+        || id == Block::JUNGLE_PLANKS.id
+        || id == Block::ACACIA_PLANKS.id
+        || id == Block::CHERRY_PLANKS.id
+        || id == Block::BAMBOO_PLANKS.id
+        || id == Block::PALE_OAK_PLANKS.id
+        || id == Block::SANDSTONE.id
+        || id == Block::CUT_SANDSTONE.id
+        || id == Block::SMOOTH_SANDSTONE.id
+        || id == Block::STONE_BRICKS.id
+        || id == Block::COBBLESTONE.id
+}
+
+fn undercroft_open(
+    y: i32,
+    x: i32,
+    z: i32,
+    columns: &std::collections::HashSet<(i32, i32)>,
+    volume: &VolumeSink,
+) -> bool {
+    if crate::geom::Dir::ALL.iter().any(|dir| {
+        let nx = x + dir.dx();
+        let nz = z + dir.dz();
+        !columns.contains(&(nx, nz)) && is_air(volume, nx, y, nz)
+    }) {
+        return true;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut q = VecDeque::from([(x, z)]);
+    seen.insert((x, z));
+    while let Some((cx, cz)) = q.pop_front() {
+        if seen.len() > 256 {
+            return true;
+        }
+        for dir in crate::geom::Dir::ALL {
+            let nx = cx + dir.dx();
+            let nz = cz + dir.dz();
+            if !columns.contains(&(nx, nz)) {
+                if is_air(volume, nx, y, nz) {
+                    return true;
+                }
+                continue;
+            }
+            if is_air(volume, nx, y, nz) && seen.insert((nx, nz)) {
+                q.push_back((nx, nz));
+            }
+        }
+    }
+    false
 }
 
 fn flood_leak(
@@ -1716,9 +1811,11 @@ fn is_ridge_cap(state: &BlockState) -> bool {
     let id = Block::from_state_id(state.id).id;
     id == Block::DARK_OAK_PLANKS.id
         || id == Block::SPRUCE_PLANKS.id
+        || id == Block::MANGROVE_PLANKS.id
         || id == Block::SMOOTH_SANDSTONE.id
         || id == Block::DARK_OAK_SLAB.id
         || id == Block::SPRUCE_SLAB.id
+        || id == Block::MANGROVE_SLAB.id
         || id == Block::SMOOTH_SANDSTONE_SLAB.id
 }
 
@@ -1740,9 +1837,11 @@ fn is_peak_trim(state: &BlockState) -> bool {
     id == Block::STONE_BRICK_WALL.id
         || id == Block::COBBLESTONE_WALL.id
         || id == Block::SANDSTONE_WALL.id
+        || id == Block::MUD_BRICK_WALL.id
         || id == Block::OAK_FENCE.id
         || id == Block::SPRUCE_FENCE.id
         || id == Block::DARK_OAK_FENCE.id
+        || id == Block::MANGROVE_FENCE.id
 }
 
 fn is_strict_interior(x: i32, z: i32, columns: &std::collections::HashSet<(i32, i32)>) -> bool {
@@ -1831,6 +1930,7 @@ fn is_furniture(state: Option<&BlockState>) -> bool {
         || id == Block::CAMPFIRE.id
         || id == Block::OAK_FENCE.id
         || id == Block::SPRUCE_FENCE.id
+        || id == Block::MANGROVE_FENCE.id
         || id == Block::HAY_BLOCK.id
         || id == Block::LADDER.id
         || id == Block::GRINDSTONE.id
@@ -1884,6 +1984,8 @@ fn is_house_roof_cover(state: &BlockState) -> bool {
         || id == Block::DARK_OAK_SLAB.id
         || id == Block::SPRUCE_PLANKS.id
         || id == Block::SPRUCE_SLAB.id
+        || id == Block::MANGROVE_PLANKS.id
+        || id == Block::MANGROVE_SLAB.id
 }
 
 /// Edge columns of a roofed volume must have a roof block on or just above
@@ -2095,12 +2197,14 @@ fn is_chimney_stack(state: &BlockState) -> bool {
         || id == Block::COBBLESTONE.id
         || id == Block::MOSSY_COBBLESTONE.id
         || id == Block::ANDESITE.id
+        || id == Block::PACKED_MUD.id
         || id == Block::TUFF.id
         || id == Block::STONE_BRICKS.id
         || id == Block::MOSSY_STONE_BRICKS.id
         || id == Block::OAK_LOG.id
         || id == Block::SPRUCE_LOG.id
         || id == Block::DARK_OAK_LOG.id
+        || id == Block::MANGROVE_LOG.id
 }
 
 fn is_varied_roof_lot(name: &str) -> bool {
@@ -2266,7 +2370,17 @@ mod tests {
             );
             let world_gen = Arc::from(boxed);
             crate::height::register_world_gen(Arc::clone(&world_gen));
+            eprintln!("showcase seed {seed}: planning");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
             let plan = crate::plan::plan_for(seed, 0, 0, &world_gen);
+            eprintln!(
+                "showcase seed {seed}: stamp lots={} palette={:?} bounds={}x{}",
+                plan.lots.len(),
+                plan.palette,
+                plan.bounds.width(),
+                plan.bounds.depth()
+            );
+            let _ = std::io::Write::flush(&mut std::io::stderr());
             let volume = fill_volume(&plan);
             let check = check_town(&plan, &volume);
             eprintln!("showcase seed {seed}: {}", check.summary());

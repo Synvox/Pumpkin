@@ -84,6 +84,12 @@ impl Rect {
         x >= self.min_x && x <= self.max_x && z >= self.min_z && z <= self.max_z
     }
 
+    /// Whether `other` sits wholly inside this rect.
+    #[must_use]
+    pub const fn contains_rect(self, other: Self) -> bool {
+        self.contains(other.min_x, other.min_z) && self.contains(other.max_x, other.max_z)
+    }
+
     /// Whether the two rects overlap.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
@@ -172,6 +178,14 @@ pub const fn chebyshev(ax: i32, az: i32, bx: i32, bz: i32) -> i32 {
     let dx = (ax - bx).abs();
     let dz = (az - bz).abs();
     if dx > dz { dx } else { dz }
+}
+
+/// Empty-cell Chebyshev gap between two rects. Adjacent footprints are 0.
+#[must_use]
+pub fn rect_chebyshev_gap(a: Rect, b: Rect) -> i32 {
+    let dx = (b.min_x - a.max_x - 1).max(a.min_x - b.max_x - 1).max(0);
+    let dz = (b.min_z - a.max_z - 1).max(a.min_z - b.max_z - 1).max(0);
+    dx.max(dz)
 }
 
 /// Squared Euclidean distance.

@@ -4,10 +4,10 @@ use image::{ImageBuffer, Rgb, RgbImage};
 use pumpkin_data::map_color::MapColor;
 use pumpkin_data::{Block, BlockState};
 
-use crate::buildings::{BuildingKind, Lot};
+use crate::buildings::{BuildingKind, Lot, with_lot_theme};
 use crate::castle::RoofKind;
 use crate::cells::CellKind;
-use crate::geom::{Dir, Rect, bresenham, isqrt};
+use crate::geom::{Dir, Rect, bresenham, isqrt, rect_chebyshev_gap};
 use crate::interior::keep_storey_label;
 use crate::palette::{Palette, PaletteKind};
 use crate::plan::TownPlan;
@@ -786,7 +786,11 @@ fn wfc_lot_against_curtain(plan: &TownPlan, lot: &Lot) -> bool {
             if kind.is_castle()
                 || matches!(
                     kind,
-                    CellKind::TownWall | CellKind::TownTower | CellKind::TownGate
+                    CellKind::TownWall
+                        | CellKind::TownTower
+                        | CellKind::TownGate
+                        | CellKind::Palisade
+                        | CellKind::PalisadeGate
                 )
             {
                 return true;
@@ -906,20 +910,36 @@ fn write_wfc_cutaways(out_dir: &std::path::Path, stem: &str) -> std::io::Result<
 fn stamp_wfc_lot(arch: WfcArchetype, seed: u64, palette: PaletteKind) -> (Lot, VolumeSink) {
     let (w, d) = arch.size();
     let rect = Rect::new(4, 4, 4 + w - 1, 4 + d - 1);
-    let kind = match arch {
-        WfcArchetype::Cottage => BuildingKind::Cottage,
-        WfcArchetype::Longhouse => BuildingKind::Longhouse,
-        WfcArchetype::Townhouse => BuildingKind::Townhouse,
-        WfcArchetype::Workshop => BuildingKind::Blacksmith,
-        WfcArchetype::Guildhall => BuildingKind::TownHall,
-    };
-    let lot = Lot::wfc_new(1, kind, rect, Dir::South, seed, arch);
+    let kind = arch_building_kind(arch);
+    let lot = with_lot_theme(palette.wfc_theme(), || {
+        Lot::wfc_new(1, kind, rect, Dir::South, seed, arch)
+    });
     let pal = Palette::new(palette);
     let volume = stamp_wfc_preview(&lot, &pal, |x, z| 72 + (x - 4) / 3 + (z - 4) / 4);
     (lot, volume)
 }
 
+fn arch_building_kind(arch: WfcArchetype) -> BuildingKind {
+    match arch {
+        WfcArchetype::Cottage => BuildingKind::Cottage,
+        WfcArchetype::Longhouse => BuildingKind::Longhouse,
+        WfcArchetype::Townhouse => BuildingKind::Townhouse,
+        WfcArchetype::Workshop => BuildingKind::Blacksmith,
+        WfcArchetype::Guildhall => BuildingKind::TownHall,
+        WfcArchetype::Smokehouse => BuildingKind::Smokehouse,
+        WfcArchetype::Bazaar => BuildingKind::Bazaar,
+        WfcArchetype::StiltHouse => BuildingKind::StiltHouse,
+        WfcArchetype::FishMarket => BuildingKind::FishMarket,
+    }
+}
+
 fn preview_lot_floor(lot: &Lot) -> i32 {
+    if matches!(
+        lot.kind,
+        BuildingKind::StiltHouse | BuildingKind::FishMarket
+    ) {
+        return 63 + crate::stamp::STILT_FLOOR_ABOVE_SEA;
+    }
     let mut sum = 0i32;
     let mut n = 0i32;
     for z in lot.rect.min_z..=lot.rect.max_z {
@@ -929,6 +949,449 @@ fn preview_lot_floor(lot: &Lot) -> i32 {
         }
     }
     (sum / n.max(1)).max(64)
+}
+
+/// Round 42 review set: one iso and street view per biome theme, interiors, contact sheets.
+pub fn write_round42_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let theme = plan.palette.label();
+    let lots: Vec<&Lot> = plan.lots.iter().collect();
+    let (eye_x, eye_z) = wfc_street_stand(plan, &lots);
+    let pad = if plan.palette.is_stilt() { 48 } else { 28 };
+    let crop = Rect::new(eye_x - pad, eye_z - pad, eye_x + pad, eye_z + pad);
+    save(
+        &out_dir.join(format!("{stem}-{theme}-iso.png")),
+        &render_iso(volume, crop.min_x, crop.min_z, crop.max_x, crop.max_z, 6, 1),
+    )?;
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-{theme}-street"),
+        eye_x,
+        eye_z,
+        &format!("Street · {theme} town"),
+    )?;
+    if plan.palette.is_stilt() {
+        let overview = plan.town.inflate(12);
+        save(
+            &out_dir.join(format!("{stem}-swamp-overview.png")),
+            &render_iso(
+                volume,
+                overview.min_x,
+                overview.min_z,
+                overview.max_x,
+                overview.max_z,
+                0,
+                1,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn write_round42_theme_extras(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let interiors = [
+        (
+            WfcArchetype::Longhouse,
+            PaletteKind::Spruce,
+            44u64,
+            "Nordic longhouse · furnished stave hall",
+        ),
+        (
+            WfcArchetype::Bazaar,
+            PaletteKind::Sandstone,
+            66,
+            "Moorish bazaar · stalls and well",
+        ),
+        (
+            WfcArchetype::StiltHouse,
+            PaletteKind::Mangrove,
+            88,
+            "Stilt house · mangrove interior",
+        ),
+    ];
+    for (i, &(arch, palette, seed, title)) in interiors.iter().enumerate() {
+        let (lot, volume) = stamp_wfc_lot(arch, seed, palette);
+        let floor = preview_lot_floor(&lot);
+        save(
+            &out_dir.join(format!("{stem}-cutaway-{}.png", i + 1)),
+            &render_room(
+                &volume,
+                lot.rect,
+                floor,
+                floor + lot.wall_h() + lot.rect.width().max(lot.rect.depth()) + 6,
+                title,
+            ),
+        )?;
+    }
+    write_round42_contact_sheets(out_dir, stem)
+}
+
+/// 512×512 top-down (with a 64-block grid) and high iso for spacing review.
+pub fn write_round42_spacing_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let theme = plan.palette.label();
+    let (cx, cz) = plan.town.center();
+    let size = 512;
+    let half = size / 2;
+    let rect = Rect::new(cx - half, cz - half, cx + half - 1, cz + half - 1);
+    let stats = spacing_stats(plan, rect);
+    let mut aerial = render_topdown_rect_at(plan, volume, rect, 2);
+    overlay_block_grid(&mut aerial, rect, 2, 64);
+    let sat = truncate_label(&stats.satellite, 28);
+    let legend = format!(
+        "{theme} 512  grid 64\nin-town lots {} gap med {} street med {}\nsat {sat}  next town ~2048",
+        stats.in_town_lots, stats.in_town_median_gap, stats.in_town_median_street,
+    );
+    blit_label(&mut aerial, &legend);
+    save(
+        &out_dir.join(format!("{stem}-{theme}-wide-topdown.png")),
+        &aerial,
+    )?;
+    save(
+        &out_dir.join(format!("{stem}-{theme}-wide-iso.png")),
+        &render_iso(volume, rect.min_x, rect.min_z, rect.max_x, rect.max_z, 1, 1),
+    )?;
+    std::fs::write(
+        out_dir.join(format!("{stem}-{theme}-spacing.txt")),
+        stats.report(),
+    )?;
+    Ok(())
+}
+
+struct SpacingStats {
+    lots: usize,
+    touching: usize,
+    gap1: usize,
+    min_gap: i32,
+    median_gap: i32,
+    min_street: i32,
+    median_street: i32,
+    in_town_lots: usize,
+    in_town_touching: usize,
+    in_town_touching_pairs: usize,
+    in_town_median_gap: i32,
+    in_town_p25_gap: i32,
+    in_town_median_street: i32,
+    in_town_p25_street: i32,
+    in_town_min_street: i32,
+    hinter_nonscene_touching: usize,
+    satellite: String,
+}
+
+impl SpacingStats {
+    fn report(&self) -> String {
+        format!(
+            "crop lots {} (touching {} gap1 {})\ncrop building gap median {} min {}\ncrop street width median {} min {}\nin-town lots {} touching {} pairs {} gap median {} p25 {}\nin-town street median {} p25 {} min {}\nhinterland non-scene touching {}\nnearest satellite {}\nneighbouring town is one 2048-block cell away (~900-1600 blocks); this 512 crop shows the town, hinterland, and the nearest hamlet/camp in frame\n",
+            self.lots,
+            self.touching,
+            self.gap1,
+            self.median_gap,
+            self.min_gap,
+            self.median_street,
+            self.min_street,
+            self.in_town_lots,
+            self.in_town_touching,
+            self.in_town_touching_pairs,
+            self.in_town_median_gap,
+            self.in_town_p25_gap,
+            self.in_town_median_street,
+            self.in_town_p25_street,
+            self.in_town_min_street,
+            self.hinter_nonscene_touching,
+            self.satellite,
+        )
+    }
+}
+
+fn spacing_stats(plan: &TownPlan, crop: Rect) -> SpacingStats {
+    let lots: Vec<&Lot> = plan
+        .lots
+        .iter()
+        .filter(|lot| crop.intersects(lot.rect))
+        .collect();
+    let (touching, gap1, min_gap, median_gap, _) = nearest_gaps(&lots);
+    let streets = in_town_street_widths(plan);
+    let median_street = percentile(&streets, 50);
+    let min_street = streets.first().copied().unwrap_or(0);
+    let in_town: Vec<&Lot> = plan
+        .lots
+        .iter()
+        .filter(|lot| plan.town.contains_rect(lot.rect))
+        .collect();
+    let (in_town_touching, _, _, in_town_median_gap, in_town_p25_gap) = nearest_gaps(&in_town);
+    let in_town_touching_pairs = touching_pairs(&in_town);
+    SpacingStats {
+        lots: lots.len(),
+        touching,
+        gap1,
+        min_gap,
+        median_gap,
+        min_street,
+        median_street,
+        in_town_lots: in_town.len(),
+        in_town_touching,
+        in_town_touching_pairs,
+        in_town_median_gap,
+        in_town_p25_gap,
+        in_town_median_street: percentile(&streets, 50),
+        in_town_p25_street: percentile(&streets, 25),
+        in_town_min_street: min_street,
+        hinter_nonscene_touching: hinter_nonscene_touching(plan),
+        satellite: nearest_satellite(plan, crop),
+    }
+}
+
+fn nearest_gaps(lots: &[&Lot]) -> (usize, usize, i32, i32, i32) {
+    let mut gaps = Vec::new();
+    let mut touching = 0usize;
+    let mut gap1 = 0usize;
+    for (i, lot) in lots.iter().enumerate() {
+        let mut best = i32::MAX;
+        for (j, other) in lots.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            best = best.min(rect_chebyshev_gap(lot.rect, other.rect));
+        }
+        if best < i32::MAX {
+            if best <= 0 {
+                touching += 1;
+            } else if best == 1 {
+                gap1 += 1;
+            }
+            gaps.push(best);
+        }
+    }
+    gaps.sort_unstable();
+    let median = percentile(&gaps, 50);
+    let p25 = percentile(&gaps, 25);
+    (
+        touching,
+        gap1,
+        gaps.first().copied().unwrap_or(0),
+        median,
+        p25,
+    )
+}
+
+fn touching_pairs(lots: &[&Lot]) -> usize {
+    let mut n = 0;
+    for i in 0..lots.len() {
+        for j in (i + 1)..lots.len() {
+            if rect_chebyshev_gap(lots[i].rect, lots[j].rect) <= 0 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn hinter_nonscene_touching(plan: &TownPlan) -> usize {
+    let lots: Vec<&Lot> = plan
+        .lots
+        .iter()
+        .filter(|lot| !plan.town.contains_rect(lot.rect))
+        .collect();
+    let mut n = 0;
+    for i in 0..lots.len() {
+        for j in (i + 1)..lots.len() {
+            if rect_chebyshev_gap(lots[i].rect, lots[j].rect) > 0 {
+                continue;
+            }
+            if shared_scene(plan, lots[i], lots[j]) {
+                continue;
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
+fn shared_scene(plan: &TownPlan, a: &Lot, b: &Lot) -> bool {
+    plan.scenes
+        .iter()
+        .any(|scene| scene.rect.intersects(a.rect) && scene.rect.intersects(b.rect))
+}
+
+fn in_town_street_widths(plan: &TownPlan) -> Vec<i32> {
+    let mut streets = Vec::new();
+    for z in plan.town.min_z..=plan.town.max_z {
+        for x in plan.town.min_x..=plan.town.max_x {
+            if !plan.occ.kind(x, z).is_road_surface() {
+                continue;
+            }
+            let horiz = road_run(plan, x, z, 1, 0);
+            let vert = road_run(plan, x, z, 0, 1);
+            streets.push(horiz.min(vert));
+        }
+    }
+    streets.sort_unstable();
+    streets
+}
+
+fn percentile(sorted: &[i32], pct: usize) -> i32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let i = (sorted.len() - 1) * pct / 100;
+    sorted[i]
+}
+
+fn nearest_satellite(plan: &TownPlan, crop: Rect) -> String {
+    let mut satellite = "none in 512 crop".to_string();
+    let mut best_d = i32::MAX;
+    for scene in &plan.scenes {
+        if matches!(scene.kind, SceneKind::Plaza | SceneKind::MarketQuarter) {
+            continue;
+        }
+        if !crop.intersects(scene.rect) {
+            continue;
+        }
+        let d = rect_chebyshev_gap(plan.town, scene.rect);
+        if d > 0 && d < best_d {
+            best_d = d;
+            satellite = format!("{} {d}", scene.kind.label());
+        }
+    }
+    satellite
+}
+
+fn truncate_label(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.to_string()
+    } else {
+        format!("{}...", &text[..max.saturating_sub(3)])
+    }
+}
+
+fn road_run(plan: &TownPlan, x: i32, z: i32, dx: i32, dz: i32) -> i32 {
+    let mut n = 1;
+    let mut t = 1;
+    while plan.occ.kind(x + dx * t, z + dz * t).is_road_surface() {
+        n += 1;
+        t += 1;
+        if t > 48 {
+            break;
+        }
+    }
+    t = 1;
+    while plan.occ.kind(x - dx * t, z - dz * t).is_road_surface() {
+        n += 1;
+        t += 1;
+        if t > 48 {
+            break;
+        }
+    }
+    n
+}
+
+fn overlay_block_grid(image: &mut RgbImage, rect: Rect, scale: u32, step: i32) {
+    let scale = scale.max(1);
+    let w = image.width();
+    let h = image.height();
+    let color = Rgb([40u8, 44, 52]);
+    let mut x = rect.min_x;
+    while x <= rect.max_x {
+        if (x - rect.min_x) % step == 0 {
+            let px = ((x - rect.min_x) as u32).saturating_mul(scale);
+            if px < w {
+                for y in 0..h {
+                    image.put_pixel(px, y, color);
+                }
+            }
+        }
+        x += 1;
+    }
+    let mut z = rect.min_z;
+    while z <= rect.max_z {
+        if (z - rect.min_z) % step == 0 {
+            let py = ((z - rect.min_z) as u32).saturating_mul(scale);
+            if py < h {
+                for x in 0..w {
+                    image.put_pixel(x, py, color);
+                }
+            }
+        }
+        z += 1;
+    }
+}
+
+fn write_round42_contact_sheets(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
+    let themes = [
+        (
+            "timber",
+            PaletteKind::Oak,
+            [
+                WfcArchetype::Cottage,
+                WfcArchetype::Townhouse,
+                WfcArchetype::Longhouse,
+                WfcArchetype::Workshop,
+                WfcArchetype::Guildhall,
+                WfcArchetype::Cottage,
+            ],
+        ),
+        (
+            "nordic",
+            PaletteKind::Spruce,
+            [
+                WfcArchetype::Longhouse,
+                WfcArchetype::Smokehouse,
+                WfcArchetype::Cottage,
+                WfcArchetype::Workshop,
+                WfcArchetype::Townhouse,
+                WfcArchetype::Guildhall,
+            ],
+        ),
+        (
+            "moorish",
+            PaletteKind::Sandstone,
+            [
+                WfcArchetype::Townhouse,
+                WfcArchetype::Bazaar,
+                WfcArchetype::Cottage,
+                WfcArchetype::Workshop,
+                WfcArchetype::Guildhall,
+                WfcArchetype::Townhouse,
+            ],
+        ),
+        (
+            "stilt",
+            PaletteKind::Mangrove,
+            [
+                WfcArchetype::StiltHouse,
+                WfcArchetype::FishMarket,
+                WfcArchetype::Cottage,
+                WfcArchetype::Workshop,
+                WfcArchetype::Townhouse,
+                WfcArchetype::StiltHouse,
+            ],
+        ),
+    ];
+    for (name, palette, arches) in themes {
+        let mut frames = Vec::new();
+        for (i, arch) in arches.iter().enumerate() {
+            let seed = 17u64.wrapping_mul(i as u64 + 3);
+            let (lot, volume) = stamp_wfc_lot(*arch, seed, palette);
+            let title = format!("{} · {}", palette.label(), arch.label());
+            frames.push(render_exterior(&volume, lot.rect, 3, &title));
+        }
+        let sheet = stitch_contact(&frames, 3, 8);
+        save(&out_dir.join(format!("{stem}-{name}-contact.png")), &sheet)?;
+    }
+    Ok(())
 }
 
 fn write_round41_contact_sheet(out_dir: &std::path::Path, stem: &str) -> std::io::Result<()> {
@@ -1102,7 +1565,11 @@ pub fn write_eye_level_road(
     z: i32,
     title: &str,
 ) -> std::io::Result<()> {
-    let ground = plan.heights.height(x, z);
+    let ground = if plan.palette.is_stilt() {
+        plan.heights.sea_level
+    } else {
+        plan.heights.height(x, z)
+    };
     let rect = crate::geom::Rect::new(x - 14, z - 14, x + 14, z + 14);
     save(
         &out_dir.join(format!("{stem}.png")),
@@ -1657,6 +2124,7 @@ fn write_scene_renders(
                         }
                         PaletteKind::Spruce => "Cathedral · Romanesque spruce and stone",
                         PaletteKind::Oak => "Cathedral · gothic towers and spires",
+                        PaletteKind::Mangrove => "Cathedral · timber nave on stilts",
                     },
                 ),
             )?;
@@ -2186,6 +2654,10 @@ fn write_cutaways(
             PaletteKind::Oak => (
                 "Town house · bed, table, hearth",
                 "Town house · timber frame, closed gable",
+            ),
+            PaletteKind::Mangrove => (
+                "Stilt house · bed, table, fish racks",
+                "Stilt house · mangrove on posts",
             ),
         };
         save(
@@ -3503,9 +3975,18 @@ pub fn render_topdown(plan: &TownPlan, volume: &VolumeSink) -> RgbImage {
 }
 
 fn render_topdown_rect(plan: &TownPlan, volume: &VolumeSink, rect: Rect) -> RgbImage {
+    render_topdown_rect_at(plan, volume, rect, 6)
+}
+
+fn render_topdown_rect_at(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    rect: Rect,
+    scale: u32,
+) -> RgbImage {
     let w = rect.width() as u32;
     let h = rect.depth() as u32;
-    let scale = 6u32;
+    let scale = scale.max(1);
     let mut raw: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w.max(1), h.max(1));
     for z in rect.min_z..=rect.max_z {
         for x in rect.min_x..=rect.max_x {
@@ -3990,7 +4471,8 @@ fn occupied_bounds(
 
 fn blit_label(image: &mut RgbImage, title: &str) {
     let w = image.width();
-    let bar = 24u32;
+    let lines: Vec<&str> = title.lines().collect();
+    let bar = 10 + 16 * lines.len().max(1) as u32;
     if w == 0 || image.height() < bar {
         return;
     }
@@ -3999,7 +4481,9 @@ fn blit_label(image: &mut RgbImage, title: &str) {
             image.put_pixel(x, y, Rgb([28, 32, 40]));
         }
     }
-    blit_text(image, 8, 6, title, Rgb([240, 236, 220]));
+    for (i, line) in lines.iter().enumerate() {
+        blit_text(image, 8, 6 + i as i32 * 16, line, Rgb([240, 236, 220]));
+    }
 }
 
 fn blit_text(image: &mut RgbImage, x0: i32, y0: i32, text: &str, color: Rgb<u8>) {
