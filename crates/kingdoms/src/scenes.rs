@@ -1920,7 +1920,14 @@ fn place_quarry(
         Dir::West => Rect::new(yard.min_x + 1, cz - 3, yard.min_x + 9, cz + 3),
         Dir::East => Rect::new(yard.max_x - 9, cz - 3, yard.max_x - 1, cz + 3),
     };
-    let _ = force_lot(
+    for z in lodge.min_z..=lodge.max_z {
+        for x in lodge.min_x..=lodge.max_x {
+            if !occ.kind(x, z).is_castle() && occ.kind(x, z) != CellKind::Building {
+                occ.set(x, z, CellKind::Green, true);
+            }
+        }
+    }
+    if force_lot_poi(
         occ,
         grid,
         lots,
@@ -1928,7 +1935,23 @@ fn place_quarry(
         BuildingKind::Blacksmith,
         lodge,
         downhill,
-    );
+    )
+    .is_none()
+        && !lots
+            .iter()
+            .any(|lot| lot.kind == BuildingKind::Blacksmith && yard.intersects(lot.rect))
+    {
+        let id = lots.iter().map(|lot| lot.id).max().unwrap_or(0) + 1;
+        let lot = Lot::plain_new(
+            id,
+            BuildingKind::Blacksmith,
+            lodge,
+            downhill,
+            seed ^ (u64::from(id) << 8),
+        );
+        occ.fill_building(lodge, id, true);
+        lots.push(lot);
+    }
     let (hw, hd) = BuildingKind::Cottage.size();
     let hut_pads = match downhill.opposite() {
         Dir::North => [
@@ -6162,7 +6185,7 @@ fn place_vineyard(
         inner.min_x + 9,
         inner.min_z + 6,
     );
-    let _ = force_lot(
+    let _ = force_lot_poi(
         occ,
         grid,
         lots,
@@ -12384,7 +12407,7 @@ fn paint_siege_camp_interior(
         ),
     };
     if !smith.intersects(command) && !smith.intersects(cook) {
-        let _ = force_lot(occ, grid, lots, seed, BuildingKind::Blacksmith, smith, face);
+        let _ = force_lot_poi(occ, grid, lots, seed, BuildingKind::Blacksmith, smith, face);
     }
 }
 
@@ -12594,8 +12617,11 @@ fn lot_allows_steep(kind: BuildingKind) -> bool {
             | BuildingKind::Watchtower
             | BuildingKind::TownHall
             | BuildingKind::Chapel
-            | BuildingKind::Barn
     )
+}
+
+fn hillside_cottage_fits(rect: Rect) -> bool {
+    rect.width() >= 5 && rect.depth() >= 5
 }
 
 fn rotated_lot_rect(rect: Rect) -> Rect {
@@ -12680,17 +12706,39 @@ fn fit_rect_to_slope(occ: &Occupancy, grid: &HeightGrid, rect: Rect) -> Option<R
             return Some(other);
         }
     }
-    if w >= 8 {
-        let bay = Rect::new(rect.min_x, rect.min_z, rect.min_x + 3, rect.max_z);
-        if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
-            return Some(bay);
+    for width in [6, 5] {
+        if w >= width {
+            let bay = Rect::new(rect.min_x, rect.min_z, rect.min_x + width - 1, rect.max_z);
+            if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
+                return Some(bay);
+            }
+            let bay = Rect::new(rect.max_x - width + 1, rect.min_z, rect.max_x, rect.max_z);
+            if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
+                return Some(bay);
+            }
+        }
+        if d >= width {
+            let bay = Rect::new(rect.min_x, rect.min_z, rect.max_x, rect.min_z + width - 1);
+            if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
+                return Some(bay);
+            }
+            let bay = Rect::new(rect.min_x, rect.max_z - width + 1, rect.max_x, rect.max_z);
+            if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
+                return Some(bay);
+            }
         }
     }
-    if d >= 8 {
-        let bay = Rect::new(rect.min_x, rect.min_z, rect.max_x, rect.min_z + 3);
-        if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
-            return Some(bay);
+    let mut z = rect.min_z;
+    while z + 4 <= rect.max_z {
+        let mut x = rect.min_x;
+        while x + 4 <= rect.max_x {
+            let pad = Rect::new(x, z, x + 4, z + 4);
+            if grid.rect_relief(pad) <= MAX_LOT_RELIEF {
+                return Some(pad);
+            }
+            x += 2;
         }
+        z += 2;
     }
     note_slope_reject();
     None
@@ -12711,20 +12759,31 @@ pub(crate) fn try_lot(
     } else {
         fit_rect_to_slope(occ, grid, rect)?
     };
-    if !lot_allows_steep(kind) && !lot_fits_kind(kind, rect) {
-        note_slope_reject();
-        return None;
-    }
+    let kind = if !lot_allows_steep(kind) && !lot_fits_kind(kind, rect) {
+        if hillside_cottage_fits(rect) {
+            BuildingKind::Cottage
+        } else {
+            note_slope_reject();
+            return None;
+        }
+    } else {
+        kind
+    };
     let id = try_lot_at(occ, grid, lots, seed, kind, rect, facing)?;
     if rect != original
         && !lot_allows_steep(kind)
         && let Some(other) = leftover_lot_rect(original, rect)
-        && lot_fits_kind(kind, other)
+        && hillside_cottage_fits(other)
         && grid.rect_relief(other) <= MAX_LOT_RELIEF
         && occ.building_clearance(other, Occupancy::LOT_CLEARANCE)
         && footprints_clear(lots, other, Occupancy::LOT_CLEARANCE)
     {
-        let _ = try_lot_at(occ, grid, lots, seed, kind, other, facing);
+        let leftover_kind = if lot_fits_kind(kind, other) {
+            kind
+        } else {
+            BuildingKind::Cottage
+        };
+        let _ = try_lot_at(occ, grid, lots, seed, leftover_kind, other, facing);
     }
     Some(id)
 }
@@ -12767,6 +12826,7 @@ fn try_lot_at(
         for x in rect.min_x..=rect.max_x {
             let kind = occ.kind(x, z);
             if kind.is_castle()
+                || kind.is_road_surface()
                 || matches!(
                     kind,
                     CellKind::Building
@@ -12889,16 +12949,27 @@ pub(crate) fn force_lot(
     } else {
         fit_rect_to_slope(occ, grid, rect)?
     };
+    let kind =
+        if !lot_allows_steep(kind) && !lot_fits_kind(kind, rect) && hillside_cottage_fits(rect) {
+            BuildingKind::Cottage
+        } else {
+            kind
+        };
     let id = force_lot_at(occ, grid, lots, seed, kind, rect, facing, false)?;
     if rect != original
         && !lot_allows_steep(kind)
         && let Some(other) = leftover_lot_rect(original, rect)
-        && lot_fits_kind(kind, other)
+        && hillside_cottage_fits(other)
         && grid.rect_relief(other) <= MAX_LOT_RELIEF
         && occ.building_clearance(other, Occupancy::LOT_CLEARANCE)
         && footprints_clear(lots, other, Occupancy::LOT_CLEARANCE)
     {
-        let _ = force_lot_at(occ, grid, lots, seed, kind, other, facing, false);
+        let leftover_kind = if lot_fits_kind(kind, other) {
+            kind
+        } else {
+            BuildingKind::Cottage
+        };
+        let _ = force_lot_at(occ, grid, lots, seed, leftover_kind, other, facing, false);
     }
     Some(id)
 }

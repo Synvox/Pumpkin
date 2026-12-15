@@ -1117,6 +1117,17 @@ pub fn write_round45_renders(
         out_dir.join(format!("{stem}-{theme}-grade.txt")),
         grade_artifact_report(plan, &grade),
     )?;
+    let lots: Vec<&Lot> = plan.lots.iter().collect();
+    let (eye_x, eye_z) = wfc_street_stand(plan, &lots);
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-{theme}-street"),
+        eye_x,
+        eye_z,
+        &format!("Street · {theme} house bases"),
+    )?;
     Ok(())
 }
 

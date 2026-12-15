@@ -11,8 +11,9 @@ use pumpkin_world::generation::structure::structures::HeightSampler;
 /// Spacing of planner height samples, in blocks.
 pub const SAMPLE_STEP: i32 = 8;
 
-/// Max height range under a house lot. More than this: reject, rotate or split.
-pub const MAX_LOT_RELIEF: i32 = 4;
+/// Max height range under a house lot. Terraced bays take 1–2 each, so 6 is
+/// three steps, not a flattened pad. More than this: reject, rotate or split.
+pub const MAX_LOT_RELIEF: i32 = 6;
 
 /// Max cut or fill, in blocks, under any building column.
 pub const MAX_CUT_FILL: i32 = 3;
@@ -380,12 +381,12 @@ impl HeightGrid {
     pub fn hillside_score(&self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> i32 {
         let (lo, hi) = self.range(min_x, min_z, max_x, max_z);
         let relief = hi.saturating_sub(lo);
-        if (6..=28).contains(&relief) {
-            16 + relief.min(20)
+        if (6..=16).contains(&relief) {
+            16 + relief
         } else if relief < 6 {
             relief * 2
         } else {
-            36 - (relief - 28).min(36)
+            32 - (relief - 16).min(32)
         }
     }
 

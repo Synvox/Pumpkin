@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::geom::Rect;
 use crate::plan::TownPlan;
 use crate::portal::PregenPortal;
-use crate::stamp::{BlockSink, VolumeSink};
+use crate::stamp::{BlockSink, VolumeSink, seal_split_level_gables};
 
 /// Generates every chunk covering `plan` through Features (which runs the
 /// kingdoms decorator) and copies the result into a render volume.
@@ -71,6 +71,7 @@ pub fn fill_volume_from_chunks_in(
     for ((cx, cz), chunk) in columns {
         copy_chunk(&mut volume, &chunk, cx, cz);
     }
+    seal_split_level_gables(&mut volume, plan);
     volume
 }
 

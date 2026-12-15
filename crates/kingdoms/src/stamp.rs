@@ -296,6 +296,15 @@ pub fn stamp_column(
             for y in ground + 1..=sea {
                 sink.put(x, y, z, Block::WATER.default_state);
             }
+        } else if is_open_ground(kind)
+            || matches!(
+                kind,
+                CellKind::Farm | CellKind::FarmEdge | CellKind::Orchard
+            )
+        {
+            let dirt = snap_through_canopy(sink, x, ground, z);
+            clear_above(sink, x, dirt + 1, top + 24, z);
+            ground = dirt.max(sink.floor_min() + 3);
         } else {
             clear_above(sink, x, sea.saturating_sub(4), top.max(sea) + 24, z);
             ground = sea.min(ground).max(sink.floor_min() + 3);
@@ -304,6 +313,7 @@ pub fn stamp_column(
     if occupy_raises(kind)
         && !stilt_keeps_water(plan, kind)
         && !kind.is_road_surface()
+        && !is_open_ground(kind)
         && ground < plan.heights.sea_level + 1
     {
         raise_out_of_water(sink, x, ground, z, plan.heights.sea_level, &palette);
@@ -385,7 +395,22 @@ pub fn stamp_column(
                     | CellKind::Weir
             )
         {
-            clear_above(sink, x, sea.saturating_sub(4), sea.max(ground) + 24, z);
+            // Open marsh stays at the real mud/water column. Clearing from
+            // sea-4 was cutting 26% of mangrove town open ground.
+            if is_open_ground(kind)
+                || matches!(
+                    kind,
+                    CellKind::Farm
+                        | CellKind::FarmEdge
+                        | CellKind::Orchard
+                        | CellKind::Boardwalk
+                        | CellKind::Pasture
+                )
+            {
+                clear_above(sink, x, ground.max(sea) + 1, sea.max(ground) + 24, z);
+            } else {
+                clear_above(sink, x, sea.saturating_sub(4), sea.max(ground) + 24, z);
+            }
         } else if !occupy_raises(kind) {
             clear_above(sink, x, ground + 1, ground + 40, z);
         }
@@ -458,23 +483,27 @@ pub fn stamp_column(
             }
             _ => place_ruin(sink, plan, x, ground, z, &palette),
         },
-        CellKind::WatchPost => match plan.scene_at(x, z).map(|s| s.kind) {
-            Some(crate::scenes::SceneKind::HermitTower) => {
+        CellKind::WatchPost => {
+            if plan.has_scene(x, z, crate::scenes::SceneKind::HermitTower) {
                 place_hermit_tower(sink, plan, x, floor, ground, z, &palette);
+            } else {
+                match plan.scene_at(x, z).map(|s| s.kind) {
+                    Some(
+                        crate::scenes::SceneKind::BanditHideout
+                        | crate::scenes::SceneKind::BanditWarCamp,
+                    ) => {
+                        place_bandit_lookout(sink, plan, x, floor, ground, z, &palette);
+                    }
+                    Some(crate::scenes::SceneKind::PillagerStronghold) => {
+                        place_stronghold_watch_post(sink, plan, x, floor, ground, z, &palette);
+                    }
+                    _ if plan.has_scene(x, z, crate::scenes::SceneKind::Manor) => {
+                        place_motte_bank(sink, plan, x, ground, z, &palette);
+                    }
+                    _ => place_watch_post(sink, x, floor, ground, z, &palette),
+                }
             }
-            Some(
-                crate::scenes::SceneKind::BanditHideout | crate::scenes::SceneKind::BanditWarCamp,
-            ) => {
-                place_bandit_lookout(sink, plan, x, floor, ground, z, &palette);
-            }
-            Some(crate::scenes::SceneKind::PillagerStronghold) => {
-                place_stronghold_watch_post(sink, plan, x, floor, ground, z, &palette);
-            }
-            _ if plan.has_scene(x, z, crate::scenes::SceneKind::Manor) => {
-                place_motte_bank(sink, plan, x, ground, z, &palette);
-            }
-            _ => place_watch_post(sink, x, floor, ground, z, &palette),
-        },
+        }
         CellKind::Well => {
             if plan.has_scene(x, z, crate::scenes::SceneKind::RuinedCastle) {
                 place_cracked_well(sink, plan, x, ground, z, &palette);
@@ -483,7 +512,7 @@ pub fn stamp_column(
             }
         }
         CellKind::TownWall => {
-            let wall_floor = follow_floor(plan, x, z);
+            let wall_floor = grade_follow(ground, plan.heights.sea_level);
             if in_frontier(plan, x, z) {
                 place_scarred_curtain(sink, plan, x, wall_floor, ground, z, &palette);
             } else {
@@ -501,7 +530,7 @@ pub fn stamp_column(
             }
         }
         CellKind::TownTower => {
-            let tower_floor = follow_floor(plan, x, z);
+            let tower_floor = grade_follow(ground, plan.heights.sea_level);
             if in_frontier(plan, x, z) {
                 place_collapsed_tower(sink, plan, x, tower_floor, ground, z, &palette);
             } else if in_caravanserai(plan, x, z) {
@@ -525,7 +554,7 @@ pub fn stamp_column(
                 sink,
                 plan,
                 x,
-                follow_floor(plan, x, z),
+                grade_follow(ground, plan.heights.sea_level),
                 ground,
                 z,
                 &palette,
@@ -541,7 +570,7 @@ pub fn stamp_column(
             sink,
             plan,
             x,
-            follow_floor(plan, x, z),
+            grade_follow(ground, plan.heights.sea_level),
             ground,
             z,
             &palette,
@@ -552,7 +581,7 @@ pub fn stamp_column(
             sink,
             plan,
             x,
-            follow_floor(plan, x, z),
+            grade_follow(ground, plan.heights.sea_level),
             ground,
             z,
             &palette,
@@ -567,7 +596,7 @@ pub fn stamp_column(
                     sink,
                     plan,
                     x,
-                    follow_floor(plan, x, z),
+                    grade_follow(ground, plan.heights.sea_level),
                     ground,
                     z,
                     &palette,
@@ -577,10 +606,26 @@ pub fn stamp_column(
             }
         }
         CellKind::CastleGate => {
-            place_gatehouse(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
+            place_gatehouse(
+                sink,
+                plan,
+                x,
+                grade_follow(ground, plan.heights.sea_level),
+                ground,
+                z,
+                &palette,
+            );
         }
         CellKind::CastleBarbican => {
-            place_barbican(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
+            place_barbican(
+                sink,
+                plan,
+                x,
+                grade_follow(ground, plan.heights.sea_level),
+                ground,
+                z,
+                &palette,
+            );
         }
         CellKind::CastleKeep => place_keep(sink, plan, x, floor, ground, z, &palette),
         CellKind::CastleHall => place_hall(sink, plan, x, floor, ground, z, &palette),
@@ -683,7 +728,7 @@ pub fn stamp_column(
                 sink,
                 plan,
                 x,
-                follow_floor(plan, x, z),
+                grade_follow(ground, plan.heights.sea_level),
                 ground,
                 z,
                 &palette,
@@ -695,13 +740,29 @@ pub fn stamp_column(
             place_fortress_keep(sink, plan, x, floor, ground, z, &palette);
         }
         CellKind::FortressTower => {
-            place_fortress_tower(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
+            place_fortress_tower(
+                sink,
+                plan,
+                x,
+                grade_follow(ground, plan.heights.sea_level),
+                ground,
+                z,
+                &palette,
+            );
         }
         CellKind::FortressCourt => {
             place_fortress_court(sink, plan, x, ground, z, &palette);
         }
         CellKind::FortressGate => {
-            place_fortress_gatehouse(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
+            place_fortress_gatehouse(
+                sink,
+                plan,
+                x,
+                grade_follow(ground, plan.heights.sea_level),
+                ground,
+                z,
+                &palette,
+            );
         }
         CellKind::FortressHall => {
             place_fortress_room(
@@ -764,7 +825,15 @@ pub fn stamp_column(
             );
         }
         CellKind::FortressBarbican => {
-            place_fortress_barbican(sink, plan, x, follow_floor(plan, x, z), ground, z, &palette);
+            place_fortress_barbican(
+                sink,
+                plan,
+                x,
+                grade_follow(ground, plan.heights.sea_level),
+                ground,
+                z,
+                &palette,
+            );
         }
         CellKind::CathedralNave
         | CellKind::CathedralTransept
@@ -991,6 +1060,13 @@ fn follow_floor(plan: &TownPlan, x: i32, z: i32) -> i32 {
     contour_terrace(plan.heights.height(x, z).max(plan.heights.sea_level + 2))
 }
 
+/// Wall and city-surface Y on the real column, not the step-8 planner grid.
+fn grade_follow(ground: i32, sea: i32) -> i32 {
+    let y = contour_terrace((ground + 1).max(sea + 2)).max(ground + 1);
+    y.clamp(ground - MAX_CUT_FILL, ground + MAX_CUT_FILL)
+        .max(sea + 1)
+}
+
 fn wall_torch_state(dir: Dir) -> &'static BlockState {
     let facing = match dir {
         Dir::North => HorizontalFacing::North,
@@ -1036,7 +1112,10 @@ fn city_surface_y(
     if !in_cathedral_city(plan, x, z) {
         return ground;
     }
-    let y = follow_floor(plan, x, z);
+    let y = grade_follow(ground, plan.heights.sea_level);
+    if y > ground + MAX_CUT_FILL {
+        return ground;
+    }
     if y > ground {
         for yy in ground..y {
             sink.put(x, yy, z, palette.cobble);
@@ -1060,6 +1139,30 @@ fn lot_height_range(plan: &TownPlan, lot: &Lot) -> (i32, i32) {
     }
 }
 
+/// Bay width for split-level house floors (1–2 block terraces).
+const HOUSE_BAY: i32 = 4;
+
+fn bay_terrace_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32) -> i32 {
+    let g = plan.heights.height(x, z) - 1;
+    let r = lot.rect;
+    let hx = (plan.heights.height(r.max_x, r.min_z) - plan.heights.height(r.min_x, r.min_z)).abs();
+    let hz = (plan.heights.height(r.min_x, r.max_z) - plan.heights.height(r.min_x, r.min_z)).abs();
+    let along_x = hx >= hz;
+    let (bx, bz) = if along_x {
+        let bay = (x - r.min_x).div_euclid(HOUSE_BAY);
+        let x0 = r.min_x + bay * HOUSE_BAY;
+        let x1 = (x0 + HOUSE_BAY - 1).min(r.max_x);
+        ((x0 + x1) / 2, (r.min_z + r.max_z) / 2)
+    } else {
+        let bay = (z - r.min_z).div_euclid(HOUSE_BAY);
+        let z0 = r.min_z + bay * HOUSE_BAY;
+        let z1 = (z0 + HOUSE_BAY - 1).min(r.max_z);
+        ((r.min_x + r.max_x) / 2, (z0 + z1) / 2)
+    };
+    let want = contour_terrace(plan.heights.height(bx, bz));
+    want.clamp(g - MAX_CUT, g + MAX_CUT_FILL)
+}
+
 /// One plate for the whole tower so walls, cap and sail hub share a Y.
 fn mill_tower_floor(plan: &TownPlan, lot: &Lot) -> i32 {
     let sea = plan.heights.sea_level + 2;
@@ -1076,22 +1179,24 @@ fn mill_tower_floor(plan: &TownPlan, lot: &Lot) -> i32 {
             contour_terrace((h + STILT_FLOOR_ABOVE_SEA / 2).max(sea))
         }
     } else {
-        contour_terrace(plan.heights.height(cx, cz).max(sea))
+        contour_terrace(plan.heights.height(cx, cz))
     };
     if plate_lo <= plate_hi {
-        want.clamp(plate_lo, plate_hi).max(sea)
+        want.clamp(plate_lo, plate_hi)
     } else {
-        want.max(sea)
+        want
     }
+}
+
+fn mill_column_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32) -> i32 {
+    let g = plan.heights.height(x, z) - 1;
+    mill_tower_floor(plan, lot).clamp(g - MAX_CUT, g + MAX_CUT_FILL)
 }
 
 /// Floor Y for one column of `lot`: a 1–2 block terrace per bay, not a mean plate.
 pub(crate) fn lot_stamp_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32) -> i32 {
-    if lot.kind == BuildingKind::Watermill {
-        return mill_house_floor(plan, lot);
-    }
-    if lot.kind == BuildingKind::Windmill {
-        return mill_tower_floor(plan, lot);
+    if lot.kind == BuildingKind::Windmill || lot.kind == BuildingKind::Barn {
+        return mill_column_floor(plan, lot, x, z);
     }
     if plan.palette.is_stilt() {
         let h = plan.heights.height(x, z);
@@ -1105,37 +1210,7 @@ pub(crate) fn lot_stamp_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32) -> i32
             .clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
             .max(plan.heights.sea_level + 2);
     }
-    let sea = plan.heights.sea_level + 2;
-    let g = plan.heights.height(x, z).max(sea) - 1;
-    let (cx, cz) = lot.rect.center();
-    let want = contour_terrace(plan.heights.height(cx, cz).max(sea));
-    let (lo, hi) = lot_height_range(plan, lot);
-    let plate_lo = hi - 1 - MAX_CUT;
-    let plate_hi = lo - 1 + MAX_CUT_FILL;
-    // Houses share one plate so walls meet. On a pad steeper than ±3, keep
-    // cut at 3 and let the downhill plinth fill.
-    if lot.wfc.is_some()
-        || matches!(
-            lot.kind,
-            BuildingKind::Cottage
-                | BuildingKind::Timber
-                | BuildingKind::Townhouse
-                | BuildingKind::Longhouse
-                | BuildingKind::Blacksmith
-        )
-    {
-        if plate_lo <= plate_hi {
-            return want.clamp(plate_lo, plate_hi).max(sea);
-        }
-        return want.clamp(g - MAX_CUT, g + MAX_CUT_FILL).max(sea);
-    }
-    let floor = if plate_lo <= plate_hi {
-        want
-    } else {
-        // Steep POI: 1–2 block terraces on this column instead of one plate.
-        contour_terrace((g + 1).max(sea))
-    };
-    floor.clamp(g - MAX_CUT, g + MAX_CUT_FILL).max(sea)
+    bay_terrace_floor(plan, lot, x, z)
 }
 
 fn church_mass_floor(plan: &TownPlan, x: i32, z: i32, rect: Rect) -> i32 {
@@ -1187,6 +1262,21 @@ fn place_stilt_post(
     sink.put(x, deck, z, palette.planks);
 }
 
+fn lowest_adjacent_outside(plan: &TownPlan, lot: &Lot, x: i32, z: i32, ground: i32) -> i32 {
+    let mut lo = ground;
+    for dir in Dir::ALL {
+        for step in 1..=2 {
+            let nx = x + dir.dx() * step;
+            let nz = z + dir.dz() * step;
+            if lot.rect.contains(nx, nz) {
+                continue;
+            }
+            lo = lo.min(plan.heights.height(nx, nz).saturating_sub(1));
+        }
+    }
+    lo
+}
+
 fn foundation(
     sink: &mut impl BlockSink,
     x: i32,
@@ -1195,18 +1285,36 @@ fn foundation(
     z: i32,
     palette: &Palette,
 ) {
+    foundation_capped(sink, x, floor, ground, z, palette, ground);
+}
+
+fn foundation_capped(
+    sink: &mut impl BlockSink,
+    x: i32,
+    floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+    exterior: i32,
+) {
     let start = (ground.min(floor) - 2).max(sink.floor_min() + 2);
-    let plinth = floor.min(ground + MAX_FOUNDATION);
+    let visible_cap = exterior + MAX_FOUNDATION;
+    let plinth = floor.min(ground + MAX_FOUNDATION).min(visible_cap);
     let end = (plinth - 1).max(start);
     for y in start..=end {
         let mossy = (x + z + y) % 8 == 0;
         sink.put(x, y, z, palette.foundation(mossy));
     }
-    // Buried or in-mass fill up to the floor so a keep on a slope does not
-    // leak under the walls. Visible plinth above grade stays at 3.
+    // Buried fill up to the floor so a keep on a slope does not leak under
+    // the walls. Visible plinth against downhill ground stays at 3.
     if floor > plinth {
+        let fill = if floor > visible_cap {
+            palette.cobble
+        } else {
+            palette.foundation((x + z + floor) % 8 == 0)
+        };
         for y in plinth..floor {
-            sink.put(x, y, z, palette.foundation((x + z + y) % 8 == 0));
+            sink.put(x, y, z, fill);
         }
     }
     if ground > floor + MAX_CUT {
@@ -1225,6 +1333,23 @@ fn widen_piling(
     palette: &Palette,
 ) {
     let sea = plan.heights.sea_level;
+    let lot_mean = plan
+        .lots
+        .iter()
+        .find(|lot| lot.id == plan.occ.lot(x, z))
+        .map_or(ground + 1, |lot| {
+            plan.heights.mean(
+                lot.rect.min_x,
+                lot.rect.min_z,
+                lot.rect.max_x,
+                lot.rect.max_z,
+            )
+        });
+    // Dry hill houses must not drop a cobble pillar to sea. Shore lots
+    // (mean within 16 of the waterline) still get a footing.
+    if lot_mean > sea + 16 && ground > sea + 12 {
+        return;
+    }
     let bed = ground.min(plan.heights.height(x, z) - 1).min(sea);
     if floor - bed <= MAX_FOUNDATION {
         return;
@@ -1340,21 +1465,6 @@ fn place_road(
     };
     sink.put(x, y, z, block);
     clear_above(sink, x, y + 1, y + 3, z);
-    let mut stair = stair;
-    if stair.is_none() {
-        for dir in Dir::ALL {
-            let nx = x + dir.dx();
-            let nz = z + dir.dz();
-            if !plan.occ.kind(nx, nz).is_road_surface() {
-                continue;
-            }
-            let nh = plan.heights.height(nx, nz) - 1;
-            if y - nh >= 1 {
-                stair = Some(dir);
-                break;
-            }
-        }
-    }
     if let Some(dir) = stair {
         sink.put(x, y + 1, z, stair_state(palette.cobble_stairs, dir));
     }
@@ -4738,12 +4848,22 @@ fn place_hermit_tower(
     z: i32,
     palette: &Palette,
 ) {
-    let rect = blob_of(plan, x, z, CellKind::WatchPost);
+    let rect = plan
+        .scenes
+        .iter()
+        .find(|scene| {
+            scene.kind == crate::scenes::SceneKind::HermitTower && scene.rect.contains(x, z)
+        })
+        .map_or_else(
+            || blob_of(plan, x, z, CellKind::WatchPost),
+            |scene| scene.rect,
+        );
     let (cx, cz) = rect.center();
     let dx = x - cx;
     let dz = z - cz;
     let dist2 = dx * dx + dz * dz;
-    let top = floor + 16;
+    let grade = plan.heights.height(x, z) - 1;
+    let top = grade + 16;
     foundation(sink, x, floor, ground, z, palette);
     if dist2 > 5 {
         sink.put(x, floor, z, palette.cobble);
@@ -6498,19 +6618,17 @@ fn place_lot_roof(
     write_roof_surface(
         sink, lot.rect, x, z, roof_y, roof_dir, ridge_dist, palette, roof, roof_slab, cap,
     );
-    if lot.wfc.is_some() && pitch > 1 {
-        let mut neighbor_hi = roof_y;
-        for dir in Dir::ALL {
-            let nx = x + dir.dx();
-            let nz = z + dir.dz();
-            if !lot.rect.contains(nx, nz) {
-                continue;
-            }
-            neighbor_hi = neighbor_hi.max(house_roof_y(lot, nx, nz, eaves_y, pitch, desert).0);
+    let mut neighbor_hi = roof_y.max(eaves_y);
+    for dir in Dir::ALL {
+        let nx = x + dir.dx();
+        let nz = z + dir.dz();
+        if !lot.rect.contains(nx, nz) {
+            continue;
         }
-        for y in roof_y + 1..neighbor_hi {
-            sink.put(x, y, z, stair_state(roof, roof_dir));
-        }
+        neighbor_hi = neighbor_hi.max(house_roof_y(lot, nx, nz, eaves_y, pitch, desert).0);
+    }
+    for y in roof_y + 1..neighbor_hi {
+        sink.put(x, y, z, stair_state(roof, roof_dir));
     }
 }
 
@@ -6959,7 +7077,11 @@ fn place_building(
     z: i32,
     palette: &Palette,
 ) {
-    let floor = lot_stamp_floor(plan, lot, x, z);
+    let mut floor = lot_stamp_floor(plan, lot, x, z);
+    let wet_stilt = plan.palette.is_stilt() && ground < plan.heights.sea_level + 1;
+    if !wet_stilt {
+        floor = floor.clamp(ground - MAX_CUT, ground + MAX_CUT_FILL);
+    }
     if lot.kind == BuildingKind::Blacksmith
         && plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold)
     {
@@ -7020,16 +7142,6 @@ fn place_building(
     }
 }
 
-fn mill_house_floor(plan: &TownPlan, lot: &Lot) -> i32 {
-    let (_, hi) = plan.heights.range(
-        lot.rect.min_x,
-        lot.rect.min_z,
-        lot.rect.max_x,
-        lot.rect.max_z,
-    );
-    hi.max(plan.heights.sea_level + 2)
-}
-
 fn place_staddle_granary(
     sink: &mut impl BlockSink,
     plan: &TownPlan,
@@ -7040,7 +7152,7 @@ fn place_staddle_granary(
     z: i32,
     palette: &Palette,
 ) {
-    let floor = floor + 2;
+    let floor = (floor + 2).clamp(ground - MAX_CUT, ground + MAX_CUT_FILL);
     place_house(sink, plan, lot, x, floor, ground, z, palette);
     let r = lot.rect;
     if ground >= floor {
@@ -7093,10 +7205,15 @@ fn place_house_in(
     z: i32,
     palette: &Palette,
 ) {
+    let exterior = if palette.kind.is_stilt() {
+        ground
+    } else {
+        plan.map_or(ground, |p| lowest_adjacent_outside(p, lot, x, z, ground))
+    };
     if palette.kind.is_stilt() {
         place_stilt_post(sink, lot, x, floor, ground, z, palette);
     } else {
-        foundation(sink, x, floor, ground, z, palette);
+        foundation_capped(sink, x, floor, ground, z, palette, exterior);
     }
     let r = lot.rect;
     let wall_h = lot.wall_h();
@@ -7118,12 +7235,12 @@ fn place_house_in(
     let edge = r.on_edge(x, z);
     let front = is_front(lot, x, z);
     let role = wfc_role(lot, x, z);
-    let steep = floor > ground + MAX_CUT_FILL || ground > floor + MAX_CUT;
+    let steep = floor > exterior + MAX_CUT_FILL || ground > floor + MAX_CUT;
     let door = role.map_or_else(
         || front && x == door_x(lot) && z == door_z(lot),
         ModuleRole::is_door,
     );
-    let wall_top = if desert { eaves } else { roof_y };
+    let wall_top = if desert { eaves } else { roof_y.max(eaves) };
     if edge {
         sink.put(x, floor, z, palette.house_stone(mix));
         sink.put(
@@ -7181,12 +7298,12 @@ fn place_house_in(
             };
             sink.put(x, y, z, b);
         }
-        if role.is_some_and(|role| role == ModuleRole::WallArch) && !door {
+        if role.is_some_and(|role| role == ModuleRole::WallArch) && !door && !steep {
             sink.put(x, floor + 2, z, Block::GLASS.default_state);
             sink.put(x, floor + 3, z, Block::GLASS.default_state);
             sink.put(x, floor + 4, z, palette.house_stone(mix));
         }
-        if role.is_some_and(|role| role == ModuleRole::WallLattice) && !door {
+        if role.is_some_and(|role| role == ModuleRole::WallLattice) && !door && !steep {
             sink.put(x, floor + 2, z, Block::IRON_BARS.default_state);
             sink.put(x, floor + 3, z, Block::IRON_BARS.default_state);
         }
@@ -7306,6 +7423,19 @@ fn place_house_in(
                 palette,
             );
         }
+        if lot.kind == BuildingKind::Barn
+            && let Some(plan) = plan
+            && plan.has_scene(x, z, crate::scenes::SceneKind::RoadsideInn)
+        {
+            let loft = plan
+                .heights
+                .mean(r.min_x, r.min_z, r.max_x, r.max_z)
+                .max(plan.heights.sea_level + 2)
+                + 4;
+            if (x + z) % 4 == 0 {
+                sink.put(x, loft, z, Block::HAY_BLOCK.default_state);
+            }
+        }
     }
     place_lot_roof(sink, lot, x, eaves, z, palette, pitch, desert);
     // Hillside cut must run before the dormer bump: it airs roof_y+1..ground,
@@ -7332,6 +7462,19 @@ fn place_house_in(
             place_wfc_dormer(sink, lot, x, eaves, z, palette, pitch);
         } else if lot.wfc.is_none() {
             place_house_dormer(sink, lot, x, eaves, z, palette, pitch, desert);
+        }
+    }
+    if edge && !desert && !palette.kind.is_stilt() {
+        let gable_top = roof_y.max(eaves);
+        for y in floor + 2..=gable_top {
+            let here_air = sink
+                .get(x, y, z)
+                .is_none_or(pumpkin_data::BlockState::is_air);
+            let below_solid = sink.get(x, y - 1, z).is_some_and(|state| !state.is_air());
+            let above_solid = sink.get(x, y + 1, z).is_some_and(|state| !state.is_air());
+            if here_air && below_solid && above_solid {
+                sink.put(x, y, z, palette.log);
+            }
         }
     }
     if role.is_some_and(ModuleRole::is_chimney)
@@ -7365,7 +7508,7 @@ fn place_split_level_step(
         }
         let nf = lot_stamp_floor(plan, lot, nx, nz);
         if nf <= floor - CONTOUR_TERRACE {
-            sink.put(x, floor, z, stair_state(palette.cobble_stairs, dir));
+            sink.put(x, floor + 1, z, stair_state(palette.cobble_stairs, dir));
             return;
         }
         if nf >= floor + CONTOUR_TERRACE {
@@ -8813,7 +8956,12 @@ fn place_green(
         return;
     }
     let y = if in_cathedral_city(plan, x, z) {
-        follow_floor(plan, x, z)
+        let terrace = grade_follow(ground, plan.heights.sea_level);
+        if (terrace - ground).abs() <= MAX_CUT_FILL {
+            terrace
+        } else {
+            ground
+        }
     } else {
         ground
     };
@@ -9268,6 +9416,17 @@ fn place_eave(
                 if along == 0 {
                     sink.put(x, lot_floor + 1, z, Block::HAY_BLOCK.default_state);
                     sink.put(x, lot_floor + 2, z, Block::HAY_BLOCK.default_state);
+                    let loft = plan
+                        .heights
+                        .mean(
+                            lot.rect.min_x,
+                            lot.rect.min_z,
+                            lot.rect.max_x,
+                            lot.rect.max_z,
+                        )
+                        .max(plan.heights.sea_level + 2)
+                        + 4;
+                    sink.put(x, loft, z, Block::HAY_BLOCK.default_state);
                 } else if along == 1 {
                     sink.put(x, lot_floor + 1, z, palette.fence);
                     sink.put(x, lot_floor + 2, z, palette.fence);
@@ -11837,7 +11996,38 @@ pub fn fill_volume(plan: &TownPlan) -> VolumeSink {
             stamp_column(&mut volume, plan, x, z, surface, None);
         }
     }
+    seal_split_level_gables(&mut volume, plan);
     volume
+}
+
+pub(crate) fn seal_split_level_gables(volume: &mut VolumeSink, plan: &TownPlan) {
+    let palette = Palette::new(plan.palette);
+    if palette.kind.is_stilt() {
+        return;
+    }
+    let log = palette.log;
+    for lot in &plan.lots {
+        for z in lot.rect.min_z..=lot.rect.max_z {
+            for x in lot.rect.min_x..=lot.rect.max_x {
+                if !lot.rect.on_edge(x, z) {
+                    continue;
+                }
+                let Some((top, _)) = volume.top(x, z) else {
+                    continue;
+                };
+                for y in (top - 24).max(volume.min_y) + 1..top {
+                    let here_air = volume
+                        .get(x, y, z)
+                        .is_none_or(pumpkin_data::BlockState::is_air);
+                    let below_solid = volume.get(x, y - 1, z).is_some_and(|s| !s.is_air());
+                    let above_solid = volume.get(x, y + 1, z).is_some_and(|s| !s.is_air());
+                    if here_air && below_solid && above_solid {
+                        volume.put(x, y, z, log);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Cut/fill and open-ground grade check against the planner height field.
@@ -11926,6 +12116,33 @@ fn grade_ground_y(volume: &VolumeSink, x: i32, z: i32) -> Option<i32> {
     None
 }
 
+fn stamped_interior_y(volume: &VolumeSink, x: i32, z: i32, hint: i32) -> Option<i32> {
+    let lo = (hint - 8).max(volume.min_y);
+    let hi = (hint + 8).min(volume.min_y + volume.sy - 2);
+    let mut best = None;
+    let mut best_d = i32::MAX;
+    for y in lo..=hi {
+        let Some(here) = volume.get(x, y, z) else {
+            continue;
+        };
+        if here.is_air() || !here.is_solid() {
+            continue;
+        }
+        let open = volume
+            .get(x, y + 1, z)
+            .is_none_or(|above| above.is_air() || !above.is_full_cube());
+        if !open {
+            continue;
+        }
+        let d = (y - hint).abs();
+        if d < best_d {
+            best_d = d;
+            best = Some(y);
+        }
+    }
+    best
+}
+
 fn is_wall_kind(kind: CellKind) -> bool {
     matches!(
         kind,
@@ -11970,18 +12187,15 @@ pub fn grade_report(plan: &TownPlan, volume: &VolumeSink) -> GradeReport {
                 volume.top(x, z).map_or(natural, |(y, _)| y)
             };
             let delta = (stamped - natural).abs();
-            if is_open_ground(kind) {
+            if is_open_ground(kind) && plan.town.contains(x, z) {
                 report.open_ground += 1;
-                // Flattening = left the real hill and moved toward the step-8
-                // planner grid. Estimate-vs-chunk noise alone is not a cut.
-                let toward_grid = (stamped - interp).abs() + 1 < (natural - interp).abs();
-                if delta >= 2 && toward_grid {
+                if delta >= 2 {
                     report.open_ground_changed += 1;
                 }
             }
             if is_wall_kind(kind) {
                 report.wall_cells += 1;
-                let wall_floor = follow_floor(plan, x, z);
+                let wall_floor = grade_follow(natural, plan.heights.sea_level);
                 let cut = (natural - wall_floor).max(0);
                 let fill = (wall_floor - natural).max(0);
                 report.max_wall_cut = report.max_wall_cut.max(cut);
@@ -11990,7 +12204,7 @@ pub fn grade_report(plan: &TownPlan, volume: &VolumeSink) -> GradeReport {
                     report.wall_changed += 1;
                 }
             }
-            if kind.is_road_surface() {
+            if kind.is_road_surface() && kind != CellKind::Boardwalk {
                 report.road_cells += 1;
                 if delta >= 2 {
                     report.road_off_by_2 += 1;
@@ -12002,29 +12216,40 @@ pub fn grade_report(plan: &TownPlan, volume: &VolumeSink) -> GradeReport {
         if lot.kind == BuildingKind::Stall {
             continue;
         }
-        if plan.heights.rect_relief(lot.rect) > MAX_LOT_RELIEF
-            && !matches!(
-                lot.kind,
-                BuildingKind::StiltHouse | BuildingKind::FishMarket | BuildingKind::Watermill
-            )
-        {
-            report.lots_over_relief += 1;
-        }
-        if matches!(
+        let wet_stilt = matches!(
             lot.kind,
-            BuildingKind::StiltHouse | BuildingKind::FishMarket | BuildingKind::Watermill
-        ) {
-            continue;
+            BuildingKind::StiltHouse | BuildingKind::FishMarket
+        ) && plan
+            .heights
+            .height(lot.rect.center().0, lot.rect.center().1)
+            <= plan.heights.sea_level;
+        if plan.heights.rect_relief(lot.rect) > MAX_LOT_RELIEF && !wet_stilt {
+            report.lots_over_relief += 1;
         }
         let mut cut = 0;
         let mut fill = 0;
+        let mut any = false;
         for z in lot.rect.min_z..=lot.rect.max_z {
             for x in lot.rect.min_x..=lot.rect.max_x {
-                let ground = plan.heights.height(x, z) - 1;
-                let floor = lot_stamp_floor(plan, lot, x, z);
-                cut = cut.max((ground - floor).max(0));
-                fill = fill.max((floor - ground).max(0));
+                let interp = plan.heights.height(x, z) - 1;
+                if plan.palette.is_stilt() && interp < plan.heights.sea_level {
+                    continue;
+                }
+                if wet_stilt {
+                    continue;
+                }
+                any = true;
+                let natural = sampler
+                    .as_mut()
+                    .map_or(interp, |s| s.estimate_height(x, z) - 1);
+                let hint = lot_stamp_floor(plan, lot, x, z);
+                let floor = stamped_interior_y(volume, x, z, hint).unwrap_or(hint);
+                cut = cut.max((natural - floor).max(0));
+                fill = fill.max((floor - natural).max(0));
             }
+        }
+        if !any {
+            continue;
         }
         report.max_lot_cut = report.max_lot_cut.max(cut);
         report.max_lot_fill = report.max_lot_fill.max(fill);

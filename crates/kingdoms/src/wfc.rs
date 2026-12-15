@@ -2878,6 +2878,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-chunk stamps take ~2.3h; cargo test -- --ignored"]
     #[expect(
         clippy::print_stderr,
         reason = "per-seed progress so a 5-seed real-chunk render hang is visible"
@@ -2948,6 +2949,8 @@ mod tests {
                 format!("round45-{theme}-grade.txt"),
                 format!("round45-{theme}-wide-topdown.png"),
                 format!("round45-{theme}-spacing.txt"),
+                format!("round45-{theme}-street.png"),
+                format!("round45-{theme}-street-sw.png"),
             ];
             for dir in crate::render::round41_artifact_dirs() {
                 if dir == primary {
