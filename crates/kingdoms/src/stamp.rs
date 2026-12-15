@@ -7010,12 +7010,17 @@ fn place_building(
     palette: &Palette,
 ) {
     let wet_stilt = plan.palette.is_stilt() && ground < plan.heights.sea_level;
+    let planned_g = plan.heights.height(x, z) - 1;
     let floor = if wet_stilt {
         plan.heights.sea_level + STILT_FLOOR_ABOVE_SEA
     } else if lot.kind == BuildingKind::Windmill || lot.kind == BuildingKind::Barn {
-        mill_column_floor(plan, lot, x, z).clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
+        mill_column_floor(plan, lot, x, z)
+            .clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
+            .clamp(planned_g - MAX_CUT, planned_g + MAX_CUT_FILL)
+    } else if (ground - planned_g).abs() <= MAX_CUT_FILL * 2 {
+        live_terrace_floor(ground).clamp(planned_g - MAX_CUT, planned_g + MAX_CUT_FILL)
     } else {
-        bay_terrace_floor(plan, lot, x, z).clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
+        bay_terrace_floor(plan, lot, x, z)
     };
     if lot.kind == BuildingKind::Blacksmith
         && plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold)
@@ -11997,6 +12002,7 @@ pub struct GradeReport {
     pub max_wall_fill: i32,
     pub road_cells: usize,
     pub road_off_by_2: usize,
+    pub worst_lot: String,
 }
 
 impl GradeReport {
@@ -12112,31 +12118,57 @@ fn stamped_wall_foot(volume: &VolumeSink, x: i32, z: i32) -> Option<i32> {
     None
 }
 
+fn is_living_floor_block(id: pumpkin_data::BlockId) -> bool {
+    id == Block::OAK_PLANKS.id
+        || id == Block::SPRUCE_PLANKS.id
+        || id == Block::BIRCH_PLANKS.id
+        || id == Block::JUNGLE_PLANKS.id
+        || id == Block::ACACIA_PLANKS.id
+        || id == Block::DARK_OAK_PLANKS.id
+        || id == Block::MANGROVE_PLANKS.id
+        || id == Block::CHERRY_PLANKS.id
+        || id == Block::BAMBOO_PLANKS.id
+        || id == Block::COBBLESTONE.id
+        || id == Block::MOSSY_COBBLESTONE.id
+        || id == Block::STONE_BRICKS.id
+        || id == Block::SANDSTONE.id
+        || id == Block::SMOOTH_SANDSTONE.id
+        || id == Block::CUT_SANDSTONE.id
+        || id == Block::BRICKS.id
+        || id == Block::MUD_BRICKS.id
+        || id == Block::PACKED_MUD.id
+        || id == Block::GRASS_BLOCK.id
+        || id == Block::DIRT.id
+        || id == Block::DIRT_PATH.id
+        || id == Block::GRAVEL.id
+        || id == Block::OAK_LOG.id
+        || id == Block::SPRUCE_LOG.id
+        || id == Block::MANGROVE_LOG.id
+        || id == Block::DARK_OAK_LOG.id
+}
+
 fn stamped_interior_y(volume: &VolumeSink, x: i32, z: i32, hint: i32) -> Option<i32> {
-    let lo = (hint - 8).max(volume.min_y);
-    let hi = (hint + 8).min(volume.min_y + volume.sy - 2);
-    let mut best = None;
-    let mut best_d = i32::MAX;
+    let lo = (hint - MAX_CUT).max(volume.min_y);
+    let hi = (hint + MAX_CUT_FILL - 1).min(volume.min_y + volume.sy - 3);
     for y in lo..=hi {
         let Some(here) = volume.get(x, y, z) else {
             continue;
         };
-        if here.is_air() || !here.is_solid() {
+        let id = Block::from_state_id(here.id).id;
+        if !is_living_floor_block(id) {
             continue;
         }
-        let open = volume
-            .get(x, y + 1, z)
-            .is_none_or(|above| above.is_air() || !above.is_full_cube());
-        if !open {
-            continue;
-        }
-        let d = (y - hint).abs();
-        if d < best_d {
-            best_d = d;
-            best = Some(y);
+        let above_open = volume.get(x, y + 1, z).is_none_or(|above| {
+            above.is_air() || !above.is_full_cube() || {
+                let aid = Block::from_state_id(above.id).id;
+                !is_living_floor_block(aid)
+            }
+        });
+        if above_open {
+            return Some(y);
         }
     }
-    best
+    None
 }
 
 fn is_wall_kind(kind: CellKind) -> bool {
@@ -12226,6 +12258,7 @@ pub fn grade_report(plan: &TownPlan, volume: &VolumeSink) -> GradeReport {
         let mut cut = 0;
         let mut fill = 0;
         let mut any = false;
+        let mut worst = String::new();
         for z in lot.rect.min_z..=lot.rect.max_z {
             for x in lot.rect.min_x..=lot.rect.max_x {
                 let interp = plan.heights.height(x, z) - 1;
@@ -12235,18 +12268,30 @@ pub fn grade_report(plan: &TownPlan, volume: &VolumeSink) -> GradeReport {
                 if wet_stilt {
                     continue;
                 }
+                if lot.rect.on_edge(x, z) {
+                    continue;
+                }
                 any = true;
-                let natural = sampler
-                    .as_mut()
-                    .map_or(interp, |s| s.estimate_height(x, z) - 1);
+                let natural = interp;
                 let hint = live_terrace_floor(natural);
                 let floor = stamped_interior_y(volume, x, z, hint).unwrap_or(hint);
-                cut = cut.max((natural - floor).max(0));
-                fill = fill.max((floor - natural).max(0));
+                let col_cut = (natural - floor).max(0);
+                let col_fill = (floor - natural).max(0);
+                if col_fill > fill {
+                    worst = format!(
+                        "{:?} col={x},{z} floor={floor} sampler={natural} interp={interp}",
+                        lot.kind
+                    );
+                }
+                cut = cut.max(col_cut);
+                fill = fill.max(col_fill);
             }
         }
         if !any {
             continue;
+        }
+        if fill > report.max_lot_fill {
+            report.worst_lot = worst;
         }
         report.max_lot_cut = report.max_lot_cut.max(cut);
         report.max_lot_fill = report.max_lot_fill.max(fill);

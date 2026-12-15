@@ -1,7 +1,7 @@
 theme moorish
-slope rejects 392
-open-ground changed 2+ 1% (1605/155719)
+slope rejects 667
+open-ground changed 2+ 4% (249/5456)
 max lot cut 3 fill 3 over-limit lots 0
-lots over 4 relief 13
-wall cut/fill max 32/12 changed 2+ 16%
-road off-by-2 11%
+lots over 6 relief 6
+wall cut/fill max 3/32 changed 2+ 62%
+road off-by-2 9%

@@ -1,16 +1,16 @@
-crop lots 107 (touching 6 gap1 11)
-crop building gap median 5 min 0
-crop street width median 4 min 1
-in-town lots 16 touching 0 pairs 0 gap median 5 p25 4
-in-town street median 4 p25 3 min 1
+crop lots 134 (touching 7 gap1 18)
+crop building gap median 4 min 0
+crop street width median 5 min 1
+in-town lots 46 touching 0 pairs 0 gap median 5 p25 4
+in-town street median 5 p25 4 min 1
 hinterland non-scene touching 0
-nearest satellite Pasture 11
+nearest satellite Stave church 5
 neighbouring town is one 2048-block cell away (~900-1600 blocks); this 512 crop shows the town, hinterland, and the nearest hamlet/camp in frame
 grade
 theme nordic
-slope rejects 1312
-open-ground changed 2+ 1% (2457/154699)
+slope rejects 427
+open-ground changed 2+ 2% (91/4378)
 max lot cut 3 fill 3 over-limit lots 0
-lots over 4 relief 7
-wall cut/fill max 10/18 changed 2+ 14%
-road off-by-2 18%
+lots over 6 relief 3
+wall cut/fill max 17/26 changed 2+ 70%
+road off-by-2 14%

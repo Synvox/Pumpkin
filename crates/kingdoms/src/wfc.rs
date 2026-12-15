@@ -2916,11 +2916,12 @@ mod tests {
             let volume = crate::chunk_fill::fill_volume_from_chunks_in(&plan, &world_gen, wide);
             let grade = crate::stamp::grade_report(&plan, &volume);
             eprintln!(
-                "round45 seed {seed}: open {}% cut/fill {}/{} slope_rej {}",
+                "round45 seed {seed}: open {}% cut/fill {}/{} slope_rej {} worst {}",
                 grade.open_ground_changed_pct(),
                 grade.max_lot_cut,
                 grade.max_lot_fill,
-                plan.slope_rejects
+                plan.slope_rejects,
+                grade.worst_lot
             );
             assert!(
                 grade.open_ground_changed_pct() <= 10,
@@ -2929,9 +2930,10 @@ mod tests {
             );
             assert!(
                 grade.max_lot_cut <= 3 && grade.max_lot_fill <= 3,
-                "seed {seed} cell {cell_x},{cell_z} lot cut/fill {}/{}",
+                "seed {seed} cell {cell_x},{cell_z} lot cut/fill {}/{} {}",
                 grade.max_lot_cut,
-                grade.max_lot_fill
+                grade.max_lot_fill,
+                grade.worst_lot
             );
             assert_eq!(
                 grade.lots_over_cut_fill, 0,
