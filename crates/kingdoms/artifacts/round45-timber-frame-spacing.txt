@@ -1,0 +1,16 @@
+crop lots 124 (touching 4 gap1 12)
+crop building gap median 6 min 0
+crop street width median 5 min 1
+in-town lots 49 touching 0 pairs 0 gap median 7 p25 5
+in-town street median 5 p25 4 min 1
+hinterland non-scene touching 0
+nearest satellite Ruined castle 11
+neighbouring town is one 2048-block cell away (~900-1600 blocks); this 512 crop shows the town, hinterland, and the nearest hamlet/camp in frame
+grade
+theme timber-frame
+slope rejects 1006
+open-ground changed 2+ 0% (1345/185878)
+max lot cut 3 fill 3 over-limit lots 0
+lots over 4 relief 9
+wall cut/fill max 4/7 changed 2+ 10%
+road off-by-2 11%

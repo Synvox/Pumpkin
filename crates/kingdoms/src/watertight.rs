@@ -1312,15 +1312,8 @@ fn check_columns(
 }
 
 fn mill_hub_y(plan: &TownPlan, mill: &Lot) -> i32 {
-    plan.heights
-        .mean(
-            mill.rect.min_x,
-            mill.rect.min_z,
-            mill.rect.max_x,
-            mill.rect.max_z,
-        )
-        .max(plan.heights.sea_level + 2)
-        + 18
+    let (cx, cz) = mill.rect.center();
+    crate::stamp::lot_stamp_floor(plan, mill, cx, cz) + 18
 }
 
 fn is_mill_part(plan: &TownPlan, mill: &Lot, x: i32, z: i32) -> bool {
@@ -2694,15 +2687,7 @@ mod tests {
             .find(|lot| lot.kind == BuildingKind::Windmill)
         {
             let (cx, cz) = mill.rect.center();
-            let floor = plan
-                .heights
-                .mean(
-                    mill.rect.min_x,
-                    mill.rect.min_z,
-                    mill.rect.max_x,
-                    mill.rect.max_z,
-                )
-                .max(plan.heights.sea_level + 2);
+            let floor = crate::stamp::lot_stamp_floor(&plan, mill, cx, cz);
             let mut base_r = 0;
             let mut upper_r = 0;
             for z in mill.rect.min_z..=mill.rect.max_z {
@@ -2754,11 +2739,15 @@ mod tests {
             let mut stones = 0;
             for z in mill.rect.min_z..=mill.rect.max_z {
                 for x in mill.rect.min_x..=mill.rect.max_x {
-                    if volume
-                        .get(x, floor + 1, z)
-                        .is_some_and(|s| Block::from_state_id(s.id).id == Block::GRINDSTONE.id)
-                    {
-                        stones += 1;
+                    let y0 = crate::stamp::lot_stamp_floor(&plan, mill, x, z);
+                    for y in y0..=y0 + 2 {
+                        if volume
+                            .get(x, y, z)
+                            .is_some_and(|s| Block::from_state_id(s.id).id == Block::GRINDSTONE.id)
+                        {
+                            stones += 1;
+                            break;
+                        }
                     }
                 }
             }

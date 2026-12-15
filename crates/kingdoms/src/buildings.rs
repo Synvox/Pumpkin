@@ -294,6 +294,12 @@ impl Lot {
         Self::build(id, kind, rect, facing, seed, wfc_archetype_for(kind, seed))
     }
 
+    /// Scene POI on a slope: skip WFC so the envelope can terrace without leaks.
+    #[must_use]
+    pub fn plain_new(id: u16, kind: BuildingKind, rect: Rect, facing: Dir, seed: u64) -> Self {
+        Self::build(id, kind, rect, facing, seed, None)
+    }
+
     /// Builds a lot that always collapses the given WFC archetype.
     #[must_use]
     pub fn wfc_new(

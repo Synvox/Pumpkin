@@ -27,7 +27,8 @@ use crate::rng::TownRng;
 use crate::scenes::{
     Scene, SceneKind, TREE_STRIP_MARGIN, force_lot, force_lot_spaced, paint_festival,
     paint_fish_market, paint_harbour_town, paint_scene_yards, paint_wind_sails, place_scenes,
-    rect_hits_mill_sail, try_lot, try_lot_spaced, water_body_ok,
+    rect_hits_mill_sail, reset_slope_rejects, take_slope_rejects, try_lot, try_lot_spaced,
+    water_body_ok,
 };
 use crate::town::{
     CELL_SIZE, TownPos, border_crossing, border_goal, town_containing, town_in_cell,
@@ -37,9 +38,13 @@ use crate::town::{
 /// with a yard between settlements instead of wall-to-wall packing.
 const HINTERLAND_PAD: i32 = 160;
 
+/// Smallest civic pad that can hold cottages with [`Occupancy::LOT_CLEARANCE`].
+const MIN_TOWN_WIDTH: i32 = 72;
+const MIN_TOWN_DEPTH: i32 = 64;
+
 /// Disk snapshot format. Bump when plan or scene layout changes so files
 /// written by older code are not reused.
-pub const PLAN_CACHE_VERSION: u32 = 44;
+pub const PLAN_CACHE_VERSION: u32 = 45;
 
 #[derive(Serialize, Deserialize)]
 struct PlanCacheFile {
@@ -457,6 +462,8 @@ pub struct TownPlan {
     pub capital: bool,
     /// Capital or a coastal megacity: two-ring curtain, pomerium, fosse.
     pub walled_city: bool,
+    /// House lots dropped because rotate/split could not get under 4-block relief.
+    pub slope_rejects: u32,
 }
 
 impl TownPlan {
@@ -665,6 +672,7 @@ fn build_plan_inner(
     grid: HeightGrid,
     palette: PaletteKind,
 ) -> TownPlan {
+    reset_slope_rejects();
     let mut rng = TownRng::salted(seed, origin.cell_x as u64, origin.cell_z as u64);
     let capital = origin.cell_x == 0 && origin.cell_z == 0;
     let castle_rect = site_castle(&grid, origin.x, origin.z, &mut rng, CASTLE_SIZE);
@@ -684,6 +692,16 @@ fn build_plan_inner(
         grow_marsh_town(&grid, inner_town, castle_rect, gate)
     } else {
         inner_town
+    };
+    let town_rect = if palette.is_stilt() {
+        town_rect
+    } else {
+        ensure_town_footprint(&grid, town_rect, castle_rect, gate)
+    };
+    let inner_town = if palette.is_stilt() || town_usable(inner_town) {
+        inner_town
+    } else {
+        town_rect
     };
     let core = union(castle_rect.inflate(6), town_rect.inflate(18));
     let hinter = union(castle_rect, town_rect).inflate(HINTERLAND_PAD);
@@ -985,6 +1003,10 @@ fn build_plan_inner(
     smooth_road_stairs(&mut occ, &grid);
     break_steep_road_steps(&mut occ, &grid);
     paint_boardwalks(&mut occ, &grid, &lots, town_rect, palette);
+    if !palette.is_stilt() {
+        widen_town_streets(&mut occ, &grid, town_rect, false);
+    }
+    prune_dangling_roads(&mut occ, &gates, &scenes, &mut roads);
     crate::scenes::paint_tree_keepout(&mut occ, &grid, &lots, market, town_rect);
     // Courtyard scenes and tree keepout run after `paint_castle`, so re-site
     // the plinth on leftover inner-bailey court, never on a keep spire.
@@ -1023,6 +1045,7 @@ fn build_plan_inner(
         heights: grid,
         capital,
         walled_city,
+        slope_rejects: take_slope_rejects(),
     }
 }
 
@@ -1062,6 +1085,51 @@ fn downhill_town_dir(grid: &HeightGrid, castle: Rect) -> Dir {
         .map_or(Dir::South, |(d, _)| *d)
 }
 
+fn town_usable(rect: Rect) -> bool {
+    rect.width() >= MIN_TOWN_WIDTH && rect.depth() >= MIN_TOWN_DEPTH
+}
+
+/// Castle on the hill, town on the downhill slope — never a clipped sliver.
+fn ensure_town_footprint(grid: &HeightGrid, rect: Rect, castle: Rect, dir: Dir) -> Rect {
+    let rect = clip_to_grid(grid, rect);
+    if town_usable(rect) {
+        return rect;
+    }
+    let w = rect.width().max(MIN_TOWN_WIDTH);
+    let d = rect.depth().max(MIN_TOWN_DEPTH);
+    let grown = clip_to_grid(
+        grid,
+        match dir {
+            Dir::South => Rect::new(
+                rect.min_x,
+                rect.min_z,
+                rect.min_x + w - 1,
+                rect.min_z + d - 1,
+            ),
+            Dir::North => Rect::new(
+                rect.min_x,
+                rect.max_z - d + 1,
+                rect.min_x + w - 1,
+                rect.max_z,
+            ),
+            Dir::East => Rect::new(
+                rect.min_x,
+                rect.min_z,
+                rect.min_x + w - 1,
+                rect.min_z + d - 1,
+            ),
+            Dir::West => Rect::new(
+                rect.max_x - w + 1,
+                rect.min_z,
+                rect.max_x,
+                rect.min_z + d - 1,
+            ),
+        },
+    );
+    let clipped = clip_off_castle(grown, castle.inflate(4), dir);
+    if town_usable(clipped) { clipped } else { grown }
+}
+
 fn driest_town(grid: &HeightGrid, castle: Rect, dir: Dir, w: i32, d: i32) -> Rect {
     let mut best = town_beside(castle, dir, w, d);
     let mut best_score = i32::MIN;
@@ -1076,7 +1144,12 @@ fn driest_town(grid: &HeightGrid, castle: Rect, dir: Dir, w: i32, d: i32) -> Rec
                     }
                     let mean = grid.mean(rect.min_x, rect.min_z, rect.max_x, rect.max_z);
                     let prefer_downhill = i32::from(search_dir == dir) * 8;
-                    let score = dry * 12 + (mean - grid.sea_level).clamp(0, 30) + prefer_downhill
+                    let hillside =
+                        grid.hillside_score(rect.min_x, rect.min_z, rect.max_x, rect.max_z);
+                    let score = dry * 12
+                        + (mean - grid.sea_level).clamp(0, 30)
+                        + prefer_downhill
+                        + hillside / 8
                         - pull
                         - (w - tw) / 3;
                     if score > best_score {
@@ -1087,7 +1160,8 @@ fn driest_town(grid: &HeightGrid, castle: Rect, dir: Dir, w: i32, d: i32) -> Rec
             }
         }
     }
-    shrink_to_dry(grid, best)
+    let shrunk = shrink_to_dry(grid, best);
+    if town_usable(shrunk) { shrunk } else { best }
 }
 
 /// Expand the civic town downhill and sideways into a walled lower city.
@@ -1135,10 +1209,15 @@ fn grow_lower_city(grid: &HeightGrid, town: Rect, castle: Rect, dir: Dir) -> Rec
         grown
     };
     let shrunk = shrink_to_dry(grid, grown);
-    if shrunk.width() > town.width() + 16 && shrunk.depth() > town.depth() + 12 {
+    if town_usable(shrunk)
+        && shrunk.width() > town.width() + 16
+        && shrunk.depth() > town.depth() + 12
+    {
         shrunk
-    } else {
+    } else if town_usable(grown) {
         grown
+    } else {
+        town
     }
 }
 
@@ -1179,7 +1258,7 @@ fn clip_off_castle(town: Rect, castle: Rect, dir: Dir) -> Rect {
     if !town.intersects(castle) {
         return town;
     }
-    match dir {
+    let clipped = match dir {
         Dir::South => Rect::new(
             town.min_x,
             castle.max_z.max(town.min_z),
@@ -1204,7 +1283,10 @@ fn clip_off_castle(town: Rect, castle: Rect, dir: Dir) -> Rect {
             castle.min_x.min(town.max_x),
             town.max_z,
         ),
-    }
+    };
+    // A 4-block-wide remainder cannot hold houses. Keep the civic pad and let
+    // occupancy skip castle cells instead.
+    if town_usable(clipped) { clipped } else { town }
 }
 
 fn shrink_to_dry(grid: &HeightGrid, rect: Rect) -> Rect {
@@ -1780,7 +1862,7 @@ fn flattest_dry(grid: &HeightGrid, within: Rect, w: i32, d: i32) -> Rect {
         within.min_x + w - 1,
         within.min_z + d - 1,
     );
-    let mut best_range = i32::MAX;
+    let mut best_score = i32::MIN;
     let mut z = within.min_z;
     while z + d <= within.max_z {
         let mut x = within.min_x;
@@ -1791,8 +1873,16 @@ fn flattest_dry(grid: &HeightGrid, within: Rect, w: i32, d: i32) -> Rect {
                 continue;
             }
             let r = hi - lo;
-            if r < best_range || (r == best_range && (x, z) < (best.min_x, best.min_z)) {
-                best_range = r;
+            // Modest slope (2–8) beats a bowling green; cliffs still lose.
+            let slope = match r {
+                0 => 2,
+                1..=8 => 12 + r,
+                9..=14 => 20 - r,
+                _ => 4 - r,
+            };
+            let score = slope * 8 - (x + z) / 64;
+            if score > best_score || (score == best_score && (x, z) < (best.min_x, best.min_z)) {
+                best_score = score;
                 best = Rect::new(x, z, x + w - 1, z + d - 1);
             }
             x += 8;
@@ -3624,7 +3714,6 @@ fn place_lots_in(
     cap: usize,
 ) {
     let kinds = lot_kinds(palette);
-    let mut id = lots.iter().map(|lot| lot.id).max().unwrap_or(0) + 1;
     let (z_step, x_step) = if palette.is_stilt() { (6, 5) } else { (8, 7) };
     for z in (town.min_z + 5..town.max_z - 5).step_by(z_step) {
         for x in (town.min_x + 5..town.max_x - 5).step_by(x_step) {
@@ -3643,21 +3732,11 @@ fn place_lots_in(
                 std::mem::swap(&mut w, &mut d);
             }
             let rect = Rect::new(jx, jz, jx + w - 1, jz + d - 1);
-            if !occ.is_free(rect) || !town.contains(rect.max_x, rect.max_z) {
+            if !town.contains(rect.max_x, rect.max_z) {
                 continue;
             }
-            if !occ.building_clearance(rect, Occupancy::LOT_CLEARANCE)
-                || lots
-                    .iter()
-                    .any(|lot| rect_chebyshev_gap(lot.rect, rect) < Occupancy::LOT_CLEARANCE)
+            if palette.is_stilt() && !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect)
             {
-                continue;
-            }
-            if palette.is_stilt() {
-                if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
-                    continue;
-                }
-            } else if !grid.rect_is_dry(rect) {
                 continue;
             }
             if rect_hits_keep_court(occ, rect) {
@@ -3668,12 +3747,29 @@ fn place_lots_in(
             }
             let facing = facing_toward_road(occ, rect)
                 .unwrap_or(*rng.choose(&Dir::ALL).unwrap_or(&Dir::South));
-            let lot = Lot::new(id, kind, rect, facing, seed ^ (u64::from(id) << 8));
-            occ.fill_building(rect, id, false);
-            paint_eaves(occ, rect);
-            lots.push(lot);
-            id += 1;
-            if lots.len() >= cap {
+            if try_lot_spaced(occ, grid, lots, seed, kind, rect, facing).is_some() {
+                if lots.len() >= cap {
+                    return;
+                }
+                continue;
+            }
+            if palette.is_stilt() {
+                continue;
+            }
+            let (cw, cd) = BuildingKind::Cottage.size();
+            let cottage = Rect::new(jx, jz, jx + cw - 1, jz + cd - 1);
+            if try_lot_spaced(
+                occ,
+                grid,
+                lots,
+                seed,
+                BuildingKind::Cottage,
+                cottage,
+                facing,
+            )
+            .is_some()
+                && lots.len() >= cap
+            {
                 return;
             }
         }
@@ -3763,7 +3859,7 @@ fn paint_street_infill(
                     continue;
                 }
                 let (lo, hi) = grid.range(rect.min_x, rect.min_z, rect.max_x, rect.max_z);
-                if hi.saturating_sub(lo) > 6 {
+                if hi.saturating_sub(lo) > crate::height::MAX_LOT_RELIEF {
                     continue;
                 }
                 if try_lot_spaced(occ, grid, lots, seed, kind, rect, dir.opposite()).is_some() {
@@ -4047,7 +4143,6 @@ fn paint_boardwalks(
     if !palette.is_stilt() {
         return;
     }
-    let _ = grid;
     let mut marsh_lots: Vec<&Lot> = lots
         .iter()
         .filter(|lot| town.inflate(12).intersects(lot.rect))
@@ -4059,12 +4154,12 @@ fn paint_boardwalks(
     for lot in marsh_lots {
         connect_lot_boardwalk(occ, lot);
     }
-    widen_stilt_streets(occ, town);
+    widen_town_streets(occ, grid, town, true);
     prune_dangling_boardwalks(occ, lots, town);
 }
 
 /// Grow in-town road and boardwalk runs to at least four cells across.
-fn widen_stilt_streets(occ: &mut Occupancy, town: Rect) {
+fn widen_town_streets(occ: &mut Occupancy, grid: &HeightGrid, town: Rect, stilt: bool) {
     let mut cells = Vec::new();
     for z in town.min_z..=town.max_z {
         for x in town.min_x..=town.max_x {
@@ -4089,8 +4184,28 @@ fn widen_stilt_streets(occ: &mut Occupancy, town: Rect) {
                     t += 1;
                     continue;
                 }
-                if boardwalk_plankable(occ.kind(nx, nz)) {
+                if occ.kind(nx, nz).is_castle()
+                    || occ.kind(nx, nz).is_wall_ribbon()
+                    || occ.kind(nx, nz) == CellKind::Building
+                {
+                    break;
+                }
+                if (grid.height(nx, nz) - grid.height(x, z)).abs() > 2 {
+                    break;
+                }
+                if stilt && boardwalk_plankable(occ.kind(nx, nz)) {
                     occ.set(nx, nz, CellKind::Boardwalk, true);
+                } else if matches!(
+                    occ.kind(nx, nz),
+                    CellKind::Empty
+                        | CellKind::Green
+                        | CellKind::Plaza
+                        | CellKind::Farm
+                        | CellKind::FarmEdge
+                        | CellKind::Hedge
+                        | CellKind::Eave
+                ) {
+                    occ.set(nx, nz, CellKind::Road, true);
                 }
                 break;
             }
@@ -4814,7 +4929,7 @@ fn paint_extramural(
             continue;
         }
         let (lo, hi) = grid.range(rect.min_x, rect.min_z, rect.max_x, rect.max_z);
-        if hi - lo > 10 {
+        if hi - lo > crate::height::MAX_LOT_RELIEF {
             continue;
         }
         if try_lot(occ, grid, lots, seed, BuildingKind::Cottage, rect, facing).is_some()
@@ -5264,7 +5379,7 @@ mod tests {
 
     #[test]
     fn stale_plan_cache_version_is_ignored() {
-        assert_eq!(PLAN_CACHE_VERSION, 44);
+        assert_eq!(PLAN_CACHE_VERSION, 45);
         let dir = std::env::temp_dir().join(format!(
             "kingdoms-plans-test-{}-{}",
             std::process::id(),
@@ -5444,10 +5559,174 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hilly_seeds_follow_grade_and_spacing() {
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::world_seed::Seed;
+        use pumpkin_world::generation::get_world_gen;
+        use std::sync::Arc;
+
+        for (seed, cell_x, cell_z) in crate::render::hilly_theme_cases() {
+            let boxed = get_world_gen(
+                Seed(seed),
+                Dimension::OVERWORLD,
+                false,
+                Vec::new(),
+                String::new(),
+            );
+            let world_gen = Arc::from(boxed);
+            crate::height::register_world_gen(Arc::clone(&world_gen));
+            let plan = plan_for(seed, cell_x, cell_z, &world_gen);
+            let (w, d) = plan.castle_footprint();
+            assert!(w >= 128 && d >= 128, "seed {seed} castle {w}x{d}");
+            let mut max_cut = 0i32;
+            let mut max_fill = 0i32;
+            let mut over = 0usize;
+            for lot in &plan.lots {
+                if matches!(
+                    lot.kind,
+                    BuildingKind::Stall
+                        | BuildingKind::StiltHouse
+                        | BuildingKind::FishMarket
+                        | BuildingKind::Watermill
+                ) {
+                    continue;
+                }
+                let mut cut = 0;
+                let mut fill = 0;
+                for z in lot.rect.min_z..=lot.rect.max_z {
+                    for x in lot.rect.min_x..=lot.rect.max_x {
+                        let ground = plan.heights.height(x, z) - 1;
+                        let floor = crate::stamp::lot_stamp_floor(&plan, lot, x, z);
+                        cut = cut.max((ground - floor).max(0));
+                        fill = fill.max((floor - ground).max(0));
+                    }
+                }
+                max_cut = max_cut.max(cut);
+                max_fill = max_fill.max(fill);
+                if cut > 3 || fill > 3 {
+                    over += 1;
+                }
+            }
+            assert!(
+                max_cut <= 3 && max_fill <= 3,
+                "seed {seed} cell {cell_x},{cell_z} lot cut/fill {max_cut}/{max_fill}"
+            );
+            assert_eq!(over, 0, "seed {seed} lots over cut/fill");
+            let in_town: Vec<&Lot> = plan
+                .lots
+                .iter()
+                .filter(|lot| plan.town.contains_rect(lot.rect))
+                .collect();
+            let mut gaps = Vec::new();
+            let mut pairs = 0usize;
+            for i in 0..in_town.len() {
+                let mut best = i32::MAX;
+                for j in 0..in_town.len() {
+                    if i == j {
+                        continue;
+                    }
+                    let gap = rect_chebyshev_gap(in_town[i].rect, in_town[j].rect);
+                    if i < j && gap <= 0 {
+                        pairs += 1;
+                    }
+                    best = best.min(gap);
+                }
+                if best < i32::MAX {
+                    gaps.push(best);
+                }
+            }
+            gaps.sort_unstable();
+            let median = if gaps.is_empty() {
+                0
+            } else {
+                gaps[gaps.len() / 2]
+            };
+            let min_gap = gaps.first().copied().unwrap_or(0);
+            let mut satellite = i32::MAX;
+            for scene in &plan.scenes {
+                if matches!(
+                    scene.kind,
+                    crate::scenes::SceneKind::Plaza | crate::scenes::SceneKind::MarketQuarter
+                ) {
+                    continue;
+                }
+                let d = rect_chebyshev_gap(plan.town, scene.rect);
+                if d > 0 {
+                    satellite = satellite.min(d);
+                }
+            }
+            assert!(
+                in_town.len() >= 8,
+                "seed {seed} only {} in-town lots",
+                in_town.len()
+            );
+            assert_eq!(
+                pairs,
+                0,
+                "seed {seed} in-town touching pairs {pairs} lots {}",
+                in_town.len()
+            );
+            assert!(
+                in_town.len() <= 1 || median >= Occupancy::LOT_CLEARANCE,
+                "seed {seed} in-town gap median {median} lots {}",
+                in_town.len()
+            );
+            let mut streets = Vec::new();
+            for z in plan.town.min_z..=plan.town.max_z {
+                for x in plan.town.min_x..=plan.town.max_x {
+                    if !plan.occ.kind(x, z).is_road_surface() {
+                        continue;
+                    }
+                    let mut horiz = 1;
+                    let mut t = 1;
+                    while plan.occ.kind(x + t, z).is_road_surface() && t < 48 {
+                        horiz += 1;
+                        t += 1;
+                    }
+                    t = 1;
+                    while plan.occ.kind(x - t, z).is_road_surface() && t < 48 {
+                        horiz += 1;
+                        t += 1;
+                    }
+                    let mut vert = 1;
+                    t = 1;
+                    while plan.occ.kind(x, z + t).is_road_surface() && t < 48 {
+                        vert += 1;
+                        t += 1;
+                    }
+                    t = 1;
+                    while plan.occ.kind(x, z - t).is_road_surface() && t < 48 {
+                        vert += 1;
+                        t += 1;
+                    }
+                    streets.push(horiz.min(vert));
+                }
+            }
+            streets.sort_unstable();
+            let median_street = if streets.is_empty() {
+                0
+            } else {
+                streets[streets.len() / 2]
+            };
+            assert!(
+                (4..=5).contains(&median) || median >= Occupancy::LOT_CLEARANCE,
+                "seed {seed} gap median {median} min {min_gap} slope_rej {} sat {} relief {}",
+                plan.slope_rejects,
+                if satellite == i32::MAX { 0 } else { satellite },
+                plan.heights.rect_relief(plan.town),
+            );
+            assert!(
+                median_street >= 4,
+                "seed {seed} street median {median_street}"
+            );
+        }
+    }
+
     /// Occupancy fingerprint of `build_plan(20_261_025, cell 0, Oak slope)`.
     /// When plan output changes, bump [`PLAN_CACHE_VERSION`] (and this pair).
-    const PLAN_LAYOUT_VERSION: u32 = 44;
-    const PLAN_LAYOUT_HASH: u64 = 0x7fb5_f4a7_f2db_9cb0;
+    const PLAN_LAYOUT_VERSION: u32 = 45;
+    const PLAN_LAYOUT_HASH: u64 = 0xeddd_64aa_7126_5f79;
 
     #[test]
     fn plan_cache_version_tracks_layout() {

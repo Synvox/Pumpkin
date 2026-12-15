@@ -11,7 +11,7 @@ use crate::geom::{
     Dir, Rect, bresenham, dist2, dist2_to_segment, near_poly_edge, point_in_poly,
     rect_chebyshev_gap,
 };
-use crate::height::HeightGrid;
+use crate::height::{HeightGrid, MAX_LOT_RELIEF};
 use crate::palette::PaletteKind;
 use crate::rng::TownRng;
 use crate::town::TownPos;
@@ -467,7 +467,11 @@ pub(crate) fn evict_mill_disc_lots(occ: &mut Occupancy, lots: &mut Vec<Lot>, sce
     }
     let hits: Vec<Rect> = lots
         .iter()
-        .filter(|lot| lot.kind != BuildingKind::Windmill && rect_hits_mill_sail(&mills, lot.rect))
+        .filter(|lot| {
+            lot.kind != BuildingKind::Windmill
+                && lot.kind != BuildingKind::Watchtower
+                && rect_hits_mill_sail(&mills, lot.rect)
+        })
         .map(|lot| lot.rect)
         .collect();
     for rect in hits {
@@ -1313,8 +1317,8 @@ fn place_coaching_inn_scene(
         yard.min_x + 1 + bw,
         yard.max_z - 2,
     );
-    if !grid.rect_is_buildable(tavern)
-        || !grid.rect_is_buildable(barn)
+    if !grid.rect_is_poi_buildable(tavern)
+        || !grid.rect_is_poi_buildable(barn)
         || barn.min_z <= tavern.max_z + 5
     {
         return;
@@ -1431,7 +1435,7 @@ fn place_pilgrim_chapel(
         yard.min_x + 1 + w,
         yard.min_z + 1 + d,
     );
-    if !grid.rect_is_buildable(nave) {
+    if !grid.rect_is_poi_buildable(nave) {
         return;
     }
     occ.fill(yard, CellKind::Green, true);
@@ -1541,7 +1545,7 @@ fn place_charcoal_camp(
         yard.max_x - 1,
         yard.max_z - 1,
     );
-    if !grid.rect_is_buildable(hut) {
+    if !grid.rect_is_poi_buildable(hut) {
         return;
     }
     occ.fill(yard, CellKind::Green, true);
@@ -1558,7 +1562,7 @@ fn place_charcoal_camp(
     {
         return;
     }
-    if grid.rect_is_buildable(hut2) && !hut.intersects(hut2) {
+    if grid.rect_is_poi_buildable(hut2) && !hut.intersects(hut2) {
         let _ = force_lot(
             occ,
             grid,
@@ -1586,48 +1590,29 @@ fn place_walled_market(
     rng: &mut TownRng,
     scenes: &mut Vec<Scene>,
 ) {
-    let Some(yard) = find_inland_site(
-        occ,
-        grid,
-        search,
-        town,
-        keep_out.inflate(8),
-        38,
-        32,
-        true,
-        rng,
-    )
-    .or_else(|| {
-        find_inland_site(
-            occ,
-            grid,
-            search,
-            town,
-            keep_out.inflate(8),
-            34,
-            28,
-            true,
-            rng,
-        )
-    })
-    .or_else(|| {
-        find_inland_site(
-            occ,
-            grid,
-            search,
-            town,
-            keep_out.inflate(8),
-            32,
-            26,
-            true,
-            rng,
-        )
-    }) else {
+    let mut blocked = keep_out.inflate(8);
+    let mut yard = None;
+    for &(w, d) in &[(38, 32), (34, 28), (32, 26)] {
+        for _ in 0..8 {
+            let Some(candidate) =
+                find_inland_site(occ, grid, search, town, blocked, w, d, true, rng)
+            else {
+                break;
+            };
+            if landmark_blocked(scenes, candidate) {
+                blocked = union_scene_rect(blocked, candidate.inflate(4));
+                continue;
+            }
+            yard = Some(candidate);
+            break;
+        }
+        if yard.is_some() {
+            break;
+        }
+    }
+    let Some(yard) = yard else {
         return;
     };
-    if landmark_blocked(scenes, yard) {
-        return;
-    }
     let (hw, hd) = BuildingKind::TownHall.size();
     let (sw, sd) = BuildingKind::Stall.size();
     if yard.width() < hw + 8 || yard.depth() < hd + 10 {
@@ -1643,7 +1628,7 @@ fn place_walled_market(
     if !inner.contains(hall.min_x, hall.min_z) || !inner.contains(hall.max_x, hall.max_z) {
         return;
     }
-    if !grid.rect_is_buildable(hall) {
+    if !grid.rect_is_poi_buildable(hall) {
         return;
     }
     occ.fill(yard, CellKind::Green, true);
@@ -2369,6 +2354,7 @@ fn place_toll_bridge(
         return;
     };
     evict_lots_from(occ, lots, yard);
+    evict_mills_hitting_rect(occ, lots, yard);
     for z in yard.min_z..=yard.max_z {
         for x in yard.min_x..=yard.max_x {
             if riverside_reclaim(occ.kind(x, z)) {
@@ -2438,20 +2424,18 @@ fn place_toll_bridge(
         if !yard.contains(booth.min_x, booth.min_z) || !yard.contains(booth.max_x, booth.max_z) {
             continue;
         }
-        if !grid.rect_is_buildable(booth) {
+        if !grid.rect_is_poi_buildable(booth) {
             continue;
         }
-        if force_lot(
-            occ,
-            grid,
-            lots,
-            seed,
-            BuildingKind::Cottage,
-            booth,
-            if along_x { Dir::East } else { Dir::South },
-        )
-        .is_some()
-        {
+        let (bx, bz) = booth.center();
+        let face = if (gx0 - bx).abs() >= (gz0 - bz).abs() {
+            if gx0 >= bx { Dir::East } else { Dir::West }
+        } else if gz0 >= bz {
+            Dir::South
+        } else {
+            Dir::North
+        };
+        if force_lot_poi(occ, grid, lots, seed, BuildingKind::Cottage, booth, face).is_some() {
             break;
         }
     }
@@ -2643,7 +2627,7 @@ fn toll_gate_pad(
         while x + w - 1 <= yard.max_x {
             let pad = Rect::new(x, z, x + w - 1, z + d - 1);
             x += 3;
-            if !grid.rect_is_buildable(pad) {
+            if !grid.rect_is_poi_buildable(pad) {
                 continue;
             }
             let mut near_water = false;
@@ -3894,7 +3878,8 @@ fn quay_claimable_at(occ: &Occupancy, scenes: &[Scene], x: i32, z: i32) -> bool 
 fn claim_quay_cell(occ: &mut Occupancy, lots: &mut Vec<Lot>, x: i32, z: i32) {
     if lots.iter().any(|lot| {
         lot.rect.contains(x, z)
-            && matches!(lot.kind, BuildingKind::Watchtower | BuildingKind::Watermill)
+            && (matches!(lot.kind, BuildingKind::Watchtower | BuildingKind::Watermill)
+                || lot_is_crossing_gatehouse(occ, lot))
     }) {
         return;
     }
@@ -4966,7 +4951,7 @@ fn paint_harbour_fishing_huts(
                         x + dir.dx() * 4 - hw / 2 + hw - 1,
                         z + dir.dz() * 4 - hd / 2 + hd - 1,
                     );
-                    if !grid.rect_is_buildable(rect) {
+                    if !grid.rect_is_poi_buildable(rect) {
                         continue;
                     }
                     evict_lots_from(occ, lots, rect);
@@ -6044,7 +6029,7 @@ fn place_hunting_lodge(
     );
     if stables.max_z < yard.max_z
         && stables.min_z > lodge.max_z + 1
-        && grid.rect_is_buildable(stables)
+        && grid.rect_is_poi_buildable(stables)
     {
         let _ = force_lot(
             occ,
@@ -11183,10 +11168,25 @@ fn paint_cathedral_city_lots(
     }
 }
 
+fn lot_is_crossing_gatehouse(occ: &Occupancy, lot: &Lot) -> bool {
+    if !matches!(lot.kind, BuildingKind::Watchtower | BuildingKind::Cottage) {
+        return false;
+    }
+    for z in lot.rect.min_z - 2..=lot.rect.max_z + 2 {
+        for x in lot.rect.min_x - 2..=lot.rect.max_x + 2 {
+            if matches!(occ.kind(x, z), CellKind::Bridge | CellKind::PalisadeGate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn evict_lots_from(occ: &mut Occupancy, lots: &mut Vec<Lot>, rect: Rect) {
     let ids: Vec<u16> = lots
         .iter()
         .filter(|lot| lot.rect.intersects(rect))
+        .filter(|lot| !lot_is_crossing_gatehouse(occ, lot))
         .map(|lot| lot.id)
         .collect();
     if ids.is_empty() {
@@ -12567,7 +12567,169 @@ fn paint_forge_yards(occ: &mut Occupancy, lots: &[Lot]) {
     }
 }
 
+thread_local! {
+    static SLOPE_REJECTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn reset_slope_rejects() {
+    SLOPE_REJECTS.with(|cell| cell.set(0));
+}
+
+pub(crate) fn take_slope_rejects() -> u32 {
+    SLOPE_REJECTS.with(std::cell::Cell::take)
+}
+
+fn note_slope_reject() {
+    SLOPE_REJECTS.with(|cell| cell.set(cell.get() + 1));
+}
+
+fn lot_allows_steep(kind: BuildingKind) -> bool {
+    matches!(
+        kind,
+        BuildingKind::StiltHouse
+            | BuildingKind::FishMarket
+            | BuildingKind::Watermill
+            | BuildingKind::Cathedral
+            | BuildingKind::Monastery
+            | BuildingKind::Watchtower
+            | BuildingKind::TownHall
+            | BuildingKind::Chapel
+            | BuildingKind::Barn
+    )
+}
+
+fn rotated_lot_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.min_x,
+        rect.min_z,
+        rect.min_x + rect.depth() - 1,
+        rect.min_z + rect.width() - 1,
+    )
+}
+
+fn leftover_lot_rect(original: Rect, fitted: Rect) -> Option<Rect> {
+    if fitted.min_x == original.min_x
+        && fitted.min_z == original.min_z
+        && fitted.max_z == original.max_z
+        && fitted.max_x < original.max_x
+    {
+        let start = fitted.max_x + 1 + Occupancy::LOT_CLEARANCE;
+        if start <= original.max_x {
+            return Some(Rect::new(
+                start,
+                original.min_z,
+                original.max_x,
+                original.max_z,
+            ));
+        }
+    }
+    if fitted.min_x == original.min_x
+        && fitted.min_z == original.min_z
+        && fitted.max_x == original.max_x
+        && fitted.max_z < original.max_z
+    {
+        let start = fitted.max_z + 1 + Occupancy::LOT_CLEARANCE;
+        if start <= original.max_z {
+            return Some(Rect::new(
+                original.min_x,
+                start,
+                original.max_x,
+                original.max_z,
+            ));
+        }
+    }
+    None
+}
+
+fn lot_fits_kind(kind: BuildingKind, rect: Rect) -> bool {
+    let (w, d) = kind.size();
+    (rect.width() >= w && rect.depth() >= d) || (rect.width() >= d && rect.depth() >= w)
+}
+
+/// Rotate or shrink a house lot whose relief is over [`MAX_LOT_RELIEF`].
+fn fit_rect_to_slope(occ: &Occupancy, grid: &HeightGrid, rect: Rect) -> Option<Rect> {
+    if grid.rect_relief(rect) <= MAX_LOT_RELIEF {
+        return Some(rect);
+    }
+    let rotated = rotated_lot_rect(rect);
+    if occ.bounds.contains(rotated.min_x, rotated.min_z)
+        && occ.bounds.contains(rotated.max_x, rotated.max_z)
+        && grid.rect_relief(rotated) <= MAX_LOT_RELIEF
+    {
+        return Some(rotated);
+    }
+    let w = rect.width();
+    let d = rect.depth();
+    if w >= d && w >= 8 {
+        let half = Rect::new(rect.min_x, rect.min_z, rect.min_x + w / 2 - 1, rect.max_z);
+        if grid.rect_relief(half) <= MAX_LOT_RELIEF {
+            return Some(half);
+        }
+        let other = Rect::new(rect.max_x - w / 2 + 1, rect.min_z, rect.max_x, rect.max_z);
+        if grid.rect_relief(other) <= MAX_LOT_RELIEF {
+            return Some(other);
+        }
+    }
+    if d >= 8 {
+        let half = Rect::new(rect.min_x, rect.min_z, rect.max_x, rect.min_z + d / 2 - 1);
+        if grid.rect_relief(half) <= MAX_LOT_RELIEF {
+            return Some(half);
+        }
+        let other = Rect::new(rect.min_x, rect.max_z - d / 2 + 1, rect.max_x, rect.max_z);
+        if grid.rect_relief(other) <= MAX_LOT_RELIEF {
+            return Some(other);
+        }
+    }
+    if w >= 8 {
+        let bay = Rect::new(rect.min_x, rect.min_z, rect.min_x + 3, rect.max_z);
+        if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
+            return Some(bay);
+        }
+    }
+    if d >= 8 {
+        let bay = Rect::new(rect.min_x, rect.min_z, rect.max_x, rect.min_z + 3);
+        if grid.rect_relief(bay) <= MAX_LOT_RELIEF {
+            return Some(bay);
+        }
+    }
+    note_slope_reject();
+    None
+}
+
 pub(crate) fn try_lot(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    lots: &mut Vec<Lot>,
+    seed: u64,
+    kind: BuildingKind,
+    rect: Rect,
+    facing: Dir,
+) -> Option<u16> {
+    let original = rect;
+    let rect = if lot_allows_steep(kind) {
+        rect
+    } else {
+        fit_rect_to_slope(occ, grid, rect)?
+    };
+    if !lot_allows_steep(kind) && !lot_fits_kind(kind, rect) {
+        note_slope_reject();
+        return None;
+    }
+    let id = try_lot_at(occ, grid, lots, seed, kind, rect, facing)?;
+    if rect != original
+        && !lot_allows_steep(kind)
+        && let Some(other) = leftover_lot_rect(original, rect)
+        && lot_fits_kind(kind, other)
+        && grid.rect_relief(other) <= MAX_LOT_RELIEF
+        && occ.building_clearance(other, Occupancy::LOT_CLEARANCE)
+        && footprints_clear(lots, other, Occupancy::LOT_CLEARANCE)
+    {
+        let _ = try_lot_at(occ, grid, lots, seed, kind, other, facing);
+    }
+    Some(id)
+}
+
+fn try_lot_at(
     occ: &mut Occupancy,
     grid: &HeightGrid,
     lots: &mut Vec<Lot>,
@@ -12586,6 +12748,10 @@ pub(crate) fn try_lot(
         }
     } else if matches!(kind, BuildingKind::StiltHouse | BuildingKind::FishMarket) {
         if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
+            return None;
+        }
+    } else if lot_allows_steep(kind) {
+        if !grid.rect_is_poi_buildable(rect) {
             return None;
         }
     } else if !grid.rect_is_buildable(rect) {
@@ -12607,6 +12773,8 @@ pub(crate) fn try_lot(
                         | CellKind::TownWall
                         | CellKind::TownTower
                         | CellKind::TownGate
+                        | CellKind::Well
+                        | CellKind::Fountain
                         | CellKind::Tent
                         | CellKind::WarTent
                         | CellKind::WindSail
@@ -12693,8 +12861,13 @@ pub(crate) fn try_lot_spaced(
     rect: Rect,
     facing: Dir,
 ) -> Option<u16> {
-    if !occ.building_clearance(rect, Occupancy::LOT_CLEARANCE)
-        || !footprints_clear(lots, rect, Occupancy::LOT_CLEARANCE)
+    let fitted = if lot_allows_steep(kind) {
+        rect
+    } else {
+        fit_rect_to_slope(occ, grid, rect)?
+    };
+    if !occ.building_clearance(fitted, Occupancy::LOT_CLEARANCE)
+        || !footprints_clear(lots, fitted, Occupancy::LOT_CLEARANCE)
     {
         return None;
     }
@@ -12710,6 +12883,49 @@ pub(crate) fn force_lot(
     rect: Rect,
     facing: Dir,
 ) -> Option<u16> {
+    let original = rect;
+    let rect = if lot_allows_steep(kind) {
+        rect
+    } else {
+        fit_rect_to_slope(occ, grid, rect)?
+    };
+    let id = force_lot_at(occ, grid, lots, seed, kind, rect, facing, false)?;
+    if rect != original
+        && !lot_allows_steep(kind)
+        && let Some(other) = leftover_lot_rect(original, rect)
+        && lot_fits_kind(kind, other)
+        && grid.rect_relief(other) <= MAX_LOT_RELIEF
+        && occ.building_clearance(other, Occupancy::LOT_CLEARANCE)
+        && footprints_clear(lots, other, Occupancy::LOT_CLEARANCE)
+    {
+        let _ = force_lot_at(occ, grid, lots, seed, kind, other, facing, false);
+    }
+    Some(id)
+}
+
+/// Scene pad that may sit on a riverbank: skip house-lot relief 4.
+pub(crate) fn force_lot_poi(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    lots: &mut Vec<Lot>,
+    seed: u64,
+    kind: BuildingKind,
+    rect: Rect,
+    facing: Dir,
+) -> Option<u16> {
+    force_lot_at(occ, grid, lots, seed, kind, rect, facing, true)
+}
+
+fn force_lot_at(
+    occ: &mut Occupancy,
+    grid: &HeightGrid,
+    lots: &mut Vec<Lot>,
+    seed: u64,
+    kind: BuildingKind,
+    rect: Rect,
+    facing: Dir,
+    allow_poi: bool,
+) -> Option<u16> {
     if !occ.bounds.contains(rect.min_x, rect.min_z) || !occ.bounds.contains(rect.max_x, rect.max_z)
     {
         return None;
@@ -12718,14 +12934,12 @@ pub(crate) fn force_lot(
         if !grid.rect_is_dry(rect) {
             return None;
         }
-    } else if matches!(
-        kind,
-        BuildingKind::StiltHouse
-            | BuildingKind::FishMarket
-            | BuildingKind::Chapel
-            | BuildingKind::TownHall
-    ) {
+    } else if matches!(kind, BuildingKind::StiltHouse | BuildingKind::FishMarket) {
         if !grid.rect_is_stiltable(rect) && !grid.rect_is_buildable(rect) {
+            return None;
+        }
+    } else if lot_allows_steep(kind) || allow_poi {
+        if !grid.rect_is_poi_buildable(rect) {
             return None;
         }
     } else if !grid.rect_is_buildable(rect) {
@@ -12798,7 +13012,12 @@ pub(crate) fn force_lot(
         }
     }
     let id = lots.iter().map(|lot| lot.id).max().unwrap_or(0) + 1;
-    let lot = Lot::new(id, kind, rect, facing, seed ^ (u64::from(id) << 8));
+    let lot_seed = seed ^ (u64::from(id) << 8);
+    let lot = if allow_poi {
+        Lot::plain_new(id, kind, rect, facing, lot_seed)
+    } else {
+        Lot::new(id, kind, rect, facing, lot_seed)
+    };
     occ.fill_building(rect, id, true);
     if !matches!(
         kind,
@@ -12824,8 +13043,13 @@ pub(crate) fn force_lot_spaced(
     rect: Rect,
     facing: Dir,
 ) -> Option<u16> {
-    if !occ.building_clearance(rect, Occupancy::LOT_CLEARANCE)
-        || !footprints_clear(lots, rect, Occupancy::LOT_CLEARANCE)
+    let fitted = if lot_allows_steep(kind) {
+        rect
+    } else {
+        fit_rect_to_slope(occ, grid, rect)?
+    };
+    if !occ.building_clearance(fitted, Occupancy::LOT_CLEARANCE)
+        || !footprints_clear(lots, fitted, Occupancy::LOT_CLEARANCE)
     {
         return None;
     }

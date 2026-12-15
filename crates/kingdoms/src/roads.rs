@@ -714,7 +714,7 @@ mod tests {
             "too few road tiles {}",
             report.road_tiles
         );
-        assert_eq!(PLAN_CACHE_VERSION, 44);
+        assert_eq!(PLAN_CACHE_VERSION, 45);
     }
 
     #[test]

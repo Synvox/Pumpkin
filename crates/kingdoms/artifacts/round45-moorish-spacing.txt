@@ -1,0 +1,16 @@
+crop lots 119 (touching 2 gap1 19)
+crop building gap median 5 min 0
+crop street width median 5 min 1
+in-town lots 40 touching 0 pairs 0 gap median 6 p25 4
+in-town street median 5 p25 4 min 1
+hinterland non-scene touching 0
+nearest satellite Hamlet 13
+neighbouring town is one 2048-block cell away (~900-1600 blocks); this 512 crop shows the town, hinterland, and the nearest hamlet/camp in frame
+grade
+theme moorish
+slope rejects 392
+open-ground changed 2+ 1% (1605/155719)
+max lot cut 3 fill 3 over-limit lots 0
+lots over 4 relief 13
+wall cut/fill max 32/12 changed 2+ 16%
+road off-by-2 11%

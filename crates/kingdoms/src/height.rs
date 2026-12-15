@@ -11,6 +11,12 @@ use pumpkin_world::generation::structure::structures::HeightSampler;
 /// Spacing of planner height samples, in blocks.
 pub const SAMPLE_STEP: i32 = 8;
 
+/// Max height range under a house lot. More than this: reject, rotate or split.
+pub const MAX_LOT_RELIEF: i32 = 4;
+
+/// Max cut or fill, in blocks, under any building column.
+pub const MAX_CUT_FILL: i32 = 3;
+
 static GENERATORS: OnceLock<RwLock<Vec<(u64, Weak<WorldGenerator>)>>> = OnceLock::new();
 
 fn generators() -> &'static RwLock<Vec<(u64, Weak<WorldGenerator>)>> {
@@ -335,6 +341,54 @@ impl HeightGrid {
         if n == 0 { 64 } else { (sum / n) as i32 }
     }
 
+    /// Height min/max of every block in `rect`. Lots are small; do not use on towns.
+    #[must_use]
+    pub fn rect_range(&self, rect: crate::geom::Rect) -> (i32, i32) {
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        for z in rect.min_z..=rect.max_z {
+            for x in rect.min_x..=rect.max_x {
+                let h = self.height(x, z);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        if lo == i32::MAX { (64, 64) } else { (lo, hi) }
+    }
+
+    /// Height range of `rect`, including corners, center, and the sample grid.
+    #[must_use]
+    pub fn rect_relief(&self, rect: crate::geom::Rect) -> i32 {
+        let (mut lo, mut hi) = self.range(rect.min_x, rect.min_z, rect.max_x, rect.max_z);
+        let (cx, cz) = rect.center();
+        for (x, z) in [
+            (rect.min_x, rect.min_z),
+            (rect.max_x, rect.min_z),
+            (rect.min_x, rect.max_z),
+            (rect.max_x, rect.max_z),
+            (cx, cz),
+        ] {
+            let h = self.height(x, z);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        hi.saturating_sub(lo)
+    }
+
+    /// Score that prefers hillsides over pancake flats or cliffs.
+    #[must_use]
+    pub fn hillside_score(&self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> i32 {
+        let (lo, hi) = self.range(min_x, min_z, max_x, max_z);
+        let relief = hi.saturating_sub(lo);
+        if (6..=28).contains(&relief) {
+            16 + relief.min(20)
+        } else if relief < 6 {
+            relief * 2
+        } else {
+            36 - (relief - 28).min(36)
+        }
+    }
+
     /// Height range inside `rect`.
     #[must_use]
     pub fn range(&self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> (i32, i32) {
@@ -399,9 +453,22 @@ impl HeightGrid {
     }
 
     /// Dry enough to host a house, and not a cliff-to-water span that would
-    /// sit on a one-block pillar.
+    /// sit on a one-block pillar. Lots terrace in 1–2 block bays, so more
+    /// than [`MAX_LOT_RELIEF`] is split or rejected instead of graded flat.
     #[must_use]
     pub fn rect_is_buildable(&self, rect: crate::geom::Rect) -> bool {
+        if !self.rect_is_dry(rect) {
+            return false;
+        }
+        self.rect_relief(rect) <= MAX_LOT_RELIEF
+    }
+
+    /// Civic / POI pad: dry, and not a cliff. House lots use [`Self::rect_is_buildable`].
+    ///
+    /// Same gate master used for every lot: relief 12, or almost-all-dry when a
+    /// riverbank interpolates a taller range than the building actually sits on.
+    #[must_use]
+    pub fn rect_is_poi_buildable(&self, rect: crate::geom::Rect) -> bool {
         if !self.rect_is_dry(rect) {
             return false;
         }

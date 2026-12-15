@@ -1981,15 +1981,9 @@ mod tests {
         if palette.is_stilt() {
             return 63 + crate::stamp::STILT_FLOOR_ABOVE_SEA;
         }
-        let mut sum = 0i32;
-        let mut n = 0i32;
-        for z in lot.rect.min_z..=lot.rect.max_z {
-            for x in lot.rect.min_x..=lot.rect.max_x {
-                sum += height_slope(x, z);
-                n += 1;
-            }
-        }
-        (sum / n.max(1)).max(64)
+        let (cx, cz) = lot.rect.center();
+        let h = height_slope(cx, cz).max(64);
+        h - h.rem_euclid(2)
     }
 
     fn is_air(volume: &VolumeSink, x: i32, y: i32, z: i32) -> bool {
@@ -2001,7 +1995,7 @@ mod tests {
         let mut seed = None;
         'seed: for z in r.min_z + 1..r.max_z {
             for x in r.min_x + 1..r.max_x {
-                for y in floor + 1..=floor + 3 {
+                for y in floor + 1..=floor + 4 {
                     if is_air(volume, x, y, z) {
                         seed = Some((x, y, z));
                         break 'seed;
@@ -2015,7 +2009,7 @@ mod tests {
         q.push_back(seed);
         seen.insert(seed);
         while let Some((x, y, z)) = q.pop_front() {
-            if y < floor - 1 || y > floor + 28 {
+            if y < floor - 1 || y > floor + 32 {
                 return Err(format!("vertical leak {x},{y},{z}"));
             }
             if !r.inflate(1).contains(x, z) {
@@ -2087,15 +2081,17 @@ mod tests {
                 if !r.on_edge(x, z) {
                     continue;
                 }
-                let Some(state) = volume.get(x, floor + 1, z) else {
-                    continue;
-                };
-                let id = Block::from_state_id(state.id).id;
-                if id == Block::OAK_DOOR.id
-                    || id == Block::SPRUCE_DOOR.id
-                    || id == Block::MANGROVE_DOOR.id
-                {
-                    return true;
+                for y in floor.saturating_sub(4)..=floor + 8 {
+                    let Some(state) = volume.get(x, y, z) else {
+                        continue;
+                    };
+                    let id = Block::from_state_id(state.id).id;
+                    if id == Block::OAK_DOOR.id
+                        || id == Block::SPRUCE_DOOR.id
+                        || id == Block::MANGROVE_DOOR.id
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -2879,5 +2875,90 @@ mod tests {
         for dir in crate::render::round41_artifact_dirs() {
             crate::render::write_round42_theme_extras(&dir, "round42").expect("round42 extras");
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::print_stderr,
+        reason = "per-seed progress so a 5-seed real-chunk render hang is visible"
+    )]
+    fn round45_writes_hilly_terrain_artifacts() {
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::world_seed::Seed;
+        use pumpkin_world::generation::get_world_gen;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let primary = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts");
+        std::fs::create_dir_all(&primary).expect("artifact dir");
+        for (seed, cell_x, cell_z) in crate::render::hilly_theme_cases() {
+            eprintln!("round45 seed {seed} cell {cell_x},{cell_z}: planning");
+            let boxed = get_world_gen(
+                Seed(seed),
+                Dimension::OVERWORLD,
+                false,
+                Vec::new(),
+                String::new(),
+            );
+            let world_gen = Arc::from(boxed);
+            crate::height::register_world_gen(Arc::clone(&world_gen));
+            crate::marker::register_hooks(world_gen.extensions());
+            let plan = crate::plan::plan_for(seed, cell_x, cell_z, &world_gen);
+            eprintln!(
+                "round45 seed {seed}: stamp {}x{} palette={:?}",
+                plan.bounds.width(),
+                plan.bounds.depth(),
+                plan.palette
+            );
+            let (cx, cz) = plan.town.center();
+            let wide = crate::geom::Rect::new(cx - 256, cz - 256, cx + 255, cz + 255);
+            let volume = crate::chunk_fill::fill_volume_from_chunks_in(&plan, &world_gen, wide);
+            let grade = crate::stamp::grade_report(&plan, &volume);
+            eprintln!(
+                "round45 seed {seed}: open {}% cut/fill {}/{} slope_rej {}",
+                grade.open_ground_changed_pct(),
+                grade.max_lot_cut,
+                grade.max_lot_fill,
+                plan.slope_rejects
+            );
+            assert!(
+                grade.open_ground_changed_pct() <= 10,
+                "seed {seed} cell {cell_x},{cell_z} open-ground 2+ {}%",
+                grade.open_ground_changed_pct()
+            );
+            assert!(
+                grade.max_lot_cut <= 3 && grade.max_lot_fill <= 3,
+                "seed {seed} cell {cell_x},{cell_z} lot cut/fill {}/{}",
+                grade.max_lot_cut,
+                grade.max_lot_fill
+            );
+            assert_eq!(
+                grade.lots_over_cut_fill, 0,
+                "seed {seed} lots over cut/fill {}",
+                grade.lots_over_cut_fill
+            );
+            crate::render::write_round45_renders(&plan, &volume, &primary, "round45")
+                .expect("round45 grade renders");
+            crate::render::write_round45_spacing_renders(&plan, &volume, &primary, "round45")
+                .expect("round45 spacing renders");
+            let theme = plan.palette.label();
+            let names = [
+                format!("round45-{theme}-grade-panel.png"),
+                format!("round45-{theme}-iso.png"),
+                format!("round45-{theme}-grade.txt"),
+                format!("round45-{theme}-wide-topdown.png"),
+                format!("round45-{theme}-spacing.txt"),
+            ];
+            for dir in crate::render::round41_artifact_dirs() {
+                if dir == primary {
+                    continue;
+                }
+                let _ = std::fs::create_dir_all(&dir);
+                for name in &names {
+                    let _ = std::fs::copy(primary.join(name), dir.join(name));
+                }
+            }
+        }
+        crate::render::write_round42_theme_extras(&primary, "round45").expect("round45 extras");
     }
 }

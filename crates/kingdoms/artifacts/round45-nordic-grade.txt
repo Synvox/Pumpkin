@@ -1,0 +1,7 @@
+theme nordic
+slope rejects 1312
+open-ground changed 2+ 1% (2457/154699)
+max lot cut 3 fill 3 over-limit lots 0
+lots over 4 relief 7
+wall cut/fill max 10/18 changed 2+ 14%
+road off-by-2 18%
