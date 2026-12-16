@@ -990,8 +990,10 @@ fn snap_through_canopy(sink: &impl BlockSink, x: i32, ground: i32, z: i32) -> i3
         }
         if state.is_air() {
             air_run += 1;
-            // A tree canopy has small air gaps. A ravine is a long drop.
-            if air_run > 6 {
+            // Hanging fancy-oak leaves sit 8-12 above dirt. A ravine is a
+            // much longer drop. Aborting at 6 left those columns at canopy
+            // Y and the house filled planks down to the neighbour.
+            if air_run > 16 {
                 return ground;
             }
             y -= 1;
@@ -1170,6 +1172,55 @@ pub(crate) fn lot_stamp_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32) -> i32
         return live_terrace_floor(h - 1);
     }
     bay_terrace_floor(plan, lot, x, z)
+}
+
+/// Living floor: one 1-2 terrace per 4-block bay on snapped dirt, or a wet deck.
+fn living_floor(
+    sink: &impl BlockSink,
+    plan: &TownPlan,
+    lot: &Lot,
+    x: i32,
+    z: i32,
+    ground: i32,
+) -> i32 {
+    let sea = plan.heights.sea_level;
+    if plan.palette.is_stilt() && column_is_wet(ground, sea) {
+        return sea + STILT_FLOOR_ABOVE_SEA;
+    }
+    if lot.kind == BuildingKind::Windmill || lot.kind == BuildingKind::Barn {
+        return mill_column_floor(plan, lot, x, z).clamp(ground - MAX_CUT, ground + MAX_CUT_FILL);
+    }
+    bay_snap_floor(sink, plan, lot, x, z, ground)
+}
+
+fn bay_snap_floor(
+    sink: &impl BlockSink,
+    plan: &TownPlan,
+    lot: &Lot,
+    x: i32,
+    z: i32,
+    ground: i32,
+) -> i32 {
+    let r = lot.rect;
+    let x0 = r.min_x + (x - r.min_x).div_euclid(HOUSE_BAY) * HOUSE_BAY;
+    let z0 = r.min_z + (z - r.min_z).div_euclid(HOUSE_BAY) * HOUSE_BAY;
+    let x1 = (x0 + HOUSE_BAY - 1).min(r.max_x);
+    let z1 = (z0 + HOUSE_BAY - 1).min(r.max_z);
+    let mut sum = 0i32;
+    let mut n = 0i32;
+    for zz in z0..=z1 {
+        for xx in x0..=x1 {
+            let g = if xx == x && zz == z {
+                ground
+            } else {
+                snap_through_canopy(sink, xx, plan.heights.height(xx, zz).saturating_sub(1), zz)
+                    .max(sink.floor_min() + 3)
+            };
+            sum += g;
+            n += 1;
+        }
+    }
+    contour_terrace(sum / n.max(1) + 1).clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
 }
 
 fn church_mass_floor(plan: &TownPlan, x: i32, z: i32, rect: Rect) -> i32 {
@@ -7064,14 +7115,7 @@ fn place_building(
     palette: &Palette,
 ) {
     let wet_stilt = plan.palette.is_stilt() && column_is_wet(ground, plan.heights.sea_level);
-    let floor = if wet_stilt {
-        plan.heights.sea_level + STILT_FLOOR_ABOVE_SEA
-    } else {
-        // Same Y as `lot_stamp_floor` so split-level steps seal, then clamp
-        // to the snapped column so planner interpolation cannot lift a
-        // cottage +11 or cut a barn -12.
-        lot_stamp_floor(plan, lot, x, z).clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
-    };
+    let floor = living_floor(sink, plan, lot, x, z, ground);
     if lot.kind == BuildingKind::Blacksmith
         && plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold)
     {
@@ -7210,7 +7254,7 @@ fn place_house_in(
         // stilts. Interior crawl is fenced so the watertight flood cannot
         // enter the living deck from below.
         if !lot.rect.on_edge(x, z) {
-            let bed = ground.min(sea).max(sink.floor_min() + 2);
+            let bed = (floor - 8).max(ground.min(sea)).max(sink.floor_min() + 2);
             for y in bed + 1..floor {
                 if sink
                     .get(x, y, z)
@@ -7396,6 +7440,15 @@ fn place_house_in(
         }
     } else {
         clear_above(sink, x, floor + 1, roof_y - 1, z);
+        let fill_from = ground.min(floor).max(sink.floor_min() + 2);
+        for y in fill_from..floor {
+            if sink
+                .get(x, y, z)
+                .is_none_or(pumpkin_data::BlockState::is_air)
+            {
+                sink.put(x, y, z, Block::DIRT.default_state);
+            }
+        }
         sink.put(x, floor, z, palette.planks);
         if let Some(plan) = plan {
             place_split_level_step(sink, plan, lot, x, floor, z, palette);
@@ -7514,17 +7567,22 @@ fn place_split_level_step(
         if !r.contains(nx, nz) {
             continue;
         }
-        let nf = lot_stamp_floor(plan, lot, nx, nz);
-        if nf < floor {
+        let ng = snap_through_canopy(sink, nx, plan.heights.height(nx, nz).saturating_sub(1), nz)
+            .max(sink.floor_min() + 3);
+        let nf = living_floor(sink, plan, lot, nx, nz, ng);
+        let step = floor - nf;
+        // Only a 1-2 block terrace. A raw planner-vs-snap gap used to dump
+        // 20-78 planks up the column and read as the living floor.
+        if step > 0 && step <= CONTOUR_TERRACE {
             for y in nf + 1..floor {
                 sink.put(x, y, z, palette.planks);
             }
         }
-        if nf <= floor - CONTOUR_TERRACE {
+        if step == CONTOUR_TERRACE {
             sink.put(x, floor + 1, z, stair_state(palette.cobble_stairs, dir));
             return;
         }
-        if nf >= floor + CONTOUR_TERRACE {
+        if nf == floor + CONTOUR_TERRACE {
             sink.put(x, floor + 1, z, palette.cobble);
         }
     }
@@ -12309,17 +12367,19 @@ pub fn grade_report(plan: &TownPlan, volume: &VolumeSink) -> GradeReport {
         for z in lot.rect.min_z..=lot.rect.max_z {
             for x in lot.rect.min_x..=lot.rect.max_x {
                 let interp = plan.heights.height(x, z) - 1;
-                if plan.palette.is_stilt() && interp < plan.heights.sea_level {
-                    continue;
-                }
                 if wet_stilt {
                     continue;
                 }
                 if lot.rect.on_edge(x, z) {
                     continue;
                 }
+                let natural = sampler
+                    .as_mut()
+                    .map_or(interp, |s| s.estimate_height(x, z) - 1);
+                if plan.palette.is_stilt() && natural < plan.heights.sea_level {
+                    continue;
+                }
                 any = true;
-                let natural = interp;
                 let hint = live_terrace_floor(natural);
                 let floor = stamped_interior_y(volume, x, z, hint).unwrap_or(hint);
                 let col_cut = (natural - floor).max(0);
