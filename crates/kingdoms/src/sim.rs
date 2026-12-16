@@ -11,7 +11,9 @@ use std::time::Instant;
 use pumpkin_data::entity::EntityType;
 
 use crate::faction::Faction;
-use crate::flow::{DIRECT_RANGE, FlowField, SQUAD_SIZE, is_squad_leader};
+use crate::flow::{
+    CONVERGE_RANGE, DIRECT_RANGE, FlowField, SQUAD_SIZE, formation_offset, is_squad_leader,
+};
 use crate::lod::{ACQUIRE_RANGE, DEFAULT_PATH_CAP, LodTier, PathBudget, SpatialBuckets};
 use crate::raid::compose_wave;
 use crate::roles::VillagerRole;
@@ -161,13 +163,12 @@ impl SiegeSim {
         // Alarm is already up: garrison holds the threatened gate while
         // raiders march in from the hinterland camp. Spreading 200 guards
         // around a 400-block wall never meets in one fight.
-        let guard_spread = ((n_guards.max(1) as f64).sqrt().ceil() as i32).max(6);
         let archer_spread = ((n_archers.max(1) as f64).sqrt().ceil() as i32).max(4);
         for i in 0..n_guards {
             sim.push(
                 SimKind::Guard,
                 kingdom.clone(),
-                ring_around(threatened, i, guard_spread),
+                column_toward(threatened, camp, i, 8),
             );
         }
         for i in 0..n_archers {
@@ -188,9 +189,11 @@ impl SiegeSim {
             } else {
                 SimKind::Pillager
             };
-            let ring = i as i32;
-            let home = ScenePost::new(camp.x + (ring % 12) - 6, camp.z + (ring / 12) - 6);
-            sim.push(kind, Faction::Pillager, home);
+            sim.push(
+                kind,
+                Faction::Pillager,
+                column_toward(camp, threatened, i, 8),
+            );
         }
         sim
     }
@@ -216,6 +219,11 @@ impl SiegeSim {
         let mut buckets = SpatialBuckets::new();
         for e in &self.entities {
             if !e.alive {
+                continue;
+            }
+            // Civilians flee to the keep; they are not targeting bait.
+            // Chasing them through roomy streets was why 200v200 never closed.
+            if matches!(e.kind, SimKind::Civilian | SimKind::Builder) {
                 continue;
             }
             buckets.insert(crate::lod::BucketEntry {
@@ -285,12 +293,18 @@ impl SiegeSim {
 
             let dest_x = f64::from(dest.x) + 0.5;
             let dest_z = f64::from(dest.z) + 0.5;
-            let close = dist(e.x, e.z, dest_x, dest_z) <= DIRECT_RANGE;
+            let dist_dest = dist(e.x, e.z, dest_x, dest_z);
+            let close = dist_dest <= DIRECT_RANGE;
+            let converge = dist_dest <= CONVERGE_RANGE || hostile_pos.is_some();
+            let fighter = matches!(
+                e.kind,
+                SimKind::Pillager | SimKind::Vindicator | SimKind::Guard
+            );
 
             let (wx, wz) = if let Some((tx, tz)) = hostile_pos {
                 // Already in a fight: charge the target, do not wait on the leader.
                 (tx, tz)
-            } else if close {
+            } else if close || (converge && fighter) {
                 (dest_x, dest_z)
             } else {
                 let (wx, wz) = self.waypoint_for(dest, e.x, e.z, &mut path_cache);
@@ -303,7 +317,7 @@ impl SiegeSim {
                     } else {
                         (dest_x, dest_z)
                     };
-                if is_squad_leader(e.id) {
+                if is_squad_leader(e.id) || fighter {
                     (wx, wz)
                 } else if let Some(&(lx, lz, lid)) = leaders.get(&squad_key(e))
                     && lid != e.id
@@ -312,8 +326,8 @@ impl SiegeSim {
                 {
                     (lx, lz)
                 } else {
-                    let slot = (e.id.unsigned_abs() % SQUAD_SIZE) as f64;
-                    (wx + (slot % 3.0 - 1.0) * 1.2, wz + (slot / 3.0 - 1.0) * 1.2)
+                    let (ox, oz) = formation_offset(e.id, dist_dest);
+                    (wx + ox, wz + oz)
                 }
             };
 
@@ -524,6 +538,26 @@ fn ring_around(center: ScenePost, i: usize, width: i32) -> ScenePost {
     let i = i as i32;
     let w = width.max(1);
     ScenePost::new(center.x + i.rem_euclid(w) - w / 2, center.z + i / w - w / 2)
+}
+
+/// Files facing `toward`, ranks stacked toward it. Rank 0 sits on `from`;
+/// later ranks close the gap so a 200-man column still meets at a roomy gate.
+fn column_toward(from: ScenePost, toward: ScenePost, i: usize, files: i32) -> ScenePost {
+    let files = files.max(1);
+    let dx = f64::from(toward.x - from.x);
+    let dz = f64::from(toward.z - from.z);
+    let len = dx.hypot(dz).max(1.0);
+    let ux = dx / len;
+    let uz = dz / len;
+    let px = -uz;
+    let pz = ux;
+    let i = i as i32;
+    let file = i.rem_euclid(files) - files / 2;
+    let rank = i / files;
+    ScenePost::new(
+        from.x + (px * f64::from(file) + ux * f64::from(rank)).round() as i32,
+        from.z + (pz * f64::from(file) + uz * f64::from(rank)).round() as i32,
+    )
 }
 
 fn squad_key(e: &SimEntity) -> u32 {
@@ -1022,7 +1056,7 @@ mod tests {
             report.ms_per_tick
         );
         assert!(
-            report.melee_engaged >= 48 && report.peak_melee >= 24,
+            report.melee_engaged >= 80 && report.peak_melee >= 24,
             "200v200 melee engaged={} peak={} kills={}/{} capped={}/{}",
             report.melee_engaged,
             report.peak_melee,

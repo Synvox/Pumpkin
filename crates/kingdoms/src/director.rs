@@ -51,7 +51,9 @@ use crate::faction::{
     TAG_TEMP, combat_tags, faction_of_entity, has_tag, is_allied, is_hostile, is_kingdoms_tagged,
     kingdom_color_rgb, kingdom_tag, role_from_tags,
 };
-use crate::flow::{DIRECT_RANGE, FlowField, PathCache, is_squad_leader, should_refresh_path};
+use crate::flow::{
+    CONVERGE_RANGE, DIRECT_RANGE, FlowField, PathCache, is_squad_leader, should_refresh_path,
+};
 use crate::geom::Rect;
 use crate::goals::{
     PostTarget, bind_citizen, bind_golem, bind_raider, drive_live, equip, shoot_arrow,
@@ -3354,13 +3356,20 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
             }
             let pos = entity.get_entity().pos.load();
             let tags = combat_tags(entity.get_entity());
-            buckets.insert(crate::lod::BucketEntry {
-                entity_id: entity.get_entity().entity_id,
-                x: pos.x,
-                z: pos.z,
-                faction: faction.clone(),
-                routed: tags.routed,
-            });
+            // Civilians and builders are not targeting bait. Roomy streets
+            // used to peel a 200-man column into the lots instead of melee.
+            if !matches!(
+                tags.role,
+                Some(VillagerRole::Civilian | VillagerRole::Builder)
+            ) {
+                buckets.insert(crate::lod::BucketEntry {
+                    entity_id: entity.get_entity().entity_id,
+                    x: pos.x,
+                    z: pos.z,
+                    faction: faction.clone(),
+                    routed: tags.routed,
+                });
+            }
             snapshots.push((entity.clone(), faction));
         }
     }
@@ -4148,7 +4157,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 let dist = (pos.x - f64::from(dest.x)).hypot(pos.z - f64::from(dest.z));
                 if routed {
                     slide_direct_n(base, dest, ROUT_SLIDE_STEP);
-                } else if amortizing || dist <= STUCK_STORM_RANGE || rush_plate {
+                } else if amortizing || dist <= CONVERGE_RANGE || rush_plate {
                     slide_direct(base, dest);
                 } else {
                     slide_along_cached(base, &fields, dest, &mut path_cache);
@@ -4437,7 +4446,7 @@ fn tick_one_town(world: &Arc<World>, town_id: &str, tick: u32) {
                 slide_direct_n(base, dest, ROUT_SLIDE_STEP);
             } else if amortizing
                 || (follower && dist < DIRECT_RANGE)
-                || (matches!(faction, Faction::Pillager) && dist <= STUCK_STORM_RANGE)
+                || dist <= CONVERGE_RANGE
                 || dest_is_plate(dest, keep_dest)
                 || (is_builder && repair_dest.is_some())
             {
@@ -7202,7 +7211,9 @@ fn tick_siege_engines(world: &Arc<World>, town_id: &str, tick: u32, alarm: bool)
         return;
     }
     if apply_punch_break(world, town_id) {
-        apply_punch_repair(world, town_id, tick);
+        // Punch and repair-by-diff used to land in the same engines tick
+        // (and restamp punched columns). Spread them: repair next engines
+        // pass, jobs already queued from the saved pre-punch state.
         return;
     }
 
@@ -7494,7 +7505,6 @@ pub fn note_explosion(world: &World, x: f64, y: f64, z: f64, power: f32) {
     if crate::blast::is_blast_protected(bx, bz, keep, flag) {
         return;
     }
-    let radius = crate::blast::blast_radius(power);
     let mut hits = engines::collect_punch_hits_r(
         world,
         bx,
@@ -7514,38 +7524,16 @@ pub fn note_explosion(world: &World, x: f64, y: f64, z: f64, power: f32) {
         dir.tick
     };
     enqueue_punch_break(&town_id, hits, tick);
-    let mut columns = Vec::new();
-    for (cx, cz) in crate::blast::columns_in_radius(bx, bz, radius) {
-        if crate::blast::is_blast_protected(cx, cz, keep, flag) {
-            continue;
-        }
-        let kind = plan.occ.kind(cx, cz);
-        if kind == crate::cells::CellKind::Empty {
-            continue;
-        }
-        columns.push((cx, cz, crate::blast::band_for_kind(kind)));
-        if columns.len() >= REPAIR_QUEUE_CAP {
-            break;
-        }
-    }
-    let scan = repair::collect_jobs(world, &plan, &columns, REPAIR_QUEUE_CAP);
     {
         let mut dir = lock();
         let mut n = 0u32;
         let mut detonate = false;
         if let Some(war) = dir.towns.get_mut(&town_id) {
-            let added = repair::merge_jobs(
-                &mut war.repair_jobs,
-                scan.jobs,
-                &war.repair_restored,
-                &war.repair_assigned,
-                REPAIR_QUEUE_CAP,
-            );
-            if added > 0 {
-                REPAIR_QUEUED_TOTAL.fetch_add(added as u32, Ordering::Relaxed);
-            }
             war.blast_destroyed = war.blast_destroyed.saturating_add(destroyed);
-            war.blast_queued = war.blast_queued.saturating_add(added as u32);
+            war.blast_queued = war.blast_queued.saturating_add(destroyed);
+            if destroyed > 0 {
+                REPAIR_QUEUED_TOTAL.fetch_add(destroyed, Ordering::Relaxed);
+            }
             war.explosions = war.explosions.saturating_add(1);
             n = war.explosions;
             if sapper_near {
@@ -8200,33 +8188,19 @@ fn enqueue_punch_repair(town_id: &str, hits: &[engines::PunchHit], tick: u32) {
     if hits.is_empty() {
         return;
     }
-    let Some((seed, cx, cz)) = parse_town_id(town_id) else {
-        return;
-    };
-    let air = pumpkin_data::Block::AIR.default_state.id.as_u16();
-    let mut jobs = Vec::new();
-    if let Some(plan) = crate::plan::cached_plan(seed, cx, cz) {
-        for hit in hits {
-            let col = crate::stamp::planned_column(&plan, hit.x, hit.z);
-            if let Some(planned) = col.into_iter().find(|b| b.y == hit.y) {
-                if let Some(job) = repair::job_if_mismatch(air, planned) {
-                    jobs.push(job);
-                }
-            } else {
-                jobs.push(repair::RepairJob {
-                    x: hit.x,
-                    y: hit.y,
-                    z: hit.z,
-                    state: hit.was,
-                    band: repair::RepairBand::Wall as u8,
-                });
-            }
-        }
-    }
+    // Saved pre-punch state. Do not restamp `planned_column` here: that
+    // rebuilt each punched wall column on the engines tick.
+    let jobs = repair::jobs_from_saved_blocks(hits.iter().map(|h| (h.x, h.y, h.z, h.was)));
     let mut dir = lock();
     if let Some(war) = dir.towns.get_mut(town_id) {
-        war.punch_repair = jobs;
-        war.punch_repair_at = tick.saturating_add(40);
+        if war.punch_repair.is_empty() {
+            war.punch_repair = jobs;
+        } else {
+            war.punch_repair.extend(jobs);
+        }
+        if war.punch_repair_at < tick {
+            war.punch_repair_at = tick.saturating_add(40);
+        }
     }
 }
 

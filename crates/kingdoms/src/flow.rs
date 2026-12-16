@@ -13,8 +13,27 @@ use crate::scene::{ScenePost, TownScene};
 pub const CELL: i32 = 4;
 /// Direct steering range (blocks) when the destination is in sight.
 pub const DIRECT_RANGE: f64 = 16.0;
+/// Collapse a marching column onto the contact point inside this range.
+pub const CONVERGE_RANGE: f64 = 40.0;
 /// Combatants that share a cached path.
 pub const SQUAD_SIZE: u32 = 8;
+/// Loose file spacing while still on the road.
+const FORMATION_SPREAD: f64 = 1.2;
+/// Tight file spacing once the column is inside [`CONVERGE_RANGE`].
+const CONVERGE_SPREAD: f64 = 0.35;
+
+/// Horizontal formation slot for a squad member. Shrinks near the objective
+/// so a 4-wide street does not fan 200 bodies out of melee.
+#[must_use]
+pub fn formation_offset(entity_id: i32, dist_to_dest: f64) -> (f64, f64) {
+    let slot = (entity_id.unsigned_abs() % SQUAD_SIZE) as f64;
+    let spread = if dist_to_dest <= CONVERGE_RANGE {
+        CONVERGE_SPREAD
+    } else {
+        FORMATION_SPREAD
+    };
+    ((slot % 3.0 - 1.0) * spread, (slot / 3.0 - 1.0) * spread)
+}
 /// How often a squad leader refreshes live navigation.
 pub const LEADER_PATH_PERIOD: u32 = 12;
 /// How often a follower refreshes live navigation.
@@ -433,6 +452,13 @@ mod tests {
         assert_eq!(path_period(1, false), LEADER_PATH_PERIOD);
         assert_eq!(path_period(2, false), FOLLOWER_PATH_PERIOD);
         assert_eq!(path_period(2, true), CLOSE_PATH_PERIOD);
+        let far = formation_offset(2, CONVERGE_RANGE + 8.0);
+        let near = formation_offset(2, CONVERGE_RANGE - 1.0);
+        assert!(
+            far.0.abs() + far.1.abs() > near.0.abs() + near.1.abs(),
+            "formation must collapse near the contact far={far:?} near={near:?}"
+        );
+        assert!((CONVERGE_RANGE - 40.0).abs() < f64::EPSILON);
     }
 
     #[test]
