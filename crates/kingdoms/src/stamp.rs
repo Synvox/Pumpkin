@@ -300,8 +300,6 @@ pub fn stamp_column(
         let top = canopy.max(planned);
         let desert = plan.palette == PaletteKind::Sandstone
             || biome.is_some_and(|b| PaletteKind::from_biome(b) == PaletteKind::Sandstone);
-        // Only air vanilla trees. Clearing every block from `planned` cut
-        // real oak hillsides down toward the step-8 grid (oak33 11.6%).
         let tree_from = ground.min(planned).max(sink.floor_min() + 4);
         strip_tree_column(sink, x, tree_from, top.max(sea) + 56, z);
         if desert {
@@ -381,9 +379,6 @@ pub fn stamp_column(
         } else {
             clear_above(sink, x, ground + 1, ground + 24, z);
         }
-    }
-    if plan.strips_trees(x, z) && !occupy_raises(kind) {
-        clear_above(sink, x, ground + 1, ground + 40, z);
     }
     // Hall, kitchen, chapel, and curtain towers fill after keep masses and
     // overwrite occupancy. Stamp the keep anyway so the spire's near faces
@@ -989,7 +984,8 @@ fn is_swamp_bed(id: pumpkin_data::BlockId) -> bool {
 }
 
 /// Highest dirt/mud/sand/water at or below `start`. Skips canopy and masonry.
-/// If nothing is found, returns `fallback` (planner dirt), never the leaf Y.
+/// If the sink has no block (empty volume) or nothing is found, returns
+/// `fallback` (planner dirt), never the leaf Y.
 fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallback: i32) -> i32 {
     let limit = (start - 80).max(sink.floor_min() + 3);
     let mut y = start;
@@ -1333,9 +1329,19 @@ fn foundation_capped(
     exterior: i32,
     seal_to_floor: bool,
 ) {
-    let start = (ground.min(floor) - 2).max(sink.floor_min() + 2);
+    let ymin = sink.floor_min() + 2;
+    let start = (ground.min(floor) - 2).max(ymin);
     let visible_cap = exterior + MAX_FOUNDATION;
     let plinth = floor.min(ground + MAX_FOUNDATION).min(visible_cap);
+    // Buried fill below exterior grade so shore pilings are continuous, even
+    // when this column's ground is the beach above the neighbour water.
+    let buried_lo = (exterior.min(ground).min(floor) - 2).max(ymin);
+    if buried_lo <= exterior.min(floor - 1) {
+        for y in buried_lo..=exterior.min(floor - 1) {
+            let mossy = (x + z + y) % 8 == 0;
+            sink.put(x, y, z, palette.foundation(mossy));
+        }
+    }
     let end = (plinth - 1).max(start).min(visible_cap);
     if start <= end {
         for y in start..=end {
@@ -1345,8 +1351,7 @@ fn foundation_capped(
     }
     if floor > plinth {
         // Never fill from a downhill neighbour up to a canopy-high floor.
-        // That was stilt house 120's dirt shaft to y147.
-        let fill_from = plinth.max(ground.min(floor) - 2);
+        let fill_from = plinth.max(start);
         let fill_to = if seal_to_floor {
             floor
         } else {
@@ -1408,8 +1413,30 @@ fn widen_piling(
     });
     let foot = bed.max(sink.floor_min() + 2);
     let visible_cap = exterior + MAX_FOUNDATION;
-    for y in foot..floor.min(visible_cap + 1) {
-        sink.put(x, y, z, palette.foundation(y <= sea));
+    let house = lot.is_some_and(|lot| {
+        matches!(
+            lot.kind,
+            BuildingKind::Cottage
+                | BuildingKind::Timber
+                | BuildingKind::Townhouse
+                | BuildingKind::Longhouse
+                | BuildingKind::Blacksmith
+                | BuildingKind::Tavern
+        )
+    });
+    // Shore houses must be solid from bed to the lot floor. Towers and keeps
+    // keep a 3-block plinth so dirt fill does not open a leak.
+    let top = if house && ground <= sea + 16 {
+        floor.max(lot_mean.max(sea + 2))
+    } else {
+        floor.min(visible_cap + 1)
+    };
+    for y in foot..top {
+        if y <= visible_cap {
+            sink.put(x, y, z, palette.foundation(y <= sea));
+        } else {
+            sink.put(x, y, z, Block::DIRT.default_state);
+        }
     }
     // WFC houses keep every solid inside the lot, including stilts.
     if plan
@@ -7290,7 +7317,7 @@ fn place_house_in(
             }
         }
     } else {
-        foundation_capped(sink, x, floor, ground, z, palette, exterior, true);
+        foundation_capped(sink, x, floor, ground, z, palette, exterior, false);
     }
     let r = lot.rect;
     let wall_h = lot.wall_h();
@@ -7465,9 +7492,23 @@ fn place_house_in(
         }
     } else {
         clear_above(sink, x, floor + 1, roof_y - 1, z);
-        let fill_from = (floor - MAX_CUT_FILL)
-            .max(ground.min(floor))
-            .max(sink.floor_min() + 2);
+        let shore = plan.is_some_and(|p| {
+            p.heights.mean(
+                lot.rect.min_x,
+                lot.rect.min_z,
+                lot.rect.max_x,
+                lot.rect.max_z,
+            ) <= sea + 16
+        });
+        let fill_from = if shore && ground <= sea + 16 {
+            ground.min(sea).min(floor).max(sink.floor_min() + 2)
+        } else if shore {
+            ground.min(floor).max(sink.floor_min() + 2)
+        } else {
+            (floor - MAX_CUT_FILL)
+                .max(ground.min(floor))
+                .max(sink.floor_min() + 2)
+        };
         for y in fill_from..floor {
             if sink
                 .get(x, y, z)
