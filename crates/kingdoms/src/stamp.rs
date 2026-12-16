@@ -121,6 +121,9 @@ fn strip_feature_vegetation(
     // columns, where `surface` is dirt not canopy. Match TREE_STRIP height.
     let top = surface.max(planned) + 32;
     let dirt = snap_through_canopy(ctx, x, surface - 1, z);
+    // Snap can stop on a tall canopy. Always also strip from the planner
+    // grade so leftover trunks on Farm / Road / TownWall are aired.
+    let grade_from = planned.saturating_sub(4);
     if plan.strips_trees(x, z) && keeps_planned_timber(kind) {
         let ruin_yard = plan.scene_at(x, z).is_some_and(|scene| {
             matches!(
@@ -144,9 +147,9 @@ fn strip_feature_vegetation(
         // leftover Features oaks on the broken curtain still need airing.
         // Bandit open grass must stay grass, not a Features thicket.
         let from = if kind == CellKind::Ruin || ruin_yard || open_camp {
-            dirt + 1
+            (dirt + 1).min(grade_from)
         } else {
-            dirt + 7
+            (dirt + 7).min(planned + 7)
         };
         let air = Block::AIR.default_state;
         for y in from..=top {
@@ -158,7 +161,7 @@ fn strip_feature_vegetation(
         return;
     }
     let air = Block::AIR.default_state;
-    for y in (dirt + 1)..=top {
+    for y in (dirt + 1).min(grade_from)..=top {
         let id = Block::from_state_id(ctx.get_block_state(x, y, z)).id;
         if (wet_use || flowing) && !plan.strips_trees(x, z) {
             if id == Block::LILY_PAD.id {
@@ -253,6 +256,18 @@ pub(crate) fn is_vanilla_tree_part(id: pumpkin_data::BlockId) -> bool {
         || id == Block::VINE.id
         || id == Block::MOSS_CARPET.id
         || id == Block::PALE_MOSS_CARPET.id
+        || id == Block::SEAGRASS.id
+        || id == Block::TALL_SEAGRASS.id
+        || id == Block::KELP.id
+        || id == Block::KELP_PLANT.id
+        || id == Block::BEE_NEST.id
+        || id == Block::BEEHIVE.id
+        || id == Block::COCOA.id
+        || id == Block::BAMBOO.id
+        || id == Block::CAVE_VINES.id
+        || id == Block::CAVE_VINES_PLANT.id
+        || id == Block::PALE_HANGING_MOSS.id
+        || id == Block::HANGING_ROOTS.id
 }
 
 /// Places one planned column into `sink`.
@@ -531,11 +546,12 @@ pub fn stamp_column(
             if let Some(spec) = plan.castle.tower_at(x, z) {
                 place_shaped_tower(sink, plan, spec, x, ground, z, &palette);
             } else {
+                let blob = blob_of(plan, x, z, CellKind::CastleTower);
                 place_tower(
                     sink,
                     plan,
                     x,
-                    grade_follow(ground, plan.heights.sea_level),
+                    ridge_floor(plan, blob),
                     ground,
                     z,
                     &palette,
@@ -560,7 +576,7 @@ pub fn stamp_column(
                 sink,
                 plan,
                 x,
-                grade_follow(ground, plan.heights.sea_level),
+                ridge_floor(plan, plan.castle.barbican),
                 ground,
                 z,
                 &palette,
@@ -754,15 +770,8 @@ pub fn stamp_column(
             );
         }
         CellKind::FortressBarbican => {
-            place_fortress_barbican(
-                sink,
-                plan,
-                x,
-                grade_follow(ground, plan.heights.sea_level),
-                ground,
-                z,
-                &palette,
-            );
+            let blob = blob_of(plan, x, z, CellKind::FortressBarbican);
+            place_fortress_barbican(sink, plan, x, ridge_floor(plan, blob), ground, z, &palette);
         }
         CellKind::CathedralNave
         | CellKind::CathedralTransept
@@ -952,18 +961,44 @@ fn raise_out_of_water(
     sink.put(x, sea + 1, z, palette.grass);
 }
 
+fn column_is_wet(ground: i32, sea: i32) -> bool {
+    ground < sea - 1
+}
+
+fn is_swamp_bed(id: pumpkin_data::BlockId) -> bool {
+    id == Block::WATER.id
+        || id == Block::BUBBLE_COLUMN.id
+        || id == Block::MANGROVE_ROOTS.id
+        || id == Block::MUDDY_MANGROVE_ROOTS.id
+}
+
 /// Highest dirt/stone/mud/water at or below `ground`, skipping canopy only.
-/// Does not walk through water or mangrove roots (those are the swamp bed)
-/// and does not walk through a cave under the hilltop.
+/// Walks through tall fancy-oak / mangrove canopies, but does not follow a
+/// ravine or cave (long air below the leaves) and does not walk through
+/// water or mangrove roots (those are the swamp bed).
 fn snap_through_canopy(sink: &impl BlockSink, x: i32, ground: i32, z: i32) -> i32 {
-    let floor = (ground - 20).max(sink.floor_min() + 3);
+    let floor = (ground - 40).max(sink.floor_min() + 3);
     let mut y = ground;
+    let mut air_run = 0i32;
     while y > floor {
         let Some(state) = sink.get(x, y, z) else {
             break;
         };
         let id = Block::from_state_id(state.id).id;
-        if state.is_air() || is_vanilla_tree_part(id) {
+        if is_swamp_bed(id) {
+            return y;
+        }
+        if state.is_air() {
+            air_run += 1;
+            // A tree canopy has small air gaps. A ravine is a long drop.
+            if air_run > 6 {
+                return ground;
+            }
+            y -= 1;
+            continue;
+        }
+        air_run = 0;
+        if is_vanilla_tree_part(id) {
             y -= 1;
             continue;
         }
@@ -985,7 +1020,12 @@ fn follow_floor(plan: &TownPlan, x: i32, z: i32) -> i32 {
 
 /// Wall and city-surface Y on the real column, not the step-8 planner grid.
 fn grade_follow(ground: i32, sea: i32) -> i32 {
-    contour_terrace(ground.max(sea))
+    let want = contour_terrace(ground.max(sea));
+    if column_is_wet(ground, sea) {
+        want
+    } else {
+        want.clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
+    }
 }
 
 fn wall_torch_state(dir: Dir) -> &'static BlockState {
@@ -1096,11 +1136,11 @@ fn mill_tower_floor(plan: &TownPlan, lot: &Lot) -> i32 {
     let plate_hi = lo - 1 + MAX_CUT_FILL;
     let want = if plan.palette.is_stilt() {
         let h = plan.heights.height(cx, cz);
-        if h <= plan.heights.sea_level {
+        if h < plan.heights.sea_level {
             // Keep fill at 3 over water; the living deck is the mill floor.
             sea
         } else {
-            contour_terrace((h + STILT_FLOOR_ABOVE_SEA / 2).max(sea))
+            contour_terrace(h)
         }
     } else {
         contour_terrace(plan.heights.height(cx, cz))
@@ -1124,10 +1164,10 @@ pub(crate) fn lot_stamp_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32) -> i32
     }
     if plan.palette.is_stilt() {
         let h = plan.heights.height(x, z);
-        if h <= plan.heights.sea_level {
+        if h < plan.heights.sea_level {
             return plan.heights.sea_level + STILT_FLOOR_ABOVE_SEA;
         }
-        return live_terrace_floor(h - 1).max(plan.heights.sea_level + 2);
+        return live_terrace_floor(h - 1);
     }
     bay_terrace_floor(plan, lot, x, z)
 }
@@ -1174,7 +1214,7 @@ fn place_stilt_post(
     let post = r.is_corner(x, z)
         || (r.on_edge(x, z) && along % 3 == 0)
         || (!r.on_edge(x, z) && ix % 3 == 0 && iz % 3 == 0);
-    let bed = ground.min(floor) - 2;
+    let bed = ground.max(floor - 12).min(floor) - 2;
     let start = bed.max(sink.floor_min() + 2);
     let deck = floor - 1;
     if post {
@@ -1739,7 +1779,9 @@ fn place_palisade(
     };
     if palette.kind.is_stilt() {
         let sea = plan.heights.sea_level;
-        let bed = ground.min(sea).max(sink.floor_min() + 2);
+        let bed = ground
+            .clamp(sea - MAX_CUT_FILL, sea)
+            .max(sink.floor_min() + 2);
         let post_top = sea + 4;
         // Every third column is a post from the bed; the two between stay
         // open so water shows through. Rails sit on the posts only.
@@ -6802,7 +6844,7 @@ fn place_flag_plinth(sink: &mut impl BlockSink, plan: &TownPlan, x: i32, ground:
             crate::siege::owner_banner(&owner).default_state,
         );
         place_flag_panel(sink, plan, x, ground, z, &owner);
-        place_flag_braziers(sink, x, ground, z);
+        place_flag_braziers(sink, plan, x, ground, z);
     } else {
         sink.put(x, ground + 1, z, Block::STONE_PRESSURE_PLATE.default_state);
     }
@@ -6841,11 +6883,23 @@ fn place_flag_panel(
     }
 }
 
-fn place_flag_braziers(sink: &mut impl BlockSink, fx: i32, ground: i32, fz: i32) {
+fn place_flag_braziers(sink: &mut impl BlockSink, plan: &TownPlan, fx: i32, ground: i32, fz: i32) {
     let off = crate::siege::FLAG_BRAZIER_OFFSET;
     for (dx, dz) in [(-off, -off), (-off, off), (off, -off), (off, off)] {
         let x = fx + dx;
         let z = fz + dz;
+        // Keep palms / garden timber; a brazier clear here left floating crowns.
+        if matches!(
+            plan.occ.kind(x, z),
+            CellKind::Green
+                | CellKind::Orchard
+                | CellKind::Farm
+                | CellKind::FarmEdge
+                | CellKind::Hedge
+                | CellKind::Building
+        ) {
+            continue;
+        }
         sink.put(x, ground, z, Block::STONE_BRICKS.default_state);
         sink.put(x, ground + 1, z, Block::CAMPFIRE.default_state);
         clear_above(sink, x, ground + 2, ground + 4, z);
@@ -7009,24 +7063,20 @@ fn place_building(
     z: i32,
     palette: &Palette,
 ) {
-    let wet_stilt = plan.palette.is_stilt() && ground < plan.heights.sea_level;
-    let planned_g = plan.heights.height(x, z) - 1;
+    let wet_stilt = plan.palette.is_stilt() && column_is_wet(ground, plan.heights.sea_level);
     let floor = if wet_stilt {
         plan.heights.sea_level + STILT_FLOOR_ABOVE_SEA
-    } else if lot.kind == BuildingKind::Windmill || lot.kind == BuildingKind::Barn {
-        mill_column_floor(plan, lot, x, z)
-            .clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
-            .clamp(planned_g - MAX_CUT, planned_g + MAX_CUT_FILL)
-    } else if (ground - planned_g).abs() <= MAX_CUT_FILL * 2 {
-        live_terrace_floor(ground).clamp(planned_g - MAX_CUT, planned_g + MAX_CUT_FILL)
     } else {
-        bay_terrace_floor(plan, lot, x, z)
+        // Same Y as `lot_stamp_floor` so split-level steps seal, then clamp
+        // to the snapped column so planner interpolation cannot lift a
+        // cottage +11 or cut a barn -12.
+        lot_stamp_floor(plan, lot, x, z).clamp(ground - MAX_CUT, ground + MAX_CUT_FILL)
     };
     if lot.kind == BuildingKind::Blacksmith
         && plan.has_scene(x, z, crate::scenes::SceneKind::PillagerStronghold)
     {
         place_stronghold_forge(sink, lot, x, floor, ground, z, palette);
-        if !palette.kind.is_stilt() {
+        if !wet_stilt {
             widen_piling(sink, plan, x, floor, ground, z, palette);
         }
         return;
@@ -7043,7 +7093,7 @@ fn place_building(
             sink.put(x, floor + 1, z, Block::ANVIL.default_state);
             sink.put(x, floor + 2, z, Block::CAMPFIRE.default_state);
         }
-        if !palette.kind.is_stilt() {
+        if !wet_stilt {
             widen_piling(sink, plan, x, floor, ground, z, palette);
         }
         return;
@@ -7077,7 +7127,7 @@ fn place_building(
         }
         _ => place_house(sink, plan, lot, x, floor, ground, z, palette),
     }
-    if !palette.kind.is_stilt() {
+    if !wet_stilt {
         widen_piling(sink, plan, x, floor, ground, z, palette);
     }
 }
@@ -7145,23 +7195,29 @@ fn place_house_in(
     z: i32,
     palette: &Palette,
 ) {
-    let exterior = if palette.kind.is_stilt() {
+    let sea = plan.map_or(63, |p| p.heights.sea_level);
+    let wet_stilt = palette.kind.is_stilt() && column_is_wet(ground, sea);
+    let exterior = if wet_stilt {
         ground
     } else {
         plan.map_or(ground, |p| {
             lowest_adjacent_outside(sink, p, lot, x, z, ground)
         })
     };
-    if palette.kind.is_stilt() {
+    if wet_stilt {
         place_stilt_post(sink, lot, x, floor, ground, z, palette);
-        let sea = plan.map_or(63, |p| p.heights.sea_level);
-        let bed = ground.min(sea).max(sink.floor_min() + 2);
-        for y in bed + 1..floor {
-            if sink
-                .get(x, y, z)
-                .is_none_or(pumpkin_data::BlockState::is_air)
-            {
-                sink.put(x, y, z, palette.fence);
+        // Perimeter stays posts + air/water so the undercroft reads as
+        // stilts. Interior crawl is fenced so the watertight flood cannot
+        // enter the living deck from below.
+        if !lot.rect.on_edge(x, z) {
+            let bed = ground.min(sea).max(sink.floor_min() + 2);
+            for y in bed + 1..floor {
+                if sink
+                    .get(x, y, z)
+                    .is_none_or(pumpkin_data::BlockState::is_air)
+                {
+                    sink.put(x, y, z, palette.fence);
+                }
             }
         }
     } else {
@@ -7416,7 +7472,7 @@ fn place_house_in(
             place_house_dormer(sink, lot, x, eaves, z, palette, pitch, desert);
         }
     }
-    if edge && !desert && !palette.kind.is_stilt() {
+    if edge && !desert && !wet_stilt {
         let gable_top = roof_y.max(eaves);
         for y in floor + 2..=gable_top {
             let here_air = sink
@@ -8912,26 +8968,11 @@ fn place_green(
         place_fortress_court(sink, plan, x, ground, z, palette);
         return;
     }
-    let y = if in_cathedral_city(plan, x, z) {
-        let terrace = grade_follow(ground, plan.heights.sea_level);
-        if (terrace - ground).abs() <= MAX_CUT_FILL {
-            terrace
-        } else {
-            ground
-        }
-    } else {
-        ground
-    };
-    if y > ground {
-        for yy in ground..y {
-            sink.put(x, yy, z, palette.cobble);
-        }
-    } else if y < ground {
-        clear_above(sink, x, y + 1, ground, z);
-    }
-    sink.put(x, y, z, palette.grass);
-    terrace_edge(sink, plan, x, y, z, palette);
-    clear_above(sink, x, y + 1, y + 4, z);
+    // Sit on the snapped dirt. Terracing greens carved open ground and
+    // left palm crowns floating above the cut.
+    sink.put(x, ground, z, palette.grass);
+    terrace_edge(sink, plan, x, ground, z, palette);
+    clear_above(sink, x, ground + 1, ground + 4, z);
     if plan
         .scene_at(x, z)
         .is_some_and(|scene| scene.kind == crate::scenes::SceneKind::LumberCamp)
@@ -9516,11 +9557,15 @@ fn place_boardwalk(
     sea: i32,
     palette: &Palette,
 ) {
-    let mut y = if ground < sea {
-        sea + 3
+    let mut y = if column_is_wet(ground, sea) {
+        sea.max(ground)
     } else {
-        ground.max(sea)
+        ground
     };
+    y = y.clamp(ground - MAX_CUT, ground + MAX_CUT_FILL);
+    if column_is_wet(ground, sea) {
+        y = y.max(sea);
+    }
     for dir in Dir::ALL {
         let nx = x + dir.dx();
         let nz = z + dir.dz();
@@ -9533,10 +9578,12 @@ fn place_boardwalk(
         }
         let ny = plan.heights.height(nx, nz);
         if ny > y + 1 {
-            y = ny - 1;
+            y = (ny - 1).min(ground + MAX_CUT_FILL);
         }
     }
-    let bed = ground.min(sea).max(sink.floor_min() + 2);
+    let bed = ground
+        .clamp(sea - MAX_CUT_FILL, sea)
+        .max(sink.floor_min() + 2);
     if (x + z) % 3 == 0 {
         for yy in bed..y {
             sink.put(x, yy, z, palette.log);
