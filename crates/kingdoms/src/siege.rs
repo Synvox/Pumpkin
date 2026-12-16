@@ -724,16 +724,22 @@ pub fn tick_flag_hold(
         };
     }
     if retake_ok {
-        retake = retake.saturating_add(delta);
         occupy = 0;
-        if retake >= hold && current.is_pillager() {
-            return HoldUpdate {
-                occupy_hold: 0,
-                retake_hold: 0,
-                captured: false,
-                retaken: true,
-                paused: false,
-            };
+        if current.is_pillager() {
+            retake = retake.saturating_add(delta);
+            if retake >= hold {
+                return HoldUpdate {
+                    occupy_hold: 0,
+                    retake_hold: 0,
+                    captured: false,
+                    retaken: true,
+                    paused: false,
+                };
+            }
+        } else {
+            // Already own the town. Holding the plate clears occupy;
+            // do not grow retake_hold (that meter used to run past HOLD_TICKS).
+            retake = 0;
         }
         return HoldUpdate {
             occupy_hold: occupy,
@@ -1407,6 +1413,60 @@ mod tests {
         }
         assert!(update.retaken);
         assert!(!update.captured);
+    }
+
+    #[test]
+    fn kingdom_holding_its_own_plate_does_not_grow_retake() {
+        let owner = TownOwner::Kingdom("alder".to_owned());
+        let mut hold = 0;
+        let mut update;
+        for _ in 0..(HOLD_TICKS * 10) {
+            update = tick_flag_hold(
+                &owner,
+                FlagPresence {
+                    attackers_on_plate: 0,
+                    defenders_on_plate: 8,
+                    attackers_near: 0,
+                    defenders_near: 8,
+                },
+                40,
+                hold,
+                3,
+                3,
+                1,
+            );
+            hold = update.retake_hold;
+            assert!(
+                !update.retaken,
+                "a kingdom-owned town is already held; retake must not flip"
+            );
+            assert_eq!(
+                update.occupy_hold, 0,
+                "defenders on their own plate clear occupy"
+            );
+            assert!(
+                update.retake_hold == 0,
+                "retake_hold must reset, not run past HOLD_TICKS (got {})",
+                update.retake_hold
+            );
+        }
+        assert_eq!(hold, 0);
+        let capped = tick_flag_hold(
+            &owner,
+            FlagPresence {
+                attackers_on_plate: 0,
+                defenders_on_plate: 8,
+                attackers_near: 0,
+                defenders_near: 8,
+            },
+            0,
+            HOLD_TICKS.saturating_mul(8),
+            3,
+            3,
+            1,
+        );
+        assert_eq!(capped.retake_hold, 0);
+        assert!(!capped.retaken);
     }
 
     #[test]

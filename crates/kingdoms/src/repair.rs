@@ -131,7 +131,28 @@ impl RepairScan {
     }
 }
 
+/// Restore jobs for punched air from the saved pre-punch block state.
+///
+/// The engines tick must not restamp town columns (`planned_column`) to learn
+/// this: that rebuild was a multi-second hitch when a trebuchet impact and a
+/// repair-by-diff landed together.
+#[must_use]
+pub fn jobs_from_saved_blocks(
+    hits: impl IntoIterator<Item = (i32, i32, i32, u16)>,
+) -> Vec<RepairJob> {
+    hits.into_iter()
+        .map(|(x, y, z, was)| RepairJob {
+            x,
+            y,
+            z,
+            state: was,
+            band: RepairBand::Wall as u8,
+        })
+        .collect()
+}
+
 /// Diff live blocks against the plan for `columns`. Caps the job queue.
+/// Stops stamping further columns once `cap` jobs are queued.
 #[must_use]
 pub fn collect_jobs(
     world: &World,
@@ -141,6 +162,9 @@ pub fn collect_jobs(
 ) -> RepairScan {
     let mut scan = RepairScan::default();
     for &(x, z, band) in columns {
+        if scan.jobs.len() >= cap {
+            break;
+        }
         if crate::siege::is_flag_column(plan.castle.flag, x, z) {
             continue;
         }
@@ -292,6 +316,51 @@ mod tests {
         if let (Some(w), Some(h)) = (first_wall, first_house) {
             assert!(w < h, "walls before houses");
         }
+    }
+
+    #[test]
+    fn punch_repair_enqueue_stays_off_the_engines_tick() {
+        use std::time::Instant;
+        // Barrel extras: radius 2, depth 5 → 5×5×6 = 150 cells.
+        let mut hits = Vec::new();
+        for z in -2..=2 {
+            for x in -2..=2 {
+                for y in 75..=80 {
+                    hits.push((x, y, z, 12u16));
+                }
+            }
+        }
+        let t0 = Instant::now();
+        let jobs = jobs_from_saved_blocks(hits);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(jobs.len(), 150);
+        assert!(
+            ms < 5.0,
+            "saved-state punch repair must stay tiny on the engines tick: ms={ms}"
+        );
+        let origin = town_in_cell(3, 0, 0);
+        let grid = HeightGrid::synthetic_slope(
+            origin.x - 360,
+            origin.z - 360,
+            origin.x + 360,
+            origin.z + 360,
+            8,
+            70,
+            8,
+            4,
+        );
+        let plan = build_plan(3, origin, grid, PaletteKind::Oak);
+        let scene = scene();
+        let wall = scene.wall();
+        assert!(!wall.is_empty());
+        let t_stamp = Instant::now();
+        let stamped = crate::stamp::planned_column(&plan, wall[0][0], wall[0][1]).len();
+        let stamp_ms = t_stamp.elapsed().as_secs_f64() * 1000.0;
+        assert!(stamped > 0, "wall column must have planned blocks");
+        assert!(
+            ms * 10.0 < stamp_ms || ms < 1.0,
+            "restamping one wall column is the old hitch class (stamp_ms={stamp_ms} cheap_ms={ms} blocks={stamped}); engines must use saved state"
+        );
     }
 
     #[test]

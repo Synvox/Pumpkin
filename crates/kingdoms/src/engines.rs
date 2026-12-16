@@ -330,13 +330,23 @@ pub fn tick_shot(world: &Arc<World>, shot: &mut TrebShot, keep: Rect) -> Option<
     }
     if shot.explosive {
         despawn_shot(world, shot);
-        world.explode(
-            Vector3::new(shot.x, shot.y, shot.z),
-            4.0,
-            pumpkin_core::world::explosion::ExplosionInteraction::Tnt,
+        let top = shot.target_y.floor() as i32;
+        let hits = collect_punch_hits_r(
+            world,
+            shot.x.floor() as i32,
+            shot.z.floor() as i32,
+            keep,
+            top,
+            IMPACT_RADIUS + crate::blast::BARREL_EXTRA_RADIUS,
+            IMPACT_DEPTH + crate::blast::BARREL_EXTRA_DEPTH,
         );
-        tracing::info!(x = shot.x, z = shot.z, "kingdoms barrel trebuchet impact");
-        return Some(Vec::new());
+        tracing::info!(
+            x = shot.x,
+            z = shot.z,
+            cleared = hits.len(),
+            "kingdoms barrel trebuchet impact"
+        );
+        return Some(hits);
     }
     let top = shot.target_y.floor() as i32;
     let hits = collect_punch_hits_r(

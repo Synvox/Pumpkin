@@ -19,8 +19,9 @@ pub const BUCKET: i32 = 16;
 pub const CHUNK_BLOCKS: f64 = 16.0;
 /// Max `navigator.set_progress` calls the director will start this tick.
 pub const DEFAULT_PATH_CAP: u32 = 48;
-/// Follow / acquire radius in blocks.
-pub const ACQUIRE_RANGE: f64 = 28.0;
+/// Follow / acquire radius in blocks. Roomier in-town streets (gap 4–5) need
+/// this to see across a street and the next lot, not only a packed funnel.
+pub const ACQUIRE_RANGE: f64 = 40.0;
 /// Pillagers this close to a gate raise the town alarm.
 pub const ALARM_RANGE: f64 = 48.0;
 /// Idle civilians / guards farther than this from every player sleep.
