@@ -120,7 +120,7 @@ fn strip_feature_vegetation(
     // Fancy oak / 2×2 spruce hang side logs well above ground on neighbour
     // columns, where `surface` is dirt not canopy. Match TREE_STRIP height.
     let top = surface.max(planned) + 32;
-    let dirt = snap_through_canopy(ctx, x, surface - 1, z);
+    let dirt = snap_through_canopy(ctx, x, surface - 1, z, planned.saturating_sub(1));
     // Snap can stop on a tall canopy. Always also strip from the planner
     // grade so leftover trunks on Farm / Road / TownWall are aired.
     let grade_from = planned.saturating_sub(4);
@@ -293,29 +293,26 @@ pub fn stamp_column(
     // never lower it to the interpolated planner sea (that cut mangrove
     // hummocks and buried walls in caves).
     let canopy = ground;
-    ground = snap_through_canopy(sink, x, canopy, z).max(sink.floor_min() + 3);
     let planned = plan.heights.height(x, z).max(sea);
+    let fallback = (planned - 1).max(sink.floor_min() + 3);
+    ground = snap_through_canopy(sink, x, canopy, z, fallback);
     if plan.strips_trees(x, z) {
         let top = canopy.max(planned);
         let desert = plan.palette == PaletteKind::Sandstone
             || biome.is_some_and(|b| PaletteKind::from_biome(b) == PaletteKind::Sandstone);
-        let from = if ground > planned + 8 {
-            planned.max(sink.floor_min() + 4)
-        } else {
-            ground + 1
-        };
+        // Only air vanilla trees. Clearing every block from `planned` cut
+        // real oak hillsides down toward the step-8 grid (oak33 11.6%).
+        let tree_from = ground.min(planned).max(sink.floor_min() + 4);
+        strip_tree_column(sink, x, tree_from, top.max(sea) + 56, z);
         if desert {
-            clear_above(sink, x, from, top.max(sea) + 8, z);
+            clear_above(sink, x, ground + 1, ground + 8, z);
         } else if ground < sea && stilt_keeps_water(plan, kind) {
             clear_above(sink, x, sea + 1, top.max(sea) + 24, z);
             for y in ground + 1..=sea {
                 sink.put(x, y, z, Block::WATER.default_state);
             }
-        } else {
-            clear_above(sink, x, from, top + 56, z);
         }
-        // Tree is gone; walk from the old canopy Y down to dirt.
-        ground = snap_through_canopy(sink, x, canopy, z).max(sink.floor_min() + 3);
+        ground = snap_through_canopy(sink, x, canopy, z, fallback);
     }
     let natural = ground;
     let actually_wet = natural < sea;
@@ -324,33 +321,45 @@ pub fn stamp_column(
         ground = sea + 1;
     }
     let floor = live_terrace_floor(ground);
-    if occupy_raises(kind) && !stilt_keeps_water(plan, kind) {
-        let cap = if is_cathedral_mass(kind) || kind == CellKind::CathedralButtress {
-            ground + 56
-        } else if kind == CellKind::WindSail {
-            ground + 36
-        } else if matches!(
-            kind,
-            CellKind::MineHead
-                | CellKind::MineRail
-                | CellKind::MineSpoil
-                | CellKind::MineAdit
-                | CellKind::Ruin
-                | CellKind::Burnt
-                | CellKind::TourneyList
-                | CellKind::TourneyStand
-                | CellKind::Quay
-                | CellKind::Crane
-                | CellKind::Breakwater
-                | CellKind::SiegeTrench
-                | CellKind::CityDitch
-        ) || plan.strips_trees(x, z)
-        {
-            ground + 40
+    if occupy_raises(kind) {
+        // Stilt houses skipped this clear, so a neighbour eave stamped on an
+        // earlier column stayed as a floating roof stair (seed 11 taverns).
+        // Only air above the water or the snapped dirt, never the hillside.
+        let (from, cap) = if stilt_keeps_water(plan, kind) {
+            if ground < sea {
+                (sea + 1, sea + 40)
+            } else {
+                (ground + 1, ground + 40)
+            }
         } else {
-            ground + 28
+            let cap = if is_cathedral_mass(kind) || kind == CellKind::CathedralButtress {
+                ground + 56
+            } else if kind == CellKind::WindSail {
+                ground + 36
+            } else if matches!(
+                kind,
+                CellKind::MineHead
+                    | CellKind::MineRail
+                    | CellKind::MineSpoil
+                    | CellKind::MineAdit
+                    | CellKind::Ruin
+                    | CellKind::Burnt
+                    | CellKind::TourneyList
+                    | CellKind::TourneyStand
+                    | CellKind::Quay
+                    | CellKind::Crane
+                    | CellKind::Breakwater
+                    | CellKind::SiegeTrench
+                    | CellKind::CityDitch
+            ) || plan.strips_trees(x, z)
+            {
+                ground + 40
+            } else {
+                ground + 28
+            };
+            (ground + 1, cap)
         };
-        clear_above(sink, x, ground + 1, cap, z);
+        clear_above(sink, x, from, cap, z);
     }
     if matches!(
         kind,
@@ -979,19 +988,15 @@ fn is_swamp_bed(id: pumpkin_data::BlockId) -> bool {
         || id == Block::MUDDY_MANGROVE_ROOTS.id
 }
 
-/// Highest dirt/mud/sand/water at or below `ground`, skipping canopy and
-/// our own masonry. Never returns the leaf Y we started on: that stamped
-/// houses at canopy and filled mud-brick towers down to the swamp.
-fn snap_through_canopy(sink: &impl BlockSink, x: i32, ground: i32, z: i32) -> i32 {
-    let floor = (ground - 80).max(sink.floor_min() + 3);
-    let mut y = ground;
+/// Highest dirt/mud/sand/water at or below `start`. Skips canopy and masonry.
+/// If nothing is found, returns `fallback` (planner dirt), never the leaf Y.
+fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallback: i32) -> i32 {
+    let limit = (start - 80).max(sink.floor_min() + 3);
+    let mut y = start;
     let mut air_run = 0i32;
-    while y > floor {
+    while y > limit {
         let Some(state) = sink.get(x, y, z) else {
-            if y == ground {
-                return ground;
-            }
-            break;
+            return fallback;
         };
         let id = Block::from_state_id(state.id).id;
         if is_swamp_bed(id) || is_soft_ground(id) {
@@ -1008,8 +1013,19 @@ fn snap_through_canopy(sink: &impl BlockSink, x: i32, ground: i32, z: i32) -> i3
         air_run = 0;
         y -= 1;
     }
-    // Still in canopy. Caller strips the tree and snaps again.
-    ground
+    fallback
+}
+
+fn strip_tree_column(sink: &mut impl BlockSink, x: i32, from: i32, to: i32, z: i32) {
+    let air = Block::AIR.default_state;
+    for y in from..=to {
+        let Some(state) = sink.get(x, y, z) else {
+            continue;
+        };
+        if is_vanilla_tree_part(Block::from_state_id(state.id).id) {
+            sink.put(x, y, z, air);
+        }
+    }
 }
 
 fn is_soft_ground(id: pumpkin_data::BlockId) -> bool {
@@ -1206,6 +1222,8 @@ pub(crate) fn lot_stamp_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32) -> i32
 }
 
 /// Living floor: 1-2 terrace per 4-block bay, clamped to snapped dirt.
+/// Per-column `live_terrace_floor` steps more, but adjacent floors then
+/// differ by more than 2 and the watertight flood leaks cottages.
 fn living_floor(plan: &TownPlan, lot: &Lot, x: i32, z: i32, ground: i32) -> i32 {
     let sea = plan.heights.sea_level;
     if plan.palette.is_stilt() && column_is_wet(ground, sea) {
@@ -1287,8 +1305,8 @@ fn lowest_adjacent_outside(
                 continue;
             }
             let planned = plan.heights.height(nx, nz).saturating_sub(1);
-            let real = snap_through_canopy(sink, nx, planned.max(ground) + 8, nz);
-            lo = lo.min(planned).min(real);
+            let real = snap_through_canopy(sink, nx, planned.max(ground) + 8, nz, planned);
+            lo = lo.min(real);
         }
     }
     lo
@@ -1318,26 +1336,33 @@ fn foundation_capped(
     let start = (ground.min(floor) - 2).max(sink.floor_min() + 2);
     let visible_cap = exterior + MAX_FOUNDATION;
     let plinth = floor.min(ground + MAX_FOUNDATION).min(visible_cap);
-    let end = (plinth - 1).max(start);
-    for y in start..=end {
-        let mossy = (x + z + y) % 8 == 0;
-        sink.put(x, y, z, palette.foundation(mossy));
+    let end = (plinth - 1).max(start).min(visible_cap);
+    if start <= end {
+        for y in start..=end {
+            let mossy = (x + z + y) % 8 == 0;
+            sink.put(x, y, z, palette.foundation(mossy));
+        }
     }
     if floor > plinth {
+        // Never fill from a downhill neighbour up to a canopy-high floor.
+        // That was stilt house 120's dirt shaft to y147.
+        let fill_from = plinth.max(ground.min(floor) - 2);
         let fill_to = if seal_to_floor {
             floor
         } else {
             floor.min(ground + MAX_CUT_FILL)
         };
-        for y in plinth..fill_to {
-            let block = if y <= visible_cap {
-                palette.foundation((x + z + y) % 8 == 0)
-            } else if seal_to_floor {
-                Block::DIRT.default_state
-            } else {
-                palette.foundation((x + z + y) % 8 == 0)
-            };
-            sink.put(x, y, z, block);
+        if fill_from < fill_to {
+            for y in fill_from..fill_to {
+                let block = if y <= visible_cap {
+                    palette.foundation((x + z + y) % 8 == 0)
+                } else if seal_to_floor {
+                    Block::DIRT.default_state
+                } else {
+                    palette.foundation((x + z + y) % 8 == 0)
+                };
+                sink.put(x, y, z, block);
+            }
         }
     }
     if ground > floor + MAX_CUT {
@@ -7569,7 +7594,14 @@ fn place_split_level_step(
         if !r.contains(nx, nz) {
             continue;
         }
-        let ng = snap_through_canopy(sink, nx, floor + 8, nz).max(sink.floor_min() + 3);
+        let ng = snap_through_canopy(
+            sink,
+            nx,
+            floor + 8,
+            nz,
+            plan.heights.height(nx, nz).saturating_sub(1),
+        )
+        .max(sink.floor_min() + 3);
         let nf = living_floor(plan, lot, nx, nz, ng);
         let step = floor - nf;
         // Only a 1-2 block terrace. A raw planner-vs-snap gap used to dump
