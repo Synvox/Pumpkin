@@ -703,6 +703,13 @@ pub fn stamp_column(
         }
         CellKind::Eave => place_eave(sink, plan, x, floor, ground, z, &palette),
         CellKind::Hedge => {
+            strip_open_ground_clutter(
+                sink,
+                x,
+                if actually_wet { sea + 1 } else { ground + 1 },
+                canopy.max(ground).max(sea) + 24,
+                z,
+            );
             sink.put(x, ground, z, palette.grass);
             sink.put(x, ground + 1, z, palette.leaves);
             sink.put(x, ground + 2, z, palette.leaves);
@@ -911,7 +918,16 @@ pub fn stamp_column(
             place_lighthouse(sink, plan, x, ground, z, plan.heights.sea_level, &palette);
         }
         CellKind::Shrine => place_shrine(sink, plan, x, ground, z, &palette),
-        CellKind::FieldWall => place_field_wall(sink, plan, x, ground, z, &palette),
+        CellKind::FieldWall => {
+            strip_open_ground_clutter(
+                sink,
+                x,
+                if actually_wet { sea + 1 } else { ground + 1 },
+                canopy.max(ground).max(sea) + 24,
+                z,
+            );
+            place_field_wall(sink, plan, x, ground, z, &palette);
+        }
         CellKind::FlagPlinth => place_flag_plinth(sink, plan, x, ground, z),
         CellKind::CityDitch => place_city_ditch(sink, plan, x, ground, z, &palette),
         CellKind::StandingStone => place_standing_stone(sink, plan, x, ground, z, &palette),
@@ -1066,6 +1082,7 @@ fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallba
     let limit = (start - 192).max(sink.floor_min() + 3);
     let mut y = start;
     let mut air_run = 0i32;
+    let mut saw_canopy = false;
     while y > limit {
         let Some(state) = sink.get(x, y, z) else {
             return fallback;
@@ -1076,7 +1093,10 @@ fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallba
         }
         if state.is_air() {
             air_run += 1;
-            if air_run > 16 {
+            // Hanging fancy-oak / mangrove leaves sit ~8-24 above dirt.
+            // Aborting at 16 left timber 174 at the planner Y (+23).
+            let max_air = if saw_canopy { 28 } else { 16 };
+            if air_run > max_air {
                 return fallback;
             }
             y -= 1;
@@ -1084,14 +1104,14 @@ fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallba
         }
         air_run = 0;
         if is_vanilla_tree_part(id) || is_scatter_plant(id) || !state.is_full_cube() {
+            saw_canopy |= is_vanilla_tree_part(id);
             y -= 1;
             continue;
         }
-        // Stamp leftover dirt/podzol sitting on the lawn is one block high.
-        if is_loose_dirt(id)
-            && sink
-                .get(x, y - 1, z)
-                .is_some_and(|below| Block::from_state_id(below.id).id == Block::GRASS_BLOCK.id)
+        // One-block leftover on the lawn (dirt, cobble, snow) is not the hill.
+        if sink
+            .get(x, y - 1, z)
+            .is_some_and(|below| Block::from_state_id(below.id).id == Block::GRASS_BLOCK.id)
         {
             y -= 1;
             continue;
@@ -1113,13 +1133,6 @@ fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallba
         return y;
     }
     fallback
-}
-
-fn is_loose_dirt(id: pumpkin_data::BlockId) -> bool {
-    id == Block::DIRT.id
-        || id == Block::COARSE_DIRT.id
-        || id == Block::PODZOL.id
-        || id == Block::ROOTED_DIRT.id
 }
 
 fn strip_tree_column(sink: &mut impl BlockSink, x: i32, from: i32, to: i32, z: i32) {
@@ -1464,7 +1477,7 @@ fn lowest_adjacent_outside(
                 continue;
             }
             let planned = plan.heights.height(nx, nz).saturating_sub(1);
-            let real = snap_through_canopy(sink, nx, planned.max(ground) + 8, nz, planned);
+            let real = snap_through_canopy(sink, nx, planned.max(ground) + 16, nz, planned);
             lo = lo.min(real);
         }
     }
