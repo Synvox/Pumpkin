@@ -1182,6 +1182,69 @@ fn snap_past_constructed_plinth(
     fallback
 }
 
+fn is_deck_or_root(id: pumpkin_data::BlockId) -> bool {
+    id == Block::OAK_PLANKS.id
+        || id == Block::SPRUCE_PLANKS.id
+        || id == Block::MANGROVE_PLANKS.id
+        || id == Block::DARK_OAK_PLANKS.id
+        || id == Block::OAK_SLAB.id
+        || id == Block::SPRUCE_SLAB.id
+        || id == Block::MANGROVE_SLAB.id
+        || id == Block::DARK_OAK_SLAB.id
+        || id == Block::OAK_FENCE.id
+        || id == Block::SPRUCE_FENCE.id
+        || id == Block::MANGROVE_FENCE.id
+        || id == Block::MANGROVE_ROOTS.id
+        || id == Block::MUDDY_MANGROVE_ROOTS.id
+}
+
+/// Neighbour grade for a house plinth: mud/dirt/water, not a boardwalk or root.
+fn snap_outside_natural(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallback: i32) -> i32 {
+    let limit = (start - 48).max(sink.floor_min() + 3);
+    let mut y = start;
+    let mut air_run = 0i32;
+    while y > limit {
+        let Some(state) = sink.get(x, y, z) else {
+            return fallback;
+        };
+        let id = Block::from_state_id(state.id).id;
+        if id == Block::WATER.id || id == Block::BUBBLE_COLUMN.id {
+            return y;
+        }
+        if state.is_air() {
+            air_run += 1;
+            if air_run > 40 {
+                return fallback;
+            }
+            y -= 1;
+            continue;
+        }
+        air_run = 0;
+        if is_vanilla_tree_part(id)
+            || is_scatter_plant(id)
+            || is_constructed_plinth(id)
+            || is_deck_or_root(id)
+            || !state.is_full_cube()
+        {
+            y -= 1;
+            continue;
+        }
+        if is_natural_ground(id) {
+            return y;
+        }
+        y -= 1;
+    }
+    fallback
+}
+
+fn terrain_fill(palette: &Palette) -> &'static BlockState {
+    if palette.kind.is_stilt() {
+        Block::MUD.default_state
+    } else {
+        Block::DIRT.default_state
+    }
+}
+
 fn strip_tree_column(sink: &mut impl BlockSink, x: i32, from: i32, to: i32, z: i32) {
     let air = Block::AIR.default_state;
     for y in from..=to {
@@ -1515,6 +1578,7 @@ fn lowest_adjacent_outside(
     z: i32,
     ground: i32,
 ) -> i32 {
+    let sea = plan.heights.sea_level;
     let mut lo = ground;
     for dir in Dir::ALL {
         for step in 1..=2 {
@@ -1524,8 +1588,9 @@ fn lowest_adjacent_outside(
                 continue;
             }
             let planned = plan.heights.height(nx, nz).saturating_sub(1);
-            let real = snap_through_canopy(sink, nx, planned.max(ground) + 16, nz, planned);
-            let real = snap_past_constructed_plinth(sink, nx, real, nz, real);
+            let start = ground.max(planned).max(sea) + 8;
+            let fallback = planned.min(ground);
+            let real = snap_outside_natural(sink, nx, start, nz, fallback);
             lo = lo.min(real);
         }
     }
@@ -1584,14 +1649,12 @@ fn foundation_capped(
         if fill_from < fill_to {
             for y in fill_from..fill_to {
                 // Visible plinth is 3 against the lowest outside ground.
-                // Above that, meet the hill with dirt so a downhill face
-                // is not a 4-6 stone wall. Do not raise the floor.
-                let block = if y <= visible_cap {
-                    palette.foundation((x + z + y) % 8 == 0)
+                // Above that, mud or dirt so a downhill face is not masonry.
+                if y <= visible_cap {
+                    sink.put(x, y, z, palette.foundation((x + z + y) % 8 == 0));
                 } else {
-                    Block::DIRT.default_state
-                };
-                sink.put(x, y, z, block);
+                    sink.put(x, y, z, terrain_fill(palette));
+                }
             }
         }
     }
@@ -1661,15 +1724,17 @@ fn widen_piling(
         if y <= visible_cap {
             sink.put(x, y, z, palette.foundation(y <= sea));
         } else {
-            sink.put(x, y, z, Block::DIRT.default_state);
+            sink.put(x, y, z, terrain_fill(palette));
         }
     }
-    // WFC houses keep every solid inside the lot, including stilts.
-    if plan
-        .lots
-        .iter()
-        .find(|lot| lot.id == plan.occ.lot(x, z))
-        .is_some_and(|lot| lot.wfc.is_some())
+    // Do not stamp masonry onto neighbouring open ground. WFC houses also
+    // keep every solid inside the lot, including stilts.
+    if plan.palette.is_stilt()
+        || plan
+            .lots
+            .iter()
+            .find(|lot| lot.id == plan.occ.lot(x, z))
+            .is_some_and(|lot| lot.wfc.is_some())
     {
         return;
     }
