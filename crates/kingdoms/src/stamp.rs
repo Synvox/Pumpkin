@@ -1147,7 +1147,6 @@ fn is_constructed_plinth(id: pumpkin_data::BlockId) -> bool {
         || id == Block::CHISELED_STONE_BRICKS.id
         || id == Block::MUD_BRICKS.id
         || id == Block::BRICKS.id
-        || id == Block::PACKED_MUD.id
         || id == Block::CUT_SANDSTONE.id
         || id == Block::SMOOTH_SANDSTONE.id
         || id == Block::CUT_RED_SANDSTONE.id
@@ -1577,6 +1576,7 @@ fn lowest_adjacent_outside(
     x: i32,
     z: i32,
     ground: i32,
+    floor: i32,
 ) -> i32 {
     let sea = plan.heights.sea_level;
     let mut lo = ground;
@@ -1588,13 +1588,45 @@ fn lowest_adjacent_outside(
                 continue;
             }
             let planned = plan.heights.height(nx, nz).saturating_sub(1);
-            let start = ground.max(planned).max(sea) + 8;
-            let fallback = planned.min(ground);
-            let real = snap_outside_natural(sink, nx, start, nz, fallback);
+            lo = lo.min(planned);
+            let start = floor.max(ground).max(planned).max(sea) + 4;
+            let real = snap_outside_natural(sink, nx, start, nz, planned);
             lo = lo.min(real);
         }
     }
     lo
+}
+
+/// Replace masonry under a wall line above the third course, so a downhill
+/// face is mud or dirt rather than a 6-16 brick plinth.
+fn shave_wall_foundation(
+    sink: &mut impl BlockSink,
+    plan: &TownPlan,
+    lot: &Lot,
+    x: i32,
+    floor: i32,
+    ground: i32,
+    z: i32,
+    palette: &Palette,
+) {
+    if !lot.rect.on_edge(x, z) {
+        return;
+    }
+    let outside = lowest_adjacent_outside(sink, plan, lot, x, z, ground, floor);
+    let cap = outside + MAX_FOUNDATION;
+    if cap + 1 >= floor {
+        return;
+    }
+    for y in (cap + 1)..floor {
+        let Some(state) = sink.get(x, y, z) else {
+            sink.put(x, y, z, terrain_fill(palette));
+            continue;
+        };
+        let id = Block::from_state_id(state.id).id;
+        if is_constructed_plinth(id) {
+            sink.put(x, y, z, terrain_fill(palette));
+        }
+    }
 }
 
 fn foundation(
@@ -1697,7 +1729,7 @@ fn widen_piling(
     }
     let lot = plan.lots.iter().find(|lot| lot.id == plan.occ.lot(x, z));
     let exterior = lot.map_or(ground, |lot| {
-        lowest_adjacent_outside(sink, plan, lot, x, z, ground)
+        lowest_adjacent_outside(sink, plan, lot, x, z, ground, floor)
     });
     let foot = bed.max(sink.floor_min() + 2);
     let visible_cap = exterior + MAX_FOUNDATION;
@@ -7467,6 +7499,7 @@ fn place_building(
         place_stronghold_forge(sink, lot, x, floor, ground, z, palette);
         if !wet_stilt {
             widen_piling(sink, plan, x, floor, ground, z, palette);
+            shave_wall_foundation(sink, plan, lot, x, floor, ground, z, palette);
         }
         return;
     }
@@ -7484,6 +7517,7 @@ fn place_building(
         }
         if !wet_stilt {
             widen_piling(sink, plan, x, floor, ground, z, palette);
+            shave_wall_foundation(sink, plan, lot, x, floor, ground, z, palette);
         }
         return;
     }
@@ -7518,6 +7552,7 @@ fn place_building(
     }
     if !wet_stilt {
         widen_piling(sink, plan, x, floor, ground, z, palette);
+        shave_wall_foundation(sink, plan, lot, x, floor, ground, z, palette);
     }
 }
 
@@ -7590,7 +7625,7 @@ fn place_house_in(
         ground
     } else {
         plan.map_or(ground, |p| {
-            lowest_adjacent_outside(sink, p, lot, x, z, ground)
+            lowest_adjacent_outside(sink, p, lot, x, z, ground, floor)
         })
     };
     if wet_stilt {
