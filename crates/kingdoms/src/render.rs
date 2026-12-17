@@ -14,7 +14,8 @@ use crate::plan::TownPlan;
 use crate::scenes::SceneKind;
 use crate::siege::FLAG_MAST_FENCES;
 use crate::stamp::{
-    BlockSink, VolumeSink, fill_volume, fortress_court_heights, ridge_floor, stamp_wfc_preview,
+    BlockSink, GradeReport, VolumeSink, fill_volume, fortress_court_heights, grade_report,
+    ridge_floor, stamp_wfc_preview,
 };
 use crate::wfc::{WfcArchetype, WfcCollapse};
 
@@ -647,6 +648,7 @@ fn artifact_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = vec![
         std::path::PathBuf::from("/opt/cursor/artifacts"),
         std::path::PathBuf::from("/cursor/stores/self/artifacts"),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts"),
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("artifacts"),
@@ -656,6 +658,12 @@ fn artifact_dirs() -> Vec<std::path::PathBuf> {
         dir.is_dir()
     });
     dirs
+}
+
+/// Seeds whose cells sit on real hills, used for terrain-following review.
+#[must_use]
+pub fn hilly_theme_cases() -> [(u64, i32, i32); 5] {
+    [(33, -1, 0), (18, 0, 0), (32, 0, 1), (3, -1, 0), (12, 1, 1)]
 }
 
 /// Round 40 review set: bandit war camp aerial, eye-level and tent cutaway.
@@ -940,15 +948,14 @@ fn preview_lot_floor(lot: &Lot) -> i32 {
     ) {
         return 63 + crate::stamp::STILT_FLOOR_ABOVE_SEA;
     }
-    let mut sum = 0i32;
-    let mut n = 0i32;
+    let mut lo = i32::MAX;
     for z in lot.rect.min_z..=lot.rect.max_z {
         for x in lot.rect.min_x..=lot.rect.max_x {
-            sum += 72 + (x - 4) / 3 + (z - 4) / 4;
-            n += 1;
+            let y = 72 + (x - 4) / 3 + (z - 4) / 4;
+            lo = lo.min(y - y.rem_euclid(2));
         }
     }
-    (sum / n.max(1)).max(64)
+    lo.max(64)
 }
 
 /// Round 42 review set: one iso and street view per biome theme, interiors, contact sheets.
@@ -1069,6 +1076,113 @@ pub fn write_round42_spacing_renders(
         stats.report(),
     )?;
     Ok(())
+}
+
+/// Terrain-following review: natural / stamped / cut-fill, high iso, 512 crop.
+pub fn write_round45_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let theme = plan.palette.label();
+    let crop = plan.town.inflate(48);
+    let natural = render_natural_rect(plan, crop, 2);
+    let stamped = render_topdown_rect_at(plan, volume, crop, 2);
+    let diff = render_cutfill_rect(plan, volume, crop, 2);
+    let panel = stitch_panels(
+        &[&natural, &stamped, &diff],
+        &["natural", "stamped", "cut-fill"],
+    );
+    save(
+        &out_dir.join(format!("{stem}-{theme}-grade-panel.png")),
+        &panel,
+    )?;
+    save(
+        &out_dir.join(format!("{stem}-{theme}-iso.png")),
+        &render_iso_true_height(
+            plan,
+            volume,
+            crop.min_x,
+            crop.min_z,
+            crop.max_x,
+            crop.max_z,
+            Some(&format!("{theme} · high iso on real hills")),
+            0,
+        ),
+    )?;
+    let grade = grade_report(plan, volume);
+    std::fs::write(
+        out_dir.join(format!("{stem}-{theme}-grade.txt")),
+        grade_artifact_report(plan, &grade),
+    )?;
+    let lots: Vec<&Lot> = plan.lots.iter().collect();
+    let (eye_x, eye_z) = wfc_street_stand(plan, &lots);
+    write_eye_level_road(
+        plan,
+        volume,
+        out_dir,
+        &format!("{stem}-{theme}-street"),
+        eye_x,
+        eye_z,
+        &format!("Street · {theme} house bases"),
+    )?;
+    Ok(())
+}
+
+/// 512×512 top-down with a 64-block grid, contours, and spacing legend.
+pub fn write_round45_spacing_renders(
+    plan: &TownPlan,
+    volume: &VolumeSink,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let theme = plan.palette.label();
+    let (cx, cz) = plan.town.center();
+    let size = 512;
+    let half = size / 2;
+    let rect = Rect::new(cx - half, cz - half, cx + half - 1, cz + half - 1);
+    let stats = spacing_stats(plan, rect);
+    let grade = grade_report(plan, volume);
+    let mut aerial = render_topdown_rect_at(plan, volume, rect, 2);
+    overlay_block_grid(&mut aerial, rect, 2, 64);
+    let sat = truncate_label(&stats.satellite, 28);
+    let legend = format!(
+        "{theme} 512  grid 64  contours 4\nin-town lots {} gap med {} min {} street med {}\nopen {}%  cut/fill {}/{}  slope-rej {}  sat {sat}",
+        stats.in_town_lots,
+        stats.in_town_median_gap,
+        stats.min_gap,
+        stats.in_town_median_street,
+        grade.open_ground_changed_pct(),
+        grade.max_lot_cut,
+        grade.max_lot_fill,
+        plan.slope_rejects,
+    );
+    blit_label(&mut aerial, &legend);
+    save(
+        &out_dir.join(format!("{stem}-{theme}-wide-topdown.png")),
+        &aerial,
+    )?;
+    std::fs::write(
+        out_dir.join(format!("{stem}-{theme}-spacing.txt")),
+        format!(
+            "{}grade\n{}",
+            stats.report(),
+            grade_artifact_report(plan, &grade)
+        ),
+    )?;
+    Ok(())
+}
+
+fn grade_artifact_report(plan: &TownPlan, grade: &GradeReport) -> String {
+    format!(
+        "theme {}\nslope rejects {}\n{}",
+        plan.palette.label(),
+        plan.slope_rejects,
+        grade.render()
+    )
 }
 
 struct SpacingStats {
@@ -3938,71 +4052,42 @@ fn ray_hit(
     None
 }
 
-/// Top-down map: block color plus a simple hillshade.
+/// Top-down map: block color plus a strong hillshade and 4-block contours.
 #[must_use]
 pub fn render_topdown(plan: &TownPlan, volume: &VolumeSink) -> RgbImage {
-    let w = plan.bounds.width() as u32;
-    let h = plan.bounds.depth() as u32;
-    let scale = 3u32;
-    let mut raw: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w, h);
-    for z in plan.bounds.min_z..=plan.bounds.max_z {
-        for x in plan.bounds.min_x..=plan.bounds.max_x {
-            let px = (x - plan.bounds.min_x) as u32;
-            let pz = (z - plan.bounds.min_z) as u32;
-            let Some((y, state)) = volume.top(x, z) else {
-                raw.put_pixel(px, pz, Rgb([20, 20, 30]));
-                continue;
-            };
-            let n = volume.top(x, z - 1).map_or(y, |(ny, _)| ny);
-            let wgt = volume.top(x - 1, z).map_or(y, |(ny, _)| ny);
-            let slope = (n - y) as f32 * 0.12 + (wgt - y) as f32 * 0.08;
-            let height_term = ((y - plan.heights.sea_level) as f32) * 0.008;
-            raw.put_pixel(px, pz, shade(block_rgb(state), 0.92 + slope + height_term));
-        }
-    }
-    let mut scaled = ImageBuffer::new(w * scale, h * scale);
-    for y in 0..h {
-        for x in 0..w {
-            let p = *raw.get_pixel(x, y);
-            for sy in 0..scale {
-                for sx in 0..scale {
-                    scaled.put_pixel(x * scale + sx, y * scale + sy, p);
-                }
-            }
-        }
-    }
-    scaled
+    render_topdown_rect_at(plan, volume, plan.bounds, 3)
 }
 
 fn render_topdown_rect(plan: &TownPlan, volume: &VolumeSink, rect: Rect) -> RgbImage {
     render_topdown_rect_at(plan, volume, rect, 6)
 }
 
-fn render_topdown_rect_at(
-    plan: &TownPlan,
-    volume: &VolumeSink,
-    rect: Rect,
-    scale: u32,
-) -> RgbImage {
-    let w = rect.width() as u32;
-    let h = rect.depth() as u32;
+const CONTOUR_STEP: i32 = 4;
+
+fn volume_y(volume: &VolumeSink, x: i32, z: i32, fallback: i32) -> i32 {
+    volume.top(x, z).map_or(fallback, |(y, _)| y)
+}
+
+fn lambert_hillshade(n: i32, s: i32, e: i32, w: i32) -> f32 {
+    let dzdx = (e - w) as f32 * 0.5;
+    let dzdz = (n - s) as f32 * 0.5;
+    let nx = -dzdx;
+    let ny = 1.6;
+    let nz = -dzdz;
+    let inv = (nx * nx + ny * ny + nz * nz).sqrt().max(1.0e-4);
+    // Light from the north-west, 45°.
+    (nx * 0.5 + ny * 0.75 + nz * 0.45) / inv
+}
+
+fn contour_edge(y: i32, n: i32, w: i32) -> bool {
+    let band = y.div_euclid(CONTOUR_STEP);
+    band != n.div_euclid(CONTOUR_STEP) || band != w.div_euclid(CONTOUR_STEP)
+}
+
+fn scale_raw(raw: &RgbImage, scale: u32) -> RgbImage {
     let scale = scale.max(1);
-    let mut raw: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w.max(1), h.max(1));
-    for z in rect.min_z..=rect.max_z {
-        for x in rect.min_x..=rect.max_x {
-            let px = (x - rect.min_x) as u32;
-            let pz = (z - rect.min_z) as u32;
-            let Some((y, state)) = volume.top(x, z) else {
-                raw.put_pixel(px, pz, Rgb([20, 20, 30]));
-                continue;
-            };
-            let n = volume.top(x, z - 1).map_or(y, |(ny, _)| ny);
-            let wgt = volume.top(x - 1, z).map_or(y, |(ny, _)| ny);
-            let slope = (n - y) as f32 * 0.12 + (wgt - y) as f32 * 0.08;
-            let height_term = ((y - plan.heights.sea_level) as f32) * 0.008;
-            raw.put_pixel(px, pz, shade(block_rgb(state), 0.92 + slope + height_term));
-        }
-    }
+    let w = raw.width();
+    let h = raw.height();
     let mut scaled = ImageBuffer::new(w.max(1) * scale, h.max(1) * scale);
     for y in 0..h.max(1) {
         for x in 0..w.max(1) {
@@ -4015,6 +4100,132 @@ fn render_topdown_rect_at(
         }
     }
     scaled
+}
+
+fn hypsometric(y: i32, sea: i32) -> [u8; 3] {
+    let t = ((y - sea) as f32 / 48.0).clamp(0.0, 1.0);
+    let r = (70.0 + t * 140.0) as u8;
+    let g = (130.0 - t * 50.0) as u8;
+    let b = (55.0 + t * 20.0) as u8;
+    if y <= sea { [40, 80, 140] } else { [r, g, b] }
+}
+
+fn cutfill_rgb(delta: i32) -> [u8; 3] {
+    match delta {
+        d if d <= -8 => [120, 8, 8],
+        d if d <= -3 => [200, 40, 30],
+        d if d <= -1 => [230, 140, 90],
+        0 => [230, 230, 220],
+        d if d <= 2 => [140, 180, 230],
+        d if d <= 6 => [50, 90, 200],
+        _ => [20, 30, 140],
+    }
+}
+
+fn render_topdown_rect_at(
+    _plan: &TownPlan,
+    volume: &VolumeSink,
+    rect: Rect,
+    scale: u32,
+) -> RgbImage {
+    let w = rect.width() as u32;
+    let h = rect.depth() as u32;
+    let mut raw: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w.max(1), h.max(1));
+    for z in rect.min_z..=rect.max_z {
+        for x in rect.min_x..=rect.max_x {
+            let px = (x - rect.min_x) as u32;
+            let pz = (z - rect.min_z) as u32;
+            let Some((y, state)) = volume.top(x, z) else {
+                raw.put_pixel(px, pz, Rgb([20, 20, 30]));
+                continue;
+            };
+            let n = volume_y(volume, x, z - 1, y);
+            let s = volume_y(volume, x, z + 1, y);
+            let e = volume_y(volume, x + 1, z, y);
+            let west = volume_y(volume, x - 1, z, y);
+            let shade_k = 0.42 + 0.78 * lambert_hillshade(n, s, e, west);
+            let mut rgb = shade(block_rgb(state), shade_k);
+            if contour_edge(y, n, west) {
+                rgb = shade([rgb.0[0], rgb.0[1], rgb.0[2]], 0.55);
+            }
+            raw.put_pixel(px, pz, rgb);
+        }
+    }
+    scale_raw(&raw, scale)
+}
+
+fn render_natural_rect(plan: &TownPlan, rect: Rect, scale: u32) -> RgbImage {
+    let w = rect.width() as u32;
+    let h = rect.depth() as u32;
+    let sea = plan.heights.sea_level;
+    let mut raw: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w.max(1), h.max(1));
+    for z in rect.min_z..=rect.max_z {
+        for x in rect.min_x..=rect.max_x {
+            let px = (x - rect.min_x) as u32;
+            let pz = (z - rect.min_z) as u32;
+            let y = plan.heights.height(x, z);
+            let n = plan.heights.height(x, z - 1);
+            let s = plan.heights.height(x, z + 1);
+            let e = plan.heights.height(x + 1, z);
+            let west = plan.heights.height(x - 1, z);
+            let shade_k = 0.42 + 0.78 * lambert_hillshade(n, s, e, west);
+            let mut rgb = shade(hypsometric(y, sea), shade_k);
+            if contour_edge(y, n, west) {
+                rgb = shade([rgb.0[0], rgb.0[1], rgb.0[2]], 0.52);
+            }
+            raw.put_pixel(px, pz, rgb);
+        }
+    }
+    scale_raw(&raw, scale)
+}
+
+fn render_cutfill_rect(plan: &TownPlan, volume: &VolumeSink, rect: Rect, scale: u32) -> RgbImage {
+    let w = rect.width() as u32;
+    let h = rect.depth() as u32;
+    let mut raw: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w.max(1), h.max(1));
+    for z in rect.min_z..=rect.max_z {
+        for x in rect.min_x..=rect.max_x {
+            let px = (x - rect.min_x) as u32;
+            let pz = (z - rect.min_z) as u32;
+            let natural = plan.heights.height(x, z) - 1;
+            let stamped = volume.top(x, z).map_or(natural, |(y, _)| y);
+            let mut rgb = shade(cutfill_rgb(stamped - natural), 1.0);
+            let y = plan.heights.height(x, z);
+            let n = plan.heights.height(x, z - 1);
+            let west = plan.heights.height(x - 1, z);
+            if contour_edge(y, n, west) {
+                rgb = shade([rgb.0[0], rgb.0[1], rgb.0[2]], 0.6);
+            }
+            raw.put_pixel(px, pz, rgb);
+        }
+    }
+    scale_raw(&raw, scale)
+}
+
+fn stitch_panels(images: &[&RgbImage], labels: &[&str]) -> RgbImage {
+    let gap = 8u32;
+    let label_h = 28u32;
+    let height = images.iter().map(|img| img.height()).max().unwrap_or(8) + label_h;
+    let width = images
+        .iter()
+        .map(|img| img.width())
+        .sum::<u32>()
+        .saturating_add(gap * images.len().saturating_sub(1) as u32)
+        .max(8);
+    let mut out = ImageBuffer::from_pixel(width, height, Rgb([24u8, 26, 32]));
+    let mut x = 0u32;
+    for (i, img) in images.iter().enumerate() {
+        for py in 0..img.height() {
+            for px in 0..img.width() {
+                out.put_pixel(x + px, py + label_h, *img.get_pixel(px, py));
+            }
+        }
+        if let Some(label) = labels.get(i) {
+            blit_text(&mut out, x as i32 + 6, 6, label, Rgb([240, 236, 220]));
+        }
+        x += img.width() + gap;
+    }
+    out
 }
 
 /// 3/4 isometric voxel view with face lighting.

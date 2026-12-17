@@ -348,10 +348,21 @@ impl Occupancy {
     }
 
     /// Writes `kind` if the cell is empty or `overwrite`.
+    ///
+    /// Palisade strokes must not steal a house envelope: the west wall of a
+    /// cottage that becomes `Palisade` is never stamped, and flood checks
+    /// treat palisade as exterior.
     pub fn set(&mut self, x: i32, z: i32, kind: CellKind, overwrite: bool) {
         if let Some(i) = self.idx(x, z)
             && (overwrite || self.kind[i] == CellKind::Empty)
         {
+            if matches!(
+                kind,
+                CellKind::Palisade | CellKind::PalisadeWalk | CellKind::PalisadeGate
+            ) && self.kind[i] == CellKind::Building
+            {
+                return;
+            }
             self.kind[i] = kind;
         }
     }

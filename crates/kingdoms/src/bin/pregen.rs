@@ -25,10 +25,10 @@ use pumpkin_kingdoms::height::register_world_gen;
 use pumpkin_kingdoms::marker;
 use pumpkin_kingdoms::plan::{TownPlan, plan_for, plan_from_cache};
 use pumpkin_kingdoms::render::{
-    overview_bounds, write_planner_renders, write_region_renders, write_renders,
+    hilly_theme_cases, overview_bounds, write_planner_renders, write_region_renders, write_renders,
     write_round37b_renders, write_round38_renders, write_round39_renders, write_round40_renders,
     write_round41_renders, write_round42_renders, write_round42_spacing_renders,
-    write_round42_theme_extras,
+    write_round42_theme_extras, write_round45_renders, write_round45_spacing_renders,
 };
 use pumpkin_kingdoms::scenes::SceneKind;
 use pumpkin_kingdoms::stamp::{MARKER_FLOOR, VolumeSink, fill_volume};
@@ -315,6 +315,20 @@ fn render_one(
         "  wrote {}/{stem}-*.png from generated chunks",
         out_dir.display()
     );
+    if hilly_theme_cases()
+        .iter()
+        .any(|&(s, cx, cz)| s == seed && cx == cell_x && cz == cell_z)
+    {
+        if let Err(error) = write_round45_renders(&plan_a, &volume, out_dir, "round45") {
+            eprintln!("round45 render failed: {error}");
+            return false;
+        }
+        if let Err(error) = write_round45_spacing_renders(&plan_a, &volume, out_dir, "round45") {
+            eprintln!("round45 spacing failed: {error}");
+            return false;
+        }
+        println!("  wrote round45 hilly-terrain panels");
+    }
     let _ = nearest_town(seed, 0, 0);
     true
 }

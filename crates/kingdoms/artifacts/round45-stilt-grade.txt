@@ -1,0 +1,7 @@
+theme stilt
+slope rejects 222
+open-ground changed 2+ 10% (966/9338)
+max lot cut 3 fill 3 over-limit lots 0
+lots over 6 relief 25
+wall cut/fill max 9/37 changed 2+ 44%
+road off-by-2 39%
