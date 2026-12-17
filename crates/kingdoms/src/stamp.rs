@@ -353,10 +353,6 @@ pub fn stamp_column(
         ground = sea + 1;
     }
     let floor = live_terrace_floor(ground);
-    // Leftover dirt/podzol in the canopy sits on Green / Plaza / Boardwalk.
-    // Air those islands down to the snapped hill, never the hill itself.
-    let clutter_from = if actually_wet { sea + 1 } else { ground + 1 };
-    strip_open_ground_clutter(sink, x, clutter_from, canopy.max(ground).max(sea) + 24, z);
     if occupy_raises(kind) {
         // Stilt houses skipped this clear, so a neighbour eave stamped on an
         // earlier column stayed as a floating roof stair (seed 11 taverns).
@@ -439,7 +435,13 @@ pub fn stamp_column(
     };
     match kind {
         CellKind::Empty => {
-            strip_open_ground_clutter(sink, x, ground + 1, canopy.max(ground) + 24, z);
+            strip_open_ground_clutter(
+                sink,
+                x,
+                if actually_wet { sea + 1 } else { ground + 1 },
+                canopy.max(ground).max(sea) + 24,
+                z,
+            );
         }
         CellKind::Road => place_road(sink, plan, x, ground, z, &palette, None),
         CellKind::BarnYard => place_forge_yard(sink, x, ground, z, &palette),
@@ -456,7 +458,16 @@ pub fn stamp_column(
             place_road(sink, plan, x, ground, z, &palette, Some(Dir::West));
         }
         CellKind::Market => place_market(sink, x, ground, z, &palette),
-        CellKind::Plaza => place_plaza(sink, plan, x, ground, z, &palette),
+        CellKind::Plaza => {
+            strip_open_ground_clutter(
+                sink,
+                x,
+                if actually_wet { sea + 1 } else { ground + 1 },
+                canopy.max(ground).max(sea) + 24,
+                z,
+            );
+            place_plaza(sink, plan, x, ground, z, &palette);
+        }
         CellKind::Fountain => place_fountain(sink, plan, x, ground, z, &palette),
         CellKind::Farm | CellKind::FarmEdge
             if plan.has_scene(x, z, crate::scenes::SceneKind::RuinedCastle) =>
@@ -470,7 +481,16 @@ pub fn stamp_column(
             place_ruined_castle_yard(sink, plan, x, ground, z, &palette);
         }
         CellKind::Vine => place_vine(sink, plan, x, ground, z, &palette),
-        CellKind::Pasture => place_pasture(sink, plan, x, ground, z, &palette),
+        CellKind::Pasture => {
+            strip_open_ground_clutter(
+                sink,
+                x,
+                if actually_wet { sea + 1 } else { ground + 1 },
+                canopy.max(ground).max(sea) + 24,
+                z,
+            );
+            place_pasture(sink, plan, x, ground, z, &palette);
+        }
         CellKind::Grave => place_grave(sink, x, ground, z, &palette),
         CellKind::Palisade => place_palisade(sink, plan, x, ground, z, &palette),
         CellKind::PalisadeWalk => place_palisade_walk(sink, plan, x, ground, z, &palette),
@@ -671,7 +691,16 @@ pub fn stamp_column(
         }
         CellKind::CastleCourt => place_court(sink, x, ground, z, &palette),
         CellKind::CastleMoat => place_moat(sink, plan, x, ground, z),
-        CellKind::Green => place_green(sink, plan, x, ground, z, &palette),
+        CellKind::Green => {
+            strip_open_ground_clutter(
+                sink,
+                x,
+                if actually_wet { sea + 1 } else { ground + 1 },
+                canopy.max(ground).max(sea) + 24,
+                z,
+            );
+            place_green(sink, plan, x, ground, z, &palette);
+        }
         CellKind::Eave => place_eave(sink, plan, x, floor, ground, z, &palette),
         CellKind::Hedge => {
             sink.put(x, ground, z, palette.grass);
@@ -687,6 +716,13 @@ pub fn stamp_column(
             }
         }
         CellKind::Boardwalk => {
+            strip_open_ground_clutter(
+                sink,
+                x,
+                if actually_wet { sea + 1 } else { ground + 1 },
+                canopy.max(ground).max(sea) + 24,
+                z,
+            );
             place_boardwalk(sink, plan, x, ground, z, plan.heights.sea_level, &palette);
         }
         CellKind::Bridge => {
@@ -1027,27 +1063,9 @@ fn is_swamp_bed(id: pumpkin_data::BlockId) -> bool {
 /// floating leftover masonry. Empty volume or a cave/ravine returns `fallback`
 /// (planner dirt), never the leaf Y.
 fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallback: i32) -> i32 {
-    snap_column_ground(sink, x, start, z, fallback, false)
-}
-
-fn snap_natural_ground(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallback: i32) -> i32 {
-    snap_column_ground(sink, x, start, z, fallback, true)
-}
-
-const MIN_GROUND_DEPTH: i32 = 8;
-
-fn snap_column_ground(
-    sink: &impl BlockSink,
-    x: i32,
-    start: i32,
-    z: i32,
-    fallback: i32,
-    natural_only: bool,
-) -> i32 {
     let limit = (start - 192).max(sink.floor_min() + 3);
     let mut y = start;
     let mut air_run = 0i32;
-    let mut saw_canopy = false;
     while y > limit {
         let Some(state) = sink.get(x, y, z) else {
             return fallback;
@@ -1058,8 +1076,7 @@ fn snap_column_ground(
         }
         if state.is_air() {
             air_run += 1;
-            let max_air = if saw_canopy { 48 } else { 16 };
-            if air_run > max_air {
+            if air_run > 16 {
                 return fallback;
             }
             y -= 1;
@@ -1067,11 +1084,6 @@ fn snap_column_ground(
         }
         air_run = 0;
         if is_vanilla_tree_part(id) || is_scatter_plant(id) || !state.is_full_cube() {
-            saw_canopy |= is_vanilla_tree_part(id);
-            y -= 1;
-            continue;
-        }
-        if natural_only && !is_natural_ground(id) {
             y -= 1;
             continue;
         }
@@ -1084,9 +1096,19 @@ fn snap_column_ground(
             y -= 1;
             continue;
         }
-        if connected_ground_depth(sink, x, y, z) < MIN_GROUND_DEPTH {
-            y -= 1;
-            continue;
+        // Leftover eaves sit on air; real ground sits on more ground.
+        if y > sink.floor_min() + 3 {
+            let floating = sink.get(x, y - 1, z).is_none_or(|below| {
+                if below.is_air() {
+                    return true;
+                }
+                let bid = Block::from_state_id(below.id).id;
+                is_vanilla_tree_part(bid) || is_scatter_plant(bid) || !below.is_full_cube()
+            });
+            if floating {
+                y -= 1;
+                continue;
+            }
         }
         return y;
     }
@@ -1098,27 +1120,6 @@ fn is_loose_dirt(id: pumpkin_data::BlockId) -> bool {
         || id == Block::COARSE_DIRT.id
         || id == Block::PODZOL.id
         || id == Block::ROOTED_DIRT.id
-}
-
-fn connected_ground_depth(sink: &impl BlockSink, x: i32, y: i32, z: i32) -> i32 {
-    let min = sink.floor_min() + 3;
-    let mut depth = 0i32;
-    let mut yy = y;
-    while depth < MIN_GROUND_DEPTH && yy >= min {
-        let Some(state) = sink.get(x, yy, z) else {
-            break;
-        };
-        if state.is_air() {
-            break;
-        }
-        let id = Block::from_state_id(state.id).id;
-        if is_vanilla_tree_part(id) || is_scatter_plant(id) || !state.is_full_cube() {
-            break;
-        }
-        depth += 1;
-        yy -= 1;
-    }
-    depth
 }
 
 fn strip_tree_column(sink: &mut impl BlockSink, x: i32, from: i32, to: i32, z: i32) {
@@ -1159,12 +1160,13 @@ fn solid_terrain_above(sink: &impl BlockSink, x: i32, ground: i32, z: i32) -> bo
 }
 
 /// Air Features plants, hanging canopy and leftover eaves. Leaves the hill.
+/// Walks bottom-up so a dirt island on air collapses without cutting a hillside.
 fn strip_open_ground_clutter(sink: &mut impl BlockSink, x: i32, from: i32, to: i32, z: i32) {
     let air = Block::AIR.default_state;
     if to < from {
         return;
     }
-    for y in (from..=to).rev() {
+    for y in from..=to {
         let Some(state) = sink.get(x, y, z) else {
             continue;
         };
@@ -1173,20 +1175,13 @@ fn strip_open_ground_clutter(sink: &mut impl BlockSink, x: i32, from: i32, to: i
             sink.put(x, y, z, air);
             continue;
         }
-        if is_natural_ground(id) {
-            // Keep the hill. Air dirt/podzol islands hanging in the canopy.
-            if connected_ground_depth(sink, x, y, z) < MIN_GROUND_DEPTH {
-                sink.put(x, y, z, air);
-            }
-            continue;
-        }
         let floating = sink.get(x, y - 1, z).is_none_or(|below| {
             below.is_air() || {
                 let bid = Block::from_state_id(below.id).id;
                 is_vanilla_tree_part(bid) || is_scatter_plant(bid) || !below.is_full_cube()
             }
         });
-        if floating || connected_ground_depth(sink, x, y, z) < MIN_GROUND_DEPTH {
+        if floating {
             sink.put(x, y, z, air);
         }
     }
@@ -1469,8 +1464,7 @@ fn lowest_adjacent_outside(
                 continue;
             }
             let planned = plan.heights.height(nx, nz).saturating_sub(1);
-            let real =
-                snap_natural_ground(sink, nx, planned.max(ground) + 24, nz, planned.min(ground));
+            let real = snap_through_canopy(sink, nx, planned.max(ground) + 8, nz, planned);
             lo = lo.min(real);
         }
     }
