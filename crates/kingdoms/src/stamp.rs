@@ -346,6 +346,9 @@ pub fn stamp_column(
         // planner and lift the floor back into the leaves. Keep the first snap.
         ground = snap_through_canopy(sink, x, canopy, z, ground);
     }
+    if kind == CellKind::Building {
+        ground = snap_past_constructed_plinth(sink, x, ground, z, ground);
+    }
     let natural = ground;
     let actually_wet = natural < sea;
     if kind == CellKind::Building && !stilt_keeps_water(plan, kind) && ground < sea + 1 {
@@ -1135,6 +1138,50 @@ fn snap_through_canopy(sink: &impl BlockSink, x: i32, start: i32, z: i32, fallba
     fallback
 }
 
+fn is_constructed_plinth(id: pumpkin_data::BlockId) -> bool {
+    id == Block::COBBLESTONE.id
+        || id == Block::MOSSY_COBBLESTONE.id
+        || id == Block::STONE_BRICKS.id
+        || id == Block::MOSSY_STONE_BRICKS.id
+        || id == Block::CRACKED_STONE_BRICKS.id
+        || id == Block::CHISELED_STONE_BRICKS.id
+        || id == Block::MUD_BRICKS.id
+        || id == Block::BRICKS.id
+        || id == Block::PACKED_MUD.id
+        || id == Block::CUT_SANDSTONE.id
+        || id == Block::SMOOTH_SANDSTONE.id
+        || id == Block::CUT_RED_SANDSTONE.id
+        || id == Block::SMOOTH_RED_SANDSTONE.id
+}
+
+/// Walk leftover cobble / mud-brick stacks down to dirt. Wall columns
+/// keep the first-solid snap so merlons are not caves.
+fn snap_past_constructed_plinth(
+    sink: &impl BlockSink,
+    x: i32,
+    start: i32,
+    z: i32,
+    fallback: i32,
+) -> i32 {
+    let limit = (start - 16).max(sink.floor_min() + 3);
+    let mut y = start;
+    while y > limit {
+        let Some(state) = sink.get(x, y, z) else {
+            return fallback;
+        };
+        let id = Block::from_state_id(state.id).id;
+        if is_constructed_plinth(id) {
+            y -= 1;
+            continue;
+        }
+        if state.is_full_cube() && is_natural_ground(id) {
+            return y;
+        }
+        return fallback;
+    }
+    fallback
+}
+
 fn strip_tree_column(sink: &mut impl BlockSink, x: i32, from: i32, to: i32, z: i32) {
     let air = Block::AIR.default_state;
     for y in from..=to {
@@ -1478,6 +1525,7 @@ fn lowest_adjacent_outside(
             }
             let planned = plan.heights.height(nx, nz).saturating_sub(1);
             let real = snap_through_canopy(sink, nx, planned.max(ground) + 16, nz, planned);
+            let real = snap_past_constructed_plinth(sink, nx, real, nz, real);
             lo = lo.min(real);
         }
     }
@@ -1535,12 +1583,13 @@ fn foundation_capped(
         };
         if fill_from < fill_to {
             for y in fill_from..fill_to {
+                // Visible plinth is 3 against the lowest outside ground.
+                // Above that, meet the hill with dirt so a downhill face
+                // is not a 4-6 stone wall. Do not raise the floor.
                 let block = if y <= visible_cap {
                     palette.foundation((x + z + y) % 8 == 0)
-                } else if seal_to_floor {
-                    Block::DIRT.default_state
                 } else {
-                    palette.foundation((x + z + y) % 8 == 0)
+                    Block::DIRT.default_state
                 };
                 sink.put(x, y, z, block);
             }

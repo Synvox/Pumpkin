@@ -44,7 +44,7 @@ const MIN_TOWN_DEPTH: i32 = 64;
 
 /// Disk snapshot format. Bump when plan or scene layout changes so files
 /// written by older code are not reused.
-pub const PLAN_CACHE_VERSION: u32 = 50;
+pub const PLAN_CACHE_VERSION: u32 = 51;
 
 #[derive(Serialize, Deserialize)]
 struct PlanCacheFile {
@@ -1041,6 +1041,8 @@ fn build_plan_inner(
     debug_assert!(castle.bounds.depth() >= CASTLE_MIN);
     let _ = CASTLE_SIZE;
 
+    shrink_lots_off_civic_towers(&occ, &mut lots);
+
     TownPlan {
         seed,
         origin,
@@ -1623,6 +1625,41 @@ fn paint_civic_square(
             }
         }
         z += Occupancy::LOT_CLEARANCE + 4;
+    }
+}
+
+/// Drop civic-tower cells from a house rect after a later curtain overwrites occupancy.
+fn shrink_lots_off_civic_towers(occ: &Occupancy, lots: &mut [Lot]) {
+    for lot in lots.iter_mut() {
+        let r = lot.rect;
+        let mut min_x = i32::MAX;
+        let mut min_z = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_z = i32::MIN;
+        let mut any = false;
+        let mut hit_tower = false;
+        for z in r.min_z..=r.max_z {
+            for x in r.min_x..=r.max_x {
+                let kind = occ.kind(x, z);
+                if matches!(
+                    kind,
+                    CellKind::TownTower | CellKind::TownWall | CellKind::TownGate
+                ) {
+                    hit_tower = true;
+                    continue;
+                }
+                if kind == CellKind::Building && occ.lot(x, z) == lot.id {
+                    any = true;
+                    min_x = min_x.min(x);
+                    min_z = min_z.min(z);
+                    max_x = max_x.max(x);
+                    max_z = max_z.max(z);
+                }
+            }
+        }
+        if hit_tower && any {
+            lot.rect = Rect::new(min_x, min_z, max_x, max_z);
+        }
     }
 }
 
@@ -5506,7 +5543,7 @@ mod tests {
 
     #[test]
     fn stale_plan_cache_version_is_ignored() {
-        assert_eq!(PLAN_CACHE_VERSION, 50);
+        assert_eq!(PLAN_CACHE_VERSION, 51);
         let dir = std::env::temp_dir().join(format!(
             "kingdoms-plans-test-{}-{}",
             std::process::id(),
@@ -5874,7 +5911,7 @@ mod tests {
 
     /// Occupancy fingerprint of `build_plan(20_261_025, cell 0, Oak slope)`.
     /// When plan output changes, bump [`PLAN_CACHE_VERSION`] (and this pair).
-    const PLAN_LAYOUT_VERSION: u32 = 50;
+    const PLAN_LAYOUT_VERSION: u32 = 51;
     const PLAN_LAYOUT_HASH: u64 = 0x5648_faee_acf0_1956;
 
     #[test]
