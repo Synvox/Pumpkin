@@ -168,10 +168,8 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         _server: &'a Arc<Server>,
         event: &'a mut PlayerJoinEvent,
     ) -> PluginFuture<'a, ()> {
-        let player = Arc::clone(&event.player);
-        Box::pin(async move {
-            runtime::lock().on_join(&player);
-        })
+        runtime::lock().on_join(&event.player);
+        Box::pin(async {})
     }
 }
 

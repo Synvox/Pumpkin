@@ -91,11 +91,19 @@ impl Runtime {
 
     pub fn start(&mut self) -> String {
         self.ensure_match();
+        // `PlayerJoinEvent` is fired after the spawn teleport packet. A Java
+        // client can send `/bw start` before that handler records the human.
+        let world = self.world.clone();
+        if let Some(world) = &world {
+            for player in world.players.load().iter() {
+                self.ensure_combatant(player);
+            }
+        }
         let Some(m) = self.r#match.as_mut() else {
             return "No match".to_string();
         };
         m.start();
-        if let Some(world) = &self.world {
+        if let Some(world) = &world {
             live_world::stamp_into_world(
                 world,
                 &m.arena
@@ -227,7 +235,13 @@ impl Runtime {
         format!("Joined {}", team.name())
     }
 
-    pub fn on_join(&mut self, player: &Player) {
+    /// Record a connected Java player on the match roster.
+    ///
+    /// Pumpkin sends teleport id 1, then later fires `PlayerJoinEvent`. Until
+    /// that event runs, `m.players` has no human even though the client is
+    /// already in Play. `/bw start` calls this for every `world.players` entry
+    /// so a command that races the join event still gears and teleports them.
+    fn ensure_combatant(&mut self, player: &Player) {
         self.ensure_match();
         apply_18_pvp(player);
         let uuid = player.gameprofile.id;
@@ -235,28 +249,37 @@ impl Runtime {
         let Some(m) = self.r#match.as_mut() else {
             return;
         };
-        if m.player_by_id(PlayerId(uuid)).is_none() {
-            let team = TeamColor::ALL
-                .iter()
-                .copied()
-                .min_by_key(|t| m.team_size(*t))
-                .unwrap_or(TeamColor::Red);
-            let spawn = m.map.team(team).spawn;
-            let mut c = Combatant::new(
-                name,
-                team,
-                false,
-                BotRole::Rusher,
-                self.config.bot_difficulty,
-                spawn.xyz(),
-            );
-            c.id = PlayerId(uuid);
-            m.add_player(c);
+        if m.player_by_id(PlayerId(uuid)).is_some() {
+            return;
         }
+        let team = TeamColor::ALL
+            .iter()
+            .copied()
+            .min_by_key(|t| m.team_size(*t))
+            .unwrap_or(TeamColor::Red);
+        let spawn = m.map.team(team).spawn;
+        let mut c = Combatant::new(
+            name,
+            team,
+            false,
+            BotRole::Rusher,
+            self.config.bot_difficulty,
+            spawn.xyz(),
+        );
+        c.id = PlayerId(uuid);
+        m.add_player(c);
+    }
+
+    pub fn on_join(&mut self, player: &Player) {
+        self.ensure_combatant(player);
+        let uuid = player.gameprofile.id;
+        let Some(m) = self.r#match.as_mut() else {
+            return;
+        };
+        let idx = m.player_by_id(PlayerId(uuid));
+        let team = idx.map(|i| m.players[i].team).unwrap_or(TeamColor::Red);
         let dest = match m.phase {
             MatchPhase::Playing | MatchPhase::SuddenDeath => {
-                let idx = m.player_by_id(PlayerId(uuid));
-                let team = idx.map(|i| m.players[i].team).unwrap_or(TeamColor::Red);
                 live_world::safe_spawn(&m.arena, m.map.team(team).spawn)
             }
             MatchPhase::Waiting | MatchPhase::Ended => {
@@ -264,6 +287,9 @@ impl Runtime {
             }
         };
         live_world::teleport_player(player, dest);
+        if matches!(m.phase, MatchPhase::Playing | MatchPhase::SuddenDeath) {
+            live_world::equip_starter(player, team);
+        }
         crate::hologram::send_scoreboard(player, m);
     }
 

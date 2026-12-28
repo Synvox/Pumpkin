@@ -642,6 +642,27 @@ fn near(pos: Vector3<f64>, dest: Vector3<f64>, max: f64) -> bool {
     (pos.x - dest.x).abs() < max && (pos.y - dest.y).abs() < max && (pos.z - dest.z).abs() < max
 }
 
+fn match_has_human() -> bool {
+    runtime::lock()
+        .r#match
+        .as_ref()
+        .is_some_and(|m| m.players.iter().any(|p| !p.bot))
+}
+
+fn match_phase() -> Option<MatchPhase> {
+    runtime::lock().r#match.as_ref().map(|m| m.phase)
+}
+
+fn human_island() -> Option<Vector3<f64>> {
+    let rt = runtime::lock();
+    let m = rt.r#match.as_ref()?;
+    let human = m.players.iter().find(|p| !p.bot)?;
+    Some(live_world::safe_spawn(
+        &m.arena,
+        m.map.team(human.team).spawn,
+    ))
+}
+
 fn assert_footing(state_below: &BlockState, at_feet: &BlockState, at_head: &BlockState) {
     assert!(
         !state_below.is_air(),
@@ -669,15 +690,16 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
     let mut client = connect_play(addr).await.expect("first join");
     client
         .pump_while(&server, Duration::from_secs(20), |c| {
-            near(c.position, lobby, 2.5) && !c.stats.chunks.is_empty()
+            near(c.position, lobby, 2.5) && !c.stats.chunks.is_empty() && match_has_human()
         })
         .await
         .unwrap_or_else(|err| {
             panic!(
-                "join lobby: {err} pos={:?} tps={:?} chunks={}",
+                "join lobby: {err} pos={:?} tps={:?} chunks={} human={}",
                 client.position,
                 client.stats.teleports,
-                client.stats.chunks.len()
+                client.stats.chunks.len(),
+                match_has_human()
             )
         });
     assert!(
@@ -725,13 +747,20 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         })
         .await
         .expect("send /bw start");
+    client
+        .pump_while(&server, Duration::from_secs(15), |_| {
+            match_phase() == Some(MatchPhase::Playing) && match_has_human()
+        })
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "/bw start command: {err} phase={:?} human={}",
+                match_phase(),
+                match_has_human()
+            )
+        });
 
-    let island = {
-        let rt = runtime::lock();
-        let m = rt.r#match.as_ref().expect("match after start");
-        let human = m.players.iter().find(|p| !p.bot).expect("human combatant");
-        live_world::safe_spawn(&m.arena, m.map.team(human.team).spawn)
-    };
+    let island = human_island().expect("human combatant after /bw start");
 
     let island_chunk = (island.x.floor() as i32 >> 4, island.z.floor() as i32 >> 4);
     let started = client
