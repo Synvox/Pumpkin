@@ -117,7 +117,7 @@ impl Runtime {
         m.start();
         if let Some(world) = &world {
             live_world::clear_lobby_cage(&mut m.arena, &m.map);
-            live_world::unstamp_lobby_cage(world, &m.map);
+            live_world::unstamp_lobby_cage(world, &m.map, &m.arena);
             live_world::stamp_into_world(
                 world,
                 &m.arena
@@ -165,6 +165,14 @@ impl Runtime {
                 );
                 live_world::request_playable_chunks(world, &m.map);
                 self.applied.clone_from(&m.arena.live);
+                let lobby = live_world::safe_spawn(&m.arena, m.map.lobby);
+                for player in world.players.load().iter() {
+                    live_world::teleport_player(player, lobby);
+                    set_island_respawn(player, lobby);
+                    if player.gamemode.load() == GameMode::Spectator {
+                        player.set_gamemode(GameMode::Survival);
+                    }
+                }
             }
             return "Stopped".to_string();
         }

@@ -271,7 +271,7 @@ pub fn is_barrier(block: BwBlock) -> bool {
     block_state_id(block) == Block::BARRIER.default_state.id
 }
 
-/// Glass floor, 3-tall barrier walls, and a barrier ceiling so nobody walks off.
+/// Glass floor only where the column is empty; barriers occupy air, never map blocks.
 pub fn stamp_lobby_cage(arena: &mut Arena, map: &MapConfig) {
     let r = LOBBY_PAD_RADIUS;
     let h = LOBBY_WALL_HEIGHT;
@@ -282,19 +282,30 @@ pub fn stamp_lobby_cage(arena: &mut Arena, map: &MapConfig) {
     let barrier = barrier_block();
     for dx in -r..=r {
         for dz in -r..=r {
-            arena.insert_original((bx + dx, by - 1, bz + dz), glass);
+            let floor = (bx + dx, by - 1, bz + dz);
+            if !arena.solid(floor) {
+                arena.insert_original(floor, glass);
+            }
             let edge = dx.abs() == r || dz.abs() == r;
             if edge {
                 for dy in 0..h {
-                    arena.insert_original((bx + dx, by + dy, bz + dz), barrier);
+                    place_live_if_air(arena, (bx + dx, by + dy, bz + dz), barrier);
                 }
-            } else {
-                arena.insert_original((bx + dx, by, bz + dz), BwBlock::Air);
-                arena.insert_original((bx + dx, by + 1, bz + dz), BwBlock::Air);
             }
-            arena.insert_original((bx + dx, by + h, bz + dz), barrier);
+            place_live_if_air(arena, (bx + dx, by + h, bz + dz), barrier);
         }
     }
+}
+
+fn place_live_if_air(arena: &mut Arena, pos: BlockPos3, block: BwBlock) {
+    if arena.get(pos).is_air() {
+        arena.live.insert(pos, block);
+    }
+}
+
+fn restore_original_cell(arena: &mut Arena, pos: BlockPos3) {
+    let orig = arena.original.get(&pos).copied().unwrap_or(BwBlock::Air);
+    arena.live.insert(pos, orig);
 }
 
 fn lobby_cage_cells(map: &MapConfig) -> Vec<BlockPos3> {
@@ -318,26 +329,28 @@ fn lobby_cage_cells(map: &MapConfig) -> Vec<BlockPos3> {
     cells
 }
 
-/// Drop walls and ceiling when the lobby sits inside the playable build volume.
+/// Drop temporary barriers, restoring the original map cell (never punch a hole in the tower).
 pub fn clear_lobby_cage(arena: &mut Arena, map: &MapConfig) {
     if map.lobby.y > map.build_max.y + 0.5 {
         return;
     }
     for pos in lobby_cage_cells(map) {
-        arena.insert_original(pos, BwBlock::Air);
+        if is_barrier(arena.get(pos)) {
+            restore_original_cell(arena, pos);
+        }
     }
 }
 
-/// Air out a previously stamped lobby cage in the live world.
-pub fn unstamp_lobby_cage(world: &Arc<World>, map: &MapConfig) {
+/// Write original map blocks back over a previously stamped lobby cage.
+pub fn unstamp_lobby_cage(world: &Arc<World>, map: &MapConfig, arena: &Arena) {
     if map.lobby.y > map.build_max.y + 0.5 {
         return;
     }
-    let air = Block::AIR.default_state.id;
     for pos in lobby_cage_cells(map) {
+        let orig = arena.original.get(&pos).copied().unwrap_or(BwBlock::Air);
         world.set_block_state(
             &BlockPos(Vector3::new(pos.0, pos.1, pos.2)),
-            air,
+            block_state_id(orig),
             stamp_flags(),
         );
     }
@@ -864,6 +877,24 @@ mod tests {
             !lobby_cage_closed(&arena, &map),
             "cage in the play volume is cleared on start"
         );
+    }
+
+    #[test]
+    fn lobby_cage_does_not_carve_center_tower() {
+        let mut map = MapConfig::builtin();
+        map.lobby = Vec3::new(0.5, 88.0, 0.5);
+        let mut blocks = FxHashMap::default();
+        for y in 59..=100 {
+            blocks.insert((0, y, 0), BwBlock::Sandstone);
+            blocks.insert((3, y, 0), BwBlock::Sandstone);
+        }
+        let mut arena = Arena::new(blocks, 0);
+        stamp_lobby_cage(&mut arena, &map);
+        assert_eq!(arena.get((0, 88, 0)), BwBlock::Sandstone);
+        assert_eq!(arena.get((3, 88, 0)), BwBlock::Sandstone);
+        clear_lobby_cage(&mut arena, &map);
+        assert_eq!(arena.get((0, 88, 0)), BwBlock::Sandstone);
+        assert_eq!(arena.get((3, 88, 0)), BwBlock::Sandstone);
     }
 
     #[test]

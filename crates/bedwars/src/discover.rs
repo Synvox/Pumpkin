@@ -58,8 +58,42 @@ pub fn discover(mut map: MapConfig, arena: &Arena) -> MapConfig {
     }
 
     snap_base_pads(&mut map, arena);
-    map.lobby = Vec3::new(0.5, f64::from(min_y.saturating_add(40).max(80)), 0.5);
+    map.lobby = snap_waiting_lobby(arena, map.lobby);
     map
+}
+
+/// Stand on the highest origin-column block (the glass roof), never inside the mid tower.
+#[must_use]
+pub fn snap_waiting_lobby(arena: &Arena, fallback: Vec3) -> Vec3 {
+    let mut top_y: Option<i32> = None;
+    let mut glass_y: Option<i32> = None;
+    for (pos, block) in &arena.original {
+        if pos.0.abs() > 1 || pos.2.abs() > 1 || block.is_air() {
+            continue;
+        }
+        top_y = Some(top_y.map_or(pos.1, |y| y.max(pos.1)));
+        if is_lobby_glass(*block) {
+            glass_y = Some(glass_y.map_or(pos.1, |y| y.max(pos.1)));
+        }
+    }
+    let floor = match (glass_y, top_y) {
+        (Some(glass), Some(top)) if top - glass <= 8 => glass,
+        (_, Some(top)) => top,
+        _ => return fallback,
+    };
+    standing_vec(0, floor + 1, 0)
+}
+
+#[must_use]
+fn is_lobby_glass(block: BwBlock) -> bool {
+    match block {
+        BwBlock::Glass(_) => true,
+        BwBlock::Map(id) => {
+            let name = Block::from_state_id(BlockStateId::new_or_air(id)).name;
+            name.contains("glass") && !name.contains("pane")
+        }
+        _ => false,
+    }
 }
 
 /// Place spawn, forge, shop, and upgrades on the real island geometry.
@@ -583,6 +617,51 @@ mod tests {
             assert!((2.0..=10.0).contains(&ds), "{color:?} shop dist {ds}");
             assert!((2.0..=10.0).contains(&du), "{color:?} upgrades dist {du}");
         }
+    }
+
+    #[test]
+    fn eastwood_lobby_sits_on_glass_roof_not_in_tower() {
+        let map = MapConfig::bundled("eastwood").expect("bundled eastwood");
+        let mut blocks = FxHashMap::default();
+        for y in 59..=100 {
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    blocks.insert((dx, y, dz), BwBlock::Sandstone);
+                }
+            }
+        }
+        let glass = BwBlock::Map(Block::WHITE_STAINED_GLASS.default_state.id.as_u16());
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                blocks.insert((dx, 117, dz), glass);
+            }
+        }
+        let arena = Arena::new(blocks, 0);
+        let found = discover(map, &arena);
+        assert!(
+            found.lobby.y >= 118.0,
+            "lobby must stand on the glass roof, got {:?}",
+            found.lobby
+        );
+        assert!(
+            found.lobby.y < 120.0,
+            "lobby should be the glass platform, not sky, got {:?}",
+            found.lobby
+        );
+        assert!(
+            found.lobby.x.abs() < 1.0 && found.lobby.z.abs() < 1.0,
+            "lobby should stay at origin, got {:?}",
+            found.lobby
+        );
+        let feet = found.lobby.block();
+        assert!(
+            feet.1 > 100,
+            "lobby feet must be above the mid tower (y=100), got {feet:?}"
+        );
+        assert!(
+            crate::live_world::is_safe_standing(&arena, feet.0, feet.1, feet.2),
+            "glass roof should be a standing pad at {feet:?}"
+        );
     }
 
     #[test]

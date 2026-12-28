@@ -1220,6 +1220,23 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         })
         .await
         .expect("/bw stop");
+    client
+        .pump_while(&server, Duration::from_secs(12), |c| {
+            near(c.position, lobby, 3.0)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "/bw stop return to lobby: {err} pos={:?} lobby={lobby:?}",
+                client.position
+            )
+        });
+    assert!(
+        near(client.position, lobby, 3.0),
+        "/bw stop should teleport back to the lobby {:?}, got {:?}",
+        lobby,
+        client.position
+    );
 
     client
         .send_packet(&SChatCommand {
