@@ -137,7 +137,7 @@ impl Runtime {
                     continue;
                 };
                 let team = m.players[idx].team;
-                let pos = live_world::safe_spawn(&m.arena, m.map.team(team).spawn);
+                let pos = live_world::exact_spawn(m.map.team(team).spawn);
                 live_world::teleport_player(player, pos);
                 live_world::equip_starter(player, team);
                 set_island_respawn(player, pos);
@@ -456,7 +456,7 @@ impl Runtime {
         let team = idx.map(|i| m.players[i].team).unwrap_or(TeamColor::Red);
         let dest = match m.phase {
             MatchPhase::Playing | MatchPhase::SuddenDeath => {
-                live_world::safe_spawn(&m.arena, m.map.team(team).spawn)
+                live_world::exact_spawn(m.map.team(team).spawn)
             }
             MatchPhase::Waiting | MatchPhase::Ended => {
                 live_world::safe_spawn(&m.arena, m.map.lobby)
@@ -517,6 +517,7 @@ impl Runtime {
         m.tick_once();
         if let Some(world) = &self.world {
             apply_human_lives(world, m);
+            apply_kill_loot(world, m);
             live_world::sync_live_blocks(world, &m.arena, &mut self.applied);
             presence::sync_bots(world, m, &mut self.bots);
             crate::hologram::sync(world, m);
@@ -616,6 +617,45 @@ impl Runtime {
         None
     }
 
+    pub fn note_combat_tag(&mut self, damager: i32, victim: i32) {
+        let Some(atk_id) = self.entity_player_id(damager) else {
+            return;
+        };
+        let Some(vic_id) = self.entity_player_id(victim) else {
+            return;
+        };
+        let Some(m) = self.r#match.as_mut() else {
+            return;
+        };
+        let Some(atk) = m.player_by_id(atk_id) else {
+            return;
+        };
+        let Some(vic) = m.player_by_id(vic_id) else {
+            return;
+        };
+        m.tag_hit(atk, vic);
+    }
+
+    fn entity_player_id(&self, entity_id: i32) -> Option<PlayerId> {
+        if let Some(uuid) = self
+            .bots
+            .entities
+            .iter()
+            .find(|(_, id)| **id == entity_id)
+            .map(|(u, _)| *u)
+        {
+            return Some(PlayerId(uuid));
+        }
+        if let Some(world) = &self.world {
+            for p in world.players.load().iter() {
+                if p.living_entity.entity.entity_id == entity_id {
+                    return Some(PlayerId(p.gameprofile.id));
+                }
+            }
+        }
+        None
+    }
+
     pub fn note_death(&mut self, entity_id: i32) {
         let Some(m) = self.r#match.as_mut() else {
             return;
@@ -629,7 +669,8 @@ impl Runtime {
         if let Some(uuid) = uuid
             && let Some(idx) = m.player_by_id(PlayerId(uuid))
         {
-            m.kill(idx, None, "combat");
+            let killer = m.combat_log_killer(idx);
+            m.kill(idx, killer, "combat");
         }
     }
 
@@ -655,7 +696,8 @@ impl Runtime {
             return false;
         };
         if m.players[idx].is_alive() {
-            m.kill(idx, None, "combat");
+            let killer = m.combat_log_killer(idx);
+            m.kill(idx, killer, "combat");
         }
         player.set_health(MAX_HEALTH);
         true
@@ -852,6 +894,19 @@ impl Runtime {
     }
 }
 
+fn apply_kill_loot(world: &World, m: &mut BwMatch) {
+    for player in world.players.load().iter() {
+        let Some(idx) = m.player_by_id(PlayerId(player.gameprofile.id)) else {
+            continue;
+        };
+        let pile = m.players[idx].take_kill_loot();
+        if pile.is_empty() {
+            continue;
+        }
+        gui::grant_kill_loot(player, pile);
+    }
+}
+
 fn set_island_respawn(player: &Player, pos: Vector3<f64>) {
     let _ = player.set_respawn_point(
         player.world().dimension.clone(),
@@ -891,7 +946,11 @@ fn apply_human_lives(world: &World, m: &mut BwMatch) {
             }
             LifeState::Alive => {
                 let world_pos = player.living_entity.entity.pos.load();
-                let spawn = live_world::safe_spawn(&m.arena, m.map.team(m.players[idx].team).spawn);
+                let spawn = Vector3::new(
+                    m.players[idx].spawn_x,
+                    m.players[idx].spawn_y,
+                    m.players[idx].spawn_z,
+                );
                 if m.players[idx].pending_live_spawn || world_pos.y < f64::from(void_y + 8) {
                     live_world::teleport_player(player, spawn);
                     live_world::equip_starter(player, m.players[idx].team);

@@ -3,6 +3,32 @@
 use crate::catalog::{ArmorTier, AxeTier, Currency, PickaxeTier, Price, ShopItem};
 use crate::team::TeamColor;
 
+/// Iron, gold, diamonds, and emeralds moved in one steal or grant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResourcePile {
+    pub iron: u16,
+    pub gold: u16,
+    pub diamond: u16,
+    pub emerald: u16,
+}
+
+impl ResourcePile {
+    #[must_use]
+    pub const fn from_inv(inv: &BwInventory) -> Self {
+        Self {
+            iron: inv.iron,
+            gold: inv.gold,
+            diamond: inv.diamond,
+            emerald: inv.emerald,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.iron == 0 && self.gold == 0 && self.diamond == 0 && self.emerald == 0
+    }
+}
+
 /// Stackable combatant inventory. Shared by bots and the match sim.
 #[derive(Debug, Clone)]
 pub struct BwInventory {
@@ -130,7 +156,8 @@ impl BwInventory {
     }
 
     /// Transfer iron/gold/diamond/emerald to the killer. Hypixel resource steal.
-    pub fn steal_resources_into(&mut self, killer: &mut Self) {
+    pub fn steal_resources_into(&mut self, killer: &mut Self) -> ResourcePile {
+        let pile = ResourcePile::from_inv(self);
         killer.iron = killer.iron.saturating_add(self.iron);
         killer.gold = killer.gold.saturating_add(self.gold);
         killer.diamond = killer.diamond.saturating_add(self.diamond);
@@ -139,6 +166,7 @@ impl BwInventory {
         self.gold = 0;
         self.diamond = 0;
         self.emerald = 0;
+        pile
     }
 
     pub fn add_shop_item(&mut self, item: ShopItem, team: TeamColor) {
@@ -312,7 +340,8 @@ mod tests {
         assert_eq!(inv.iron, 10);
         assert!(!inv.try_pay(Price::gold(1)));
         let mut killer = BwInventory::starter();
-        inv.steal_resources_into(&mut killer);
+        let pile = inv.steal_resources_into(&mut killer);
+        assert_eq!(pile.iron, 10);
         assert_eq!(killer.iron, 10);
         assert_eq!(inv.iron, 0);
     }

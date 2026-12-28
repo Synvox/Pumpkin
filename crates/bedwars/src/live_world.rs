@@ -239,6 +239,12 @@ pub fn is_safe_standing(arena: &Arena, x: i32, y: i32, z: i32) -> bool {
     arena.solid((x, y - 1, z)) && !arena.solid((x, y, z)) && !arena.solid((x, y + 1, z))
 }
 
+/// Exact `map.toml` pad. Match start and respawn use this, not a nearby search.
+#[must_use]
+pub fn exact_spawn(spawn: Vec3) -> Vector3<f64> {
+    Vector3::new(spawn.x, spawn.y, spawn.z)
+}
+
 /// Standing position with solid footing and two air blocks, or a stamped pad.
 #[must_use]
 pub fn safe_spawn(arena: &Arena, spawn: Vec3) -> Vector3<f64> {
@@ -751,7 +757,7 @@ pub fn spawn_footing_ok(arena: &Arena, map: &MapConfig) -> bool {
         return false;
     }
     TeamColor::ALL.iter().all(|color| {
-        let spawn = safe_spawn(arena, map.team(*color).spawn);
+        let spawn = exact_spawn(map.team(*color).spawn);
         is_safe_standing(
             arena,
             spawn.x.floor() as i32,

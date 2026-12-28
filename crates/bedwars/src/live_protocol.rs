@@ -735,10 +735,7 @@ fn human_island() -> Option<Vector3<f64>> {
     let rt = runtime::lock();
     let m = rt.r#match.as_ref()?;
     let human = m.players.iter().find(|p| !p.bot)?;
-    Some(live_world::safe_spawn(
-        &m.arena,
-        m.map.team(human.team).spawn,
-    ))
+    Some(live_world::exact_spawn(m.map.team(human.team).spawn))
 }
 
 fn assert_footing(state_below: &BlockState, at_feet: &BlockState, at_head: &BlockState) {
@@ -1233,6 +1230,58 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         client.stats.open_screens, screens_after_click,
         "shop click must not send another OpenScreen (cursor reset)"
     );
+    let iron_before_loot = server
+        .get_player_by_name(NAME)
+        .map(|p| p.inventory.count_item(&Item::IRON_INGOT))
+        .unwrap_or(0);
+    {
+        let mut rt = runtime::lock();
+        let m = rt.r#match.as_mut().expect("playing match");
+        let human = m
+            .players
+            .iter()
+            .position(|p| !p.bot)
+            .expect("human combatant");
+        let bot = m
+            .players
+            .iter()
+            .position(|p| p.bot && p.team != m.players[human].team && p.is_alive())
+            .expect("enemy bot");
+        m.players[bot].inv.iron = 12;
+        m.players[bot].inv.gold = 4;
+        m.players[bot].inv.diamond = 2;
+        m.players[bot].inv.emerald = 1;
+        m.kill(bot, Some(human), "melee");
+    }
+    client
+        .pump_while(&server, Duration::from_secs(8), |_| {
+            server.get_player_by_name(NAME).is_some_and(|player| {
+                player.inventory.count_item(&Item::IRON_INGOT) >= iron_before_loot + 12
+                    && player.inventory.count_item(&Item::GOLD_INGOT) >= 4
+                    && player.inventory.count_item(&Item::DIAMOND) >= 2
+                    && player.inventory.count_item(&Item::EMERALD) >= 1
+            })
+        })
+        .await
+        .expect("kill loot ItemStacks in live PlayerInventory");
+    if let Some(player) = server.get_player_by_name(NAME) {
+        assert!(
+            player.inventory.count_item(&Item::IRON_INGOT) >= iron_before_loot + 12,
+            "killer live iron"
+        );
+        assert!(
+            player.inventory.count_item(&Item::GOLD_INGOT) >= 4,
+            "killer live gold"
+        );
+        assert!(
+            player.inventory.count_item(&Item::DIAMOND) >= 2,
+            "killer live diamonds"
+        );
+        assert!(
+            player.inventory.count_item(&Item::EMERALD) >= 1,
+            "killer live emerald"
+        );
+    }
     assert!(
         near(client.position, island, 3.0),
         "after /bw start at {:?} not island {:?}",

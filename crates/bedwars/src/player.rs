@@ -2,15 +2,31 @@
 
 use uuid::Uuid;
 
-use crate::catalog::ShopItem;
+use crate::catalog::{Currency, ShopItem};
 use crate::config::BotDifficulty;
-use crate::inventory::BwInventory;
+use crate::inventory::{BwInventory, ResourcePile};
 use crate::team::TeamColor;
 
 pub const RESPAWN_TICKS: u32 = 5 * 20;
 pub const MAX_HEALTH: f32 = 20.0;
 pub const MAGIC_MILK_TICKS: u32 = 30 * 20;
 pub const INVIS_TICKS: u32 = 30 * 20;
+
+/// Stand this close to the Item Shop villager before shopping.
+pub const SHOP_STAND_RANGE: f64 = 3.0;
+/// Buy gate: a little looser than stand range so a last-tick step still counts.
+pub const SHOP_BUY_RANGE: f64 = 3.5;
+/// Minimum ticks spent at the Item Shop facing the villager before the first buy.
+pub const SHOP_MIN_TICKS: u32 = 50;
+pub const SHOP_MAX_TICKS: u32 = 90;
+pub const SHOP_BUY_CADENCE: u32 = 8;
+/// Team Upgrades villager linger before a diamond purchase.
+pub const UPGRADE_STAND_RANGE: f64 = 3.0;
+pub const UPGRADE_BUY_RANGE: f64 = 3.5;
+pub const UPGRADE_MIN_TICKS: u32 = 40;
+pub const UPGRADE_MAX_TICKS: u32 = 60;
+/// Combat-tag window for void knock-offs (~10 seconds).
+pub const COMBAT_LOG_TICKS: u64 = 200;
 
 /// Per-team bot archetype (4 bots = Builder, Bridger, Attacker, Gatherer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,6 +135,35 @@ pub struct Combatant {
     pub entity_id: Option<i32>,
     /// Set when the combatant snaps to island spawn so the live client is teleported once.
     pub pending_live_spawn: bool,
+    /// Ticks standing at the Item Shop villager this visit.
+    pub shop_ticks: u32,
+    /// Ticks standing at the Team Upgrades villager this visit.
+    pub upgrade_ticks: u32,
+    /// True once this life has stood in the team forge pit.
+    pub visited_forge: bool,
+    /// Shortest linger observed on a successful Item Shop buy this match.
+    pub min_shop_buy_ticks: Option<u32>,
+    /// Farthest distance from `team.shop` on a successful Item Shop buy.
+    pub max_shop_buy_dist: f64,
+    /// Successful Item Shop buys made before visiting the forge this life.
+    pub shop_buys_without_forge: u32,
+    pub upgrade_buys: u32,
+    pub min_upgrade_buy_ticks: Option<u32>,
+    pub max_upgrade_buy_dist: f64,
+    pub iron_picked: u32,
+    pub gold_picked: u32,
+    pub diamond_picked: u32,
+    pub emerald_picked: u32,
+    pub iron_spent: u32,
+    pub gold_spent: u32,
+    pub diamond_spent: u32,
+    pub emerald_spent: u32,
+    pub iron_lost: u32,
+    pub gold_lost: u32,
+    pub diamond_lost: u32,
+    pub emerald_lost: u32,
+    pub blocks_bought: u32,
+    pub pending_kill_loot: ResourcePile,
 }
 
 impl Combatant {
@@ -178,6 +223,29 @@ impl Combatant {
             mining: None,
             entity_id: None,
             pending_live_spawn: false,
+            shop_ticks: 0,
+            upgrade_ticks: 0,
+            visited_forge: false,
+            min_shop_buy_ticks: None,
+            max_shop_buy_dist: 0.0,
+            shop_buys_without_forge: 0,
+            upgrade_buys: 0,
+            min_upgrade_buy_ticks: None,
+            max_upgrade_buy_dist: 0.0,
+            iron_picked: 0,
+            gold_picked: 0,
+            diamond_picked: 0,
+            emerald_picked: 0,
+            iron_spent: 0,
+            gold_spent: 0,
+            diamond_spent: 0,
+            emerald_spent: 0,
+            iron_lost: 0,
+            gold_lost: 0,
+            diamond_lost: 0,
+            emerald_lost: 0,
+            blocks_bought: 0,
+            pending_kill_loot: ResourcePile::default(),
         }
     }
 
@@ -213,6 +281,10 @@ impl Combatant {
                 self.on_ground = true;
                 self.mining = None;
                 self.pending_live_spawn = true;
+                self.shop_ticks = 0;
+                self.upgrade_ticks = 0;
+                self.visited_forge = false;
+                self.idle_ticks = 0;
             } else {
                 self.life = LifeState::Respawning { ticks: ticks - 1 };
             }
@@ -322,6 +394,58 @@ impl Combatant {
 
     pub fn clamp_idle_pitch(&mut self) {
         self.pitch = self.pitch.clamp(-20.0, 20.0);
+    }
+
+    pub fn note_pickup(&mut self, currency: Currency, amount: u16) {
+        match currency {
+            Currency::Iron => self.iron_picked = self.iron_picked.saturating_add(u32::from(amount)),
+            Currency::Gold => self.gold_picked = self.gold_picked.saturating_add(u32::from(amount)),
+            Currency::Diamond => {
+                self.diamond_picked = self.diamond_picked.saturating_add(u32::from(amount));
+            }
+            Currency::Emerald => {
+                self.emerald_picked = self.emerald_picked.saturating_add(u32::from(amount));
+            }
+        }
+    }
+
+    pub fn note_spend(&mut self, currency: Currency, amount: u16) {
+        match currency {
+            Currency::Iron => self.iron_spent = self.iron_spent.saturating_add(u32::from(amount)),
+            Currency::Gold => self.gold_spent = self.gold_spent.saturating_add(u32::from(amount)),
+            Currency::Diamond => {
+                self.diamond_spent = self.diamond_spent.saturating_add(u32::from(amount));
+            }
+            Currency::Emerald => {
+                self.emerald_spent = self.emerald_spent.saturating_add(u32::from(amount));
+            }
+        }
+    }
+
+    pub fn note_loss(&mut self, pile: ResourcePile) {
+        self.iron_lost = self.iron_lost.saturating_add(u32::from(pile.iron));
+        self.gold_lost = self.gold_lost.saturating_add(u32::from(pile.gold));
+        self.diamond_lost = self.diamond_lost.saturating_add(u32::from(pile.diamond));
+        self.emerald_lost = self.emerald_lost.saturating_add(u32::from(pile.emerald));
+    }
+
+    pub fn note_loot(&mut self, pile: ResourcePile) {
+        self.note_pickup(Currency::Iron, pile.iron);
+        self.note_pickup(Currency::Gold, pile.gold);
+        self.note_pickup(Currency::Diamond, pile.diamond);
+        self.note_pickup(Currency::Emerald, pile.emerald);
+        self.pending_kill_loot.iron = self.pending_kill_loot.iron.saturating_add(pile.iron);
+        self.pending_kill_loot.gold = self.pending_kill_loot.gold.saturating_add(pile.gold);
+        self.pending_kill_loot.diamond =
+            self.pending_kill_loot.diamond.saturating_add(pile.diamond);
+        self.pending_kill_loot.emerald =
+            self.pending_kill_loot.emerald.saturating_add(pile.emerald);
+    }
+
+    pub fn take_kill_loot(&mut self) -> ResourcePile {
+        let pile = self.pending_kill_loot;
+        self.pending_kill_loot = ResourcePile::default();
+        pile
     }
 
     #[must_use]

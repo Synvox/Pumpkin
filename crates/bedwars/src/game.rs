@@ -9,8 +9,12 @@ use crate::generators::{
     DiamondTier, EmeraldTier, FORGE_SPLIT_RADIUS, ForgeClock, GenKind, Generator, SharedGenClock,
     split_or_ground,
 };
+use crate::inventory::ResourcePile;
 use crate::map::MapConfig;
-use crate::player::{BotRole, Combatant, LifeState, PlayerId};
+use crate::player::{
+    BotRole, COMBAT_LOG_TICKS, Combatant, LifeState, PlayerId, SHOP_BUY_RANGE, SHOP_MIN_TICKS,
+    UPGRADE_BUY_RANGE, UPGRADE_MIN_TICKS,
+};
 use crate::shop::{self, BuyResult};
 use crate::team::TeamColor;
 use crate::timeline::{self, GameEvent};
@@ -163,13 +167,16 @@ impl BwMatch {
         crate::live_world::ensure_spawn_footing(&mut self.arena, &self.map);
         self.fill_bots();
         for p in &mut self.players {
-            let spawn = crate::live_world::safe_spawn(&self.arena, self.map.team(p.team).spawn);
+            let spawn = self.map.team(p.team).spawn;
             p.set_pos(spawn.x, spawn.y, spawn.z);
             p.spawn_x = spawn.x;
             p.spawn_y = spawn.y;
             p.spawn_z = spawn.z;
             p.life = LifeState::Alive;
             p.health = crate::player::MAX_HEALTH;
+            p.shop_ticks = 0;
+            p.upgrade_ticks = 0;
+            p.visited_forge = false;
         }
         self.phase = MatchPhase::Playing;
         self.broadcasts
@@ -300,6 +307,7 @@ impl BwMatch {
                             self.players[player_idx]
                                 .inv
                                 .add_currency(drop.currency, drop.amount);
+                            self.players[player_idx].note_pickup(drop.currency, drop.amount);
                         }
                     }
                     self.pickup_ground(i);
@@ -349,18 +357,22 @@ impl BwMatch {
             if iron > 0 {
                 self.iron_spawned = self.iron_spawned.saturating_add(u32::from(iron));
                 p.inv.add_currency(Currency::Iron, iron);
+                p.note_pickup(Currency::Iron, iron);
                 iron = 0;
             }
             if gold > 0 {
                 p.inv.add_currency(Currency::Gold, gold);
+                p.note_pickup(Currency::Gold, gold);
                 gold = 0;
             }
             if diamond > 0 {
                 p.inv.add_currency(Currency::Diamond, diamond);
+                p.note_pickup(Currency::Diamond, diamond);
                 diamond = 0;
             }
             if emerald > 0 {
                 p.inv.add_currency(Currency::Emerald, emerald);
+                p.note_pickup(Currency::Emerald, emerald);
                 emerald = 0;
             }
             self.generators[gen_idx].ground_iron = iron;
@@ -484,14 +496,20 @@ impl BwMatch {
     }
 
     pub fn kill(&mut self, victim: usize, killer: Option<usize>, reason: &str) {
+        if !self.players[victim].is_alive() {
+            return;
+        }
         let team = self.players[victim].team;
         let bed = self.teams[team.id() as usize].bed_alive;
+        let pile = ResourcePile::from_inv(&self.players[victim].inv);
+        self.players[victim].note_loss(pile);
         if let Some(k) = killer
             && k != victim
         {
             {
                 let (vic, kil) = two_players(&mut self.players, victim, k);
-                vic.inv.steal_resources_into(&mut kil.inv);
+                let stolen = vic.inv.steal_resources_into(&mut kil.inv);
+                kil.note_loot(stolen);
             }
             self.players[k].kills += 1;
         }
@@ -556,14 +574,66 @@ impl BwMatch {
 
     pub fn buy(&mut self, idx: usize, item: ShopItem) -> BuyResult {
         let team = self.players[idx].team;
+        if self.players[idx].bot {
+            let shop = self.map.team(team).shop;
+            let dist = self.players[idx].distance_to_point(shop.x, shop.y, shop.z);
+            let ticks = self.players[idx].shop_ticks;
+            if dist > SHOP_BUY_RANGE || ticks < SHOP_MIN_TICKS {
+                let price = item.price();
+                let have = self.players[idx].inv.currency(price.currency);
+                return BuyResult::CannotAfford { price, have };
+            }
+        }
+        let before = ResourcePile::from_inv(&self.players[idx].inv);
         let result = shop::buy(&mut self.players[idx].inv, item, team);
         if result == BuyResult::Bought {
-            self.players[idx].shop_buys += 1;
+            let after = ResourcePile::from_inv(&self.players[idx].inv);
+            let p = &mut self.players[idx];
+            p.shop_buys += 1;
+            p.note_spend(Currency::Iron, before.iron.saturating_sub(after.iron));
+            p.note_spend(Currency::Gold, before.gold.saturating_sub(after.gold));
+            p.note_spend(
+                Currency::Diamond,
+                before.diamond.saturating_sub(after.diamond),
+            );
+            p.note_spend(
+                Currency::Emerald,
+                before.emerald.saturating_sub(after.emerald),
+            );
+            p.blocks_bought = p
+                .blocks_bought
+                .saturating_add(u32::from(shop_block_count(item)));
+            if p.bot {
+                let shop = self.map.team(team).shop;
+                let dist = p.distance_to_point(shop.x, shop.y, shop.z);
+                p.max_shop_buy_dist = p.max_shop_buy_dist.max(dist);
+                p.min_shop_buy_ticks = Some(
+                    p.min_shop_buy_ticks
+                        .map_or(p.shop_ticks, |t| t.min(p.shop_ticks)),
+                );
+                if !p.visited_forge {
+                    p.shop_buys_without_forge += 1;
+                }
+                p.swinging = true;
+            }
         }
         result
     }
 
     pub fn buy_upgrade(&mut self, idx: usize, kind: UpgradeKind) -> UpgradeBuy {
+        if self.players[idx].bot {
+            let npc = self.map.team(self.players[idx].team).upgrades;
+            let dist = self.players[idx].distance_to_point(npc.x, npc.y, npc.z);
+            let ticks = self.players[idx].upgrade_ticks;
+            if dist > UPGRADE_BUY_RANGE || ticks < UPGRADE_MIN_TICKS {
+                let have = self.players[idx].inv.diamond;
+                return UpgradeBuy::CannotAfford {
+                    price: crate::catalog::Price::diamond(have.max(1)),
+                    have,
+                };
+            }
+        }
+        let before = ResourcePile::from_inv(&self.players[idx].inv);
         let team = self.players[idx].team.id() as usize;
         let inv = &mut self.players[idx].inv;
         let up = &mut self.teams[team].upgrades;
@@ -585,6 +655,29 @@ impl BwMatch {
                     kind,
                 },
             });
+            let after = ResourcePile::from_inv(&self.players[idx].inv);
+            let p = &mut self.players[idx];
+            p.upgrade_buys += 1;
+            p.note_spend(Currency::Iron, before.iron.saturating_sub(after.iron));
+            p.note_spend(Currency::Gold, before.gold.saturating_sub(after.gold));
+            p.note_spend(
+                Currency::Diamond,
+                before.diamond.saturating_sub(after.diamond),
+            );
+            p.note_spend(
+                Currency::Emerald,
+                before.emerald.saturating_sub(after.emerald),
+            );
+            if p.bot {
+                let npc = self.map.team(team_color).upgrades;
+                let dist = p.distance_to_point(npc.x, npc.y, npc.z);
+                p.max_upgrade_buy_dist = p.max_upgrade_buy_dist.max(dist);
+                p.min_upgrade_buy_ticks = Some(
+                    p.min_upgrade_buy_ticks
+                        .map_or(p.upgrade_ticks, |t| t.min(p.upgrade_ticks)),
+                );
+                p.swinging = true;
+            }
         }
         result
     }
@@ -602,20 +695,46 @@ impl BwMatch {
             melee_hit(atk, vic, &atk_up, &def_up)
         };
         if dmg > 0.0 {
-            self.players[victim].last_attacker = Some(attacker);
-            self.players[victim].last_hit_tick = self.tick;
+            self.tag_hit(attacker, victim);
         }
         if dmg > 0.0 && self.players[victim].health <= 0.0 {
             self.kill(victim, Some(attacker), "melee");
         }
     }
 
+    pub fn bow(&mut self, attacker: usize, victim: usize, charged: bool) {
+        if attacker == victim {
+            return;
+        }
+        let dmg = {
+            let (atk, vic) = two_players(&mut self.players, attacker, victim);
+            crate::combat::bow_hit(atk, vic, charged)
+        };
+        if dmg > 0.0 {
+            self.tag_hit(attacker, victim);
+        }
+        if dmg > 0.0 && self.players[victim].health <= 0.0 {
+            self.kill(victim, Some(attacker), "bow");
+        }
+    }
+
+    pub fn tag_hit(&mut self, attacker: usize, victim: usize) {
+        if attacker == victim || attacker >= self.players.len() || victim >= self.players.len() {
+            return;
+        }
+        if self.players[attacker].team == self.players[victim].team {
+            return;
+        }
+        self.players[victim].last_attacker = Some(attacker);
+        self.players[victim].last_hit_tick = self.tick;
+    }
+
     /// Credit a void death to whoever last hit this player (Hypixel combat log).
-    fn combat_log_killer(&self, victim: usize) -> Option<usize> {
-        const WINDOW: u64 = 80;
+    #[must_use]
+    pub fn combat_log_killer(&self, victim: usize) -> Option<usize> {
         let p = &self.players[victim];
         let attacker = p.last_attacker?;
-        if self.tick.saturating_sub(p.last_hit_tick) > WINDOW {
+        if self.tick.saturating_sub(p.last_hit_tick) > COMBAT_LOG_TICKS {
             return None;
         }
         if attacker == victim || attacker >= self.players.len() {
@@ -643,6 +762,7 @@ impl BwMatch {
             if self.players[j].distance_to_point(f64::from(tx), f64::from(ty), f64::from(tz)) < 4.0
             {
                 fireball_knockback(&self.players[idx].clone(), &mut self.players[j]);
+                self.tag_hit(idx, j);
             }
         }
         true
@@ -654,6 +774,17 @@ impl BwMatch {
         }
         self.players[idx].inv.tnt -= 1;
         self.arena.explode(pos, 3);
+        let n = self.players.len();
+        for j in 0..n {
+            if self.players[j].distance_to_point(
+                f64::from(pos.0),
+                f64::from(pos.1),
+                f64::from(pos.2),
+            ) < 5.0
+            {
+                self.tag_hit(idx, j);
+            }
+        }
         true
     }
 
@@ -913,6 +1044,19 @@ fn fmt_mmss(ticks: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+fn shop_block_count(item: ShopItem) -> u16 {
+    match item {
+        ShopItem::Wool
+        | ShopItem::Terracotta
+        | ShopItem::BlastProofGlass
+        | ShopItem::EndStone
+        | ShopItem::Ladder
+        | ShopItem::OakPlanks
+        | ShopItem::Obsidian => u16::from(item.amount()),
+        _ => 0,
+    }
+}
+
 fn two_players(players: &mut [Combatant], a: usize, b: usize) -> (&mut Combatant, &mut Combatant) {
     if a < b {
         let (left, right) = players.split_at_mut(b);
@@ -988,16 +1132,19 @@ mod tests {
                 p.name
             );
             let island = m.map.team(p.team).spawn;
-            let dx = p.x - island.x;
-            let dz = p.z - island.z;
             assert!(
-                dx * dx + dz * dz < 64.0,
-                "{} should be on {} island, at {},{}",
+                (p.x - island.x).abs() < 1e-9
+                    && (p.y - island.y).abs() < 1e-9
+                    && (p.z - island.z).abs() < 1e-9,
+                "{} must spawn on exact {} pad {:?}, got ({}, {}, {})",
                 p.name,
                 p.team.name(),
+                island.xyz(),
                 p.x,
+                p.y,
                 p.z
             );
+            assert_eq!((p.spawn_x, p.spawn_y, p.spawn_z), island.xyz());
         }
         let human = m.players.iter().find(|p| !p.bot).unwrap();
         assert_eq!(human.team, TeamColor::Red);
@@ -1042,12 +1189,17 @@ mod tests {
                 }
                 total += 1;
                 let (x, z, placed, buys, _) = snap[i];
-                let forge = m.map.team(p.team).forge;
-                let at_forge = p.distance_to_point(forge.x, forge.y, forge.z) < 2.5;
+                let spot = m.map.team(p.team);
+                let at_forge = p.distance_to_point(spot.forge.x, spot.forge.y, spot.forge.z) < 2.5;
+                let at_shop = p.distance_to_point(spot.shop.x, spot.shop.y, spot.shop.z) <= 3.5;
+                let at_up =
+                    p.distance_to_point(spot.upgrades.x, spot.upgrades.y, spot.upgrades.z) <= 3.5;
                 if (p.x - x).hypot(p.z - z) < 0.04
                     && p.blocks_placed == placed
                     && p.shop_buys == buys
                     && !at_forge
+                    && !at_shop
+                    && !at_up
                     && !p.swinging
                 {
                     idle += 1;
@@ -1190,10 +1342,23 @@ mod tests {
         m.players[red].attack_cooldown = 0;
         m.melee(red, blue);
         assert_eq!(m.players[blue].last_attacker, Some(red));
+        m.players[blue].inv.iron = 12;
+        m.players[blue].inv.gold = 4;
+        m.players[blue].inv.diamond = 2;
+        m.players[blue].inv.emerald = 1;
         m.players[blue].y = f64::from(m.arena.void_y) - 2.0;
         m.tick_once();
         assert!(m.players[blue].void_deaths >= 1);
         assert!(m.players[red].kills >= 1);
+        assert_eq!(m.players[red].inv.iron, 12);
+        assert_eq!(m.players[red].inv.gold, 4);
+        assert_eq!(m.players[red].inv.diamond, 2);
+        assert_eq!(m.players[red].inv.emerald, 1);
+        assert_eq!(m.players[blue].inv.iron, 0);
+        assert_eq!(m.players[blue].inv.gold, 0);
+        assert_eq!(m.players[blue].inv.diamond, 0);
+        assert_eq!(m.players[blue].inv.emerald, 0);
+        assert!(!m.players[red].pending_kill_loot.is_empty());
     }
 
     #[test]
@@ -1373,5 +1538,255 @@ mod tests {
                 .map(|p| (p, m.arena.get(*p)))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn bots_spawn_and_respawn_on_exact_team_pad() {
+        let mut m = started();
+        for p in &m.players {
+            let spawn = m.map.team(p.team).spawn;
+            assert_eq!((p.x, p.y, p.z), (spawn.x, spawn.y, spawn.z));
+            assert_eq!(
+                (p.spawn_x, p.spawn_y, p.spawn_z),
+                (spawn.x, spawn.y, spawn.z)
+            );
+            assert_eq!(p.inv.iron, 0);
+            assert_eq!(p.inv.gold, 0);
+            assert_eq!(p.inv.diamond, 0);
+            assert_eq!(p.inv.emerald, 0);
+            assert_eq!(p.inv.wool, 0);
+            assert_eq!(p.inv.armor, crate::catalog::ArmorTier::Leather);
+            assert_eq!(p.inv.pickaxe, crate::catalog::PickaxeTier::None);
+        }
+        let i = m.players.iter().position(|p| p.bot).expect("bot");
+        let spawn = m.map.team(m.players[i].team).spawn;
+        m.kill(i, None, "test");
+        for _ in 0..crate::player::RESPAWN_TICKS {
+            m.players[i].tick_effects();
+        }
+        assert!(m.players[i].is_alive());
+        assert_eq!(
+            (m.players[i].x, m.players[i].y, m.players[i].z),
+            (spawn.x, spawn.y, spawn.z)
+        );
+    }
+
+    #[test]
+    fn eastwood_red_spawn_matches_ryan_pad() {
+        let map = crate::map::MapConfig::bundled("eastwood").expect("eastwood");
+        assert_eq!(
+            (map.red.spawn.x, map.red.spawn.y, map.red.spawn.z),
+            (0.5, 66.0, 67.5)
+        );
+        let dir = std::path::Path::new("/tmp/bedwars-maps");
+        if !dir.join("eastwood/region").is_dir() {
+            return;
+        }
+        let (map, arena) = crate::map::resolve_map("eastwood", dir);
+        let mut cfg = BedwarsConfig::default();
+        cfg.bot_fill = BotFillMode::Fill;
+        let mut m = BwMatch::new(map, arena, cfg);
+        m.start();
+        let pad = m.map.team(TeamColor::Red).spawn;
+        for p in m.players.iter().filter(|p| p.team == TeamColor::Red) {
+            assert_eq!(
+                (p.x, p.y, p.z),
+                (pad.x, pad.y, pad.z),
+                "{} must use exact loaded team.spawn {:?}",
+                p.name,
+                pad.xyz()
+            );
+        }
+    }
+
+    #[test]
+    fn bot_shop_buys_require_linger_at_the_villager() {
+        let mut m = started();
+        let i = m.players.iter().position(|p| p.bot).expect("bot");
+        m.players[i].inv.iron = 64;
+        m.players[i].visited_forge = true;
+        let far = m.map.team(m.players[i].team).spawn;
+        m.players[i].set_pos(far.x + 20.0, far.y, far.z + 20.0);
+        m.players[i].shop_ticks = 80;
+        assert_ne!(
+            m.buy(i, ShopItem::Wool),
+            BuyResult::Bought,
+            "remote buy must fail"
+        );
+        let shop = m.map.team(m.players[i].team).shop;
+        m.players[i].set_pos(shop.x, shop.y, shop.z);
+        m.players[i].shop_ticks = 49;
+        assert_ne!(
+            m.buy(i, ShopItem::Wool),
+            BuyResult::Bought,
+            "buy before 50 ticks at shop must fail"
+        );
+        m.players[i].shop_ticks = 50;
+        assert_eq!(m.buy(i, ShopItem::Wool), BuyResult::Bought);
+        assert!(m.players[i].min_shop_buy_ticks.unwrap() >= 50);
+        assert!(m.players[i].max_shop_buy_dist <= 3.5);
+        assert_eq!(m.players[i].inv.iron, 60);
+        assert_eq!(m.players[i].inv.wool, 16);
+        assert_eq!(m.players[i].iron_spent, 4);
+        assert_eq!(m.players[i].blocks_bought, 16);
+    }
+
+    #[test]
+    fn bots_visit_forge_then_shop_and_keep_economy() {
+        let mut m = started();
+        for _ in 0..2_400 {
+            m.tick_once();
+        }
+        let mut shoppers = 0u32;
+        for p in m.players.iter().filter(|p| p.bot) {
+            if p.shop_buys > 0 {
+                shoppers += 1;
+                assert!(
+                    p.shop_buys_without_forge == 0,
+                    "{} bought before visiting the forge",
+                    p.name
+                );
+                assert!(
+                    p.min_shop_buy_ticks.unwrap_or(0) >= 50,
+                    "{} shop linger {}",
+                    p.name,
+                    p.min_shop_buy_ticks.unwrap_or(0)
+                );
+                assert!(
+                    p.max_shop_buy_dist <= 3.5,
+                    "{} shop dist {}",
+                    p.name,
+                    p.max_shop_buy_dist
+                );
+            }
+            if p.upgrade_buys > 0 {
+                assert!(
+                    p.min_upgrade_buy_ticks.unwrap_or(0) >= 40,
+                    "{} upgrade linger {}",
+                    p.name,
+                    p.min_upgrade_buy_ticks.unwrap_or(0)
+                );
+                assert!(
+                    p.max_upgrade_buy_dist <= 3.5,
+                    "{} upgrade dist {}",
+                    p.name,
+                    p.max_upgrade_buy_dist
+                );
+            }
+            assert!(
+                p.iron_spent + u32::from(p.inv.iron) + p.iron_lost <= p.iron_picked,
+                "{} iron spent={} have={} lost={} picked={}",
+                p.name,
+                p.iron_spent,
+                p.inv.iron,
+                p.iron_lost,
+                p.iron_picked
+            );
+            assert!(
+                p.gold_spent + u32::from(p.inv.gold) + p.gold_lost <= p.gold_picked,
+                "{} gold ledger",
+                p.name
+            );
+            assert!(
+                p.diamond_spent + u32::from(p.inv.diamond) + p.diamond_lost <= p.diamond_picked,
+                "{} diamond ledger",
+                p.name
+            );
+            assert!(
+                p.emerald_spent + u32::from(p.inv.emerald) + p.emerald_lost <= p.emerald_picked,
+                "{} emerald ledger",
+                p.name
+            );
+            assert!(
+                p.blocks_placed <= p.blocks_bought,
+                "{} placed {} bought {}",
+                p.name,
+                p.blocks_placed,
+                p.blocks_bought
+            );
+        }
+        assert!(shoppers > 0, "at least one bot should shop in two minutes");
+        assert!(
+            m.players.iter().any(|p| p.bot && p.iron_picked > 0),
+            "bots must pick up forge iron"
+        );
+    }
+
+    #[test]
+    fn melee_and_void_kills_transfer_all_four_currencies() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        let blue = first_of(&m, TeamColor::Blue);
+        m.players[red].bot = false;
+        m.players[blue].bot = false;
+        m.players[red].inv.iron = 0;
+        m.players[red].inv.gold = 0;
+        m.players[red].inv.diamond = 0;
+        m.players[red].inv.emerald = 0;
+        m.players[blue].inv.iron = 8;
+        m.players[blue].inv.gold = 3;
+        m.players[blue].inv.diamond = 2;
+        m.players[blue].inv.emerald = 1;
+        m.players[blue].health = 1.0;
+        let spawn = m.map.team(TeamColor::Red).spawn;
+        m.players[red].set_pos(spawn.x, spawn.y, spawn.z);
+        m.players[blue].set_pos(spawn.x + 1.0, spawn.y, spawn.z);
+        m.players[red].attack_cooldown = 0;
+        m.melee(red, blue);
+        assert!(
+            !m.players[blue].is_alive() || m.players[blue].health < 1.0,
+            "melee should connect"
+        );
+        if m.players[blue].is_alive() {
+            m.kill(blue, Some(red), "melee");
+        }
+        assert_eq!(m.players[red].inv.iron, 8);
+        assert_eq!(m.players[red].inv.gold, 3);
+        assert_eq!(m.players[red].inv.diamond, 2);
+        assert_eq!(m.players[red].inv.emerald, 1);
+        assert_eq!(m.players[red].iron_picked, 8);
+        assert_eq!(m.players[blue].inv.iron, 0);
+
+        let green = first_of(&m, TeamColor::Green);
+        m.players[green].bot = false;
+        m.players[green].inv.iron = 5;
+        m.players[green].inv.gold = 1;
+        m.players[green].inv.diamond = 4;
+        m.players[green].inv.emerald = 2;
+        m.players[red].attack_cooldown = 0;
+        m.players[green].set_pos(spawn.x + 1.2, spawn.y, spawn.z);
+        m.melee(red, green);
+        assert_eq!(m.players[green].last_attacker, Some(red));
+        m.players[green].y = f64::from(m.arena.void_y) - 2.0;
+        m.tick_once();
+        assert!(m.players[green].void_deaths >= 1);
+        assert_eq!(m.players[red].inv.iron, 13);
+        assert_eq!(m.players[red].inv.gold, 4);
+        assert_eq!(m.players[red].inv.diamond, 6);
+        assert_eq!(m.players[red].inv.emerald, 3);
+        assert_eq!(m.players[green].inv.emerald, 0);
+    }
+
+    #[test]
+    fn combat_tag_expires_after_ten_seconds() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        let blue = first_of(&m, TeamColor::Blue);
+        m.players[red].bot = false;
+        m.players[blue].bot = false;
+        let spawn = m.map.team(TeamColor::Red).spawn;
+        m.players[red].set_pos(spawn.x, spawn.y, spawn.z);
+        m.players[blue].set_pos(spawn.x + 1.0, spawn.y, spawn.z);
+        m.players[red].attack_cooldown = 0;
+        m.melee(red, blue);
+        m.players[blue].inv.iron = 7;
+        m.tick = COMBAT_LOG_TICKS + 1;
+        m.players[blue].last_hit_tick = 0;
+        m.players[blue].y = f64::from(m.arena.void_y) - 2.0;
+        m.tick_once();
+        assert!(m.players[blue].void_deaths >= 1);
+        assert_eq!(m.players[red].kills, 0);
+        assert_eq!(m.players[red].inv.iron, 0);
+        assert_eq!(m.players[blue].inv.iron, 0);
     }
 }

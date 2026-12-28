@@ -20,7 +20,7 @@ use pumpkin_util::text::color::NamedColor;
 
 use crate::catalog::{Currency, Price, ShopCategory, ShopItem};
 use crate::game::UpgradeKind;
-use crate::inventory::BwInventory;
+use crate::inventory::{BwInventory, ResourcePile};
 use crate::team::TeamColor;
 use crate::traps::TrapKind;
 use crate::upgrades::{ForgeTier, TeamUpgrades};
@@ -455,6 +455,50 @@ fn take_item(player: &Player, item: &'static Item, mut left: u16) {
 
 pub fn grant_purchased(player: &Player, item: ShopItem, team: TeamColor) {
     grant_item(player, item, team);
+}
+
+/// Hypixel kill loot: insert the stolen ingots/gems and print `+12 Iron` lines.
+pub fn grant_kill_loot(player: &Player, pile: ResourcePile) {
+    let lines = [
+        (pile.iron, &Item::IRON_INGOT, "Iron", NamedColor::Gray),
+        (pile.gold, &Item::GOLD_INGOT, "Gold", NamedColor::Gold),
+        (
+            pile.diamond,
+            &Item::DIAMOND,
+            if pile.diamond == 1 {
+                "Diamond"
+            } else {
+                "Diamonds"
+            },
+            NamedColor::Aqua,
+        ),
+        (
+            pile.emerald,
+            &Item::EMERALD,
+            if pile.emerald == 1 {
+                "Emerald"
+            } else {
+                "Emeralds"
+            },
+            NamedColor::Green,
+        ),
+    ];
+    for (amount, item, name, color) in lines {
+        if amount == 0 {
+            continue;
+        }
+        let mut left = amount;
+        while left > 0 {
+            let n = left.min(64);
+            player
+                .inventory
+                .offer_or_drop_stack(ItemStack::new(n as u8, item), player);
+            left -= n;
+        }
+        player.send_system_message(
+            &TextComponent::text(format!("+{amount} {name}")).color_named(color),
+        );
+    }
 }
 
 fn grant_item(player: &Player, item: ShopItem, team: TeamColor) {

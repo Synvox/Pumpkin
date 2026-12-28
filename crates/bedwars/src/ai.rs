@@ -3,10 +3,15 @@
 use rustc_hash::FxHashMap;
 
 use crate::arena::{Arena, BlockPos3};
-use crate::catalog::{BwBlock, ShopItem};
+use crate::catalog::{ArmorTier, BwBlock, ShopItem};
+use crate::config::BotDifficulty;
 use crate::game::{BwMatch, UpgradeKind};
-use crate::generators::GenKind;
-use crate::player::{BotRole, Combatant, PlayerId};
+use crate::generators::{FORGE_SPLIT_RADIUS, GenKind};
+use crate::map::Vec3;
+use crate::player::{
+    BotRole, Combatant, PlayerId, SHOP_BUY_CADENCE, SHOP_MAX_TICKS, SHOP_MIN_TICKS,
+    SHOP_STAND_RANGE, UPGRADE_MAX_TICKS, UPGRADE_MIN_TICKS, UPGRADE_STAND_RANGE,
+};
 use crate::shop::BuyResult;
 use crate::team::TeamColor;
 use crate::traps::TrapKind;
@@ -54,17 +59,23 @@ pub fn tick_bots(m: &mut BwMatch) {
         if !m.players[i].bot || !m.players[i].is_alive() {
             continue;
         }
+        mark_forge_visit(m, i);
         let before = progress_snapshot(m, i);
-        try_fight(m, i);
+        let shopping = m.players[i].shop_ticks > 0 || m.players[i].upgrade_ticks > 0;
+        if !shopping {
+            try_fight(m, i);
+        }
         match m.players[i].role {
             BotRole::Builder => tick_builder(m, i),
             BotRole::Bridger => tick_bridger(m, i),
             BotRole::Attacker => tick_attacker(m, i),
             BotRole::Gatherer => tick_gatherer(m, i),
         }
-        try_fight(m, i);
+        if m.players[i].shop_ticks == 0 && m.players[i].upgrade_ticks == 0 {
+            try_fight(m, i);
+        }
         note_progress(m, i, before);
-        if m.players[i].idle_ticks > IDLE_LIMIT {
+        if m.players[i].idle_ticks > IDLE_LIMIT && !intentional_wait(m, i) {
             unstick(m, i);
         }
     }
@@ -111,9 +122,7 @@ fn closest_teammate_to_bed(m: &BwMatch, team: TeamColor, bed: BlockPos3) -> Opti
 }
 
 fn tick_builder(m: &mut BwMatch, i: usize) {
-    shop_basics(m, i);
     let team = m.players[i].team;
-    let forge = m.map.team(team).forge;
     let bed = m.map.team(team).bed.block();
     let spawn = m.map.team(team).spawn.block();
     let bed_alive = m.teams[team.id() as usize].bed_alive;
@@ -125,11 +134,14 @@ fn tick_builder(m: &mut BwMatch, i: usize) {
         hunt_survivor(m, i);
         return;
     }
+    if visit_shop(m, i, ShopKit::Defense) {
+        return;
+    }
     if m.players[i].inv.wool < 8
         && m.players[i].inv.end_stone < 4
         && m.players[i].inv.oak_planks < 4
     {
-        move_towards(m, i, forge.xyz(), 0.22);
+        go_forge(m, i);
         return;
     }
     let spawn_cell = (spawn.0, spawn.1, spawn.2);
@@ -181,12 +193,14 @@ fn stand_and_place_defense(
 }
 
 fn tick_bridger(m: &mut BwMatch, i: usize) {
-    shop_rush(m, i);
     if smash_nearby_bed(m, i) {
         return;
     }
     if let Some(j) = nearest_enemy(m, i, 8.0) {
         chase(m, i, j);
+        return;
+    }
+    if visit_shop(m, i, ShopKit::Rush) {
         return;
     }
     if should_restock(m, i, RUSH_WOOL) {
@@ -206,12 +220,14 @@ fn tick_bridger(m: &mut BwMatch, i: usize) {
 }
 
 fn tick_attacker(m: &mut BwMatch, i: usize) {
-    shop_rush(m, i);
     if smash_nearby_bed(m, i) {
         return;
     }
     if let Some(j) = nearest_enemy(m, i, 8.0) {
         chase(m, i, j);
+        return;
+    }
+    if visit_shop(m, i, ShopKit::Rush) {
         return;
     }
     if should_restock(m, i, GATHER_WOOL) {
@@ -275,8 +291,6 @@ fn attacker_dest(m: &BwMatch, i: usize) -> Option<(f64, f64, f64)> {
 }
 
 fn tick_gatherer(m: &mut BwMatch, i: usize) {
-    shop_basics(m, i);
-    shop_emerald_gear(m, i);
     if let Some(target) = nearest_enemy_bed(m, i) {
         let dest = (
             f64::from(target.0) + 0.5,
@@ -291,16 +305,10 @@ fn tick_gatherer(m: &mut BwMatch, i: usize) {
         chase(m, i, j);
         return;
     }
-    let team = m.players[i].team;
-    let base = m.map.team(team).upgrades;
-    let diamonds = m.players[i].inv.diamond;
-    let emeralds = m.players[i].inv.emerald;
-    if diamonds >= 4 || emeralds >= 1 {
-        move_towards(m, i, base.xyz(), 0.28);
-        if m.players[i].distance_to_point(base.x, base.y, base.z) < 3.0 {
-            spend_diamonds(m, i);
-            shop_emerald_gear(m, i);
-        }
+    if visit_shop(m, i, ShopKit::Gather) {
+        return;
+    }
+    if visit_upgrades(m, i) {
         return;
     }
     if nearest_enemy_bed(m, i).is_none() {
@@ -408,18 +416,39 @@ fn note_progress(m: &mut BwMatch, i: usize, before: Progress) {
     let p = &m.players[i];
     let moved = (p.x - before.x).hypot(p.z - before.z).hypot(p.y - before.y) > 0.04;
     let working = p.blocks_placed > before.placed || p.shop_buys > before.buys || p.swinging;
-    let forge = m.map.team(p.team).forge;
-    let at_forge = p.distance_to_point(forge.x, forge.y, forge.z) < 2.5;
-    if moved || working || at_forge {
+    if moved || working || intentional_wait(m, i) {
         m.players[i].idle_ticks = 0;
     } else {
         m.players[i].idle_ticks = m.players[i].idle_ticks.saturating_add(1);
     }
 }
 
+fn mark_forge_visit(m: &mut BwMatch, i: usize) {
+    let forge = m.map.team(m.players[i].team).forge;
+    if m.players[i].distance_to_point(forge.x, forge.y, forge.z) <= FORGE_SPLIT_RADIUS {
+        m.players[i].visited_forge = true;
+    }
+}
+
+fn intentional_wait(m: &BwMatch, i: usize) -> bool {
+    let p = &m.players[i];
+    if p.shop_ticks > 0 || p.upgrade_ticks > 0 {
+        return true;
+    }
+    let spot = m.map.team(p.team);
+    p.distance_to_point(spot.forge.x, spot.forge.y, spot.forge.z) <= FORGE_SPLIT_RADIUS
+        || p.distance_to_point(spot.shop.x, spot.shop.y, spot.shop.z) <= SHOP_STAND_RANGE
+        || p.distance_to_point(spot.upgrades.x, spot.upgrades.y, spot.upgrades.z)
+            <= UPGRADE_STAND_RANGE
+}
+
 fn unstick(m: &mut BwMatch, i: usize) {
     m.players[i].idle_ticks = 0;
     m.players[i].mining = None;
+    if intentional_wait(m, i) {
+        look_idle(m, i);
+        return;
+    }
     if m.players[i].inv.wool < 16 {
         go_forge(m, i);
         return;
@@ -453,55 +482,182 @@ fn unstick(m: &mut BwMatch, i: usize) {
     }
 }
 
-fn shop_basics(m: &mut BwMatch, i: usize) {
-    if m.players[i].inv.wool < 16 {
-        let _ = m.buy(i, ShopItem::Wool);
-    }
-    if m.players[i].inv.end_stone < 8 && m.players[i].inv.iron >= 24 {
-        let _ = m.buy(i, ShopItem::EndStone);
-    }
-    if m.players[i].inv.stone_sword == 0 && m.players[i].inv.iron >= 10 {
-        let _ = m.buy(i, ShopItem::StoneSword);
-    }
-    if m.players[i].inv.armor < crate::catalog::ArmorTier::Chainmail {
-        let _ = m.buy(i, ShopItem::ChainmailArmor);
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShopKit {
+    Defense,
+    Rush,
+    Gather,
 }
 
-fn shop_rush(m: &mut BwMatch, i: usize) {
-    shop_basics(m, i);
-    if m.players[i].inv.wool < 96 {
-        let _ = m.buy(i, ShopItem::Wool);
+fn npc_stand_point(npc: Vec3, spawn: Vec3) -> (f64, f64, f64) {
+    let dx = spawn.x - npc.x;
+    let dz = spawn.z - npc.z;
+    let len = dx.hypot(dz);
+    if len < 0.2 {
+        return (npc.x + 1.6, npc.y, npc.z);
     }
-    if m.players[i].inv.iron_sword == 0 && m.players[i].inv.gold >= 7 {
-        let _ = m.buy(i, ShopItem::IronSword);
-    }
-    if m.players[i].inv.knockback_stick == 0 && m.players[i].inv.gold >= 5 {
-        let _ = m.buy(i, ShopItem::KnockbackStick);
-    }
-    if m.players[i].inv.armor < crate::catalog::ArmorTier::Iron {
-        let _ = m.buy(i, ShopItem::IronArmor);
-    }
-    if m.players[i].inv.fireball < 2 && m.players[i].inv.iron >= 40 {
-        let _ = m.buy(i, ShopItem::Fireball);
-    }
-    if m.players[i].inv.tnt == 0 && m.players[i].inv.gold >= 8 {
-        let _ = m.buy(i, ShopItem::Tnt);
-    }
-    if m.players[i].inv.pickaxe == crate::catalog::PickaxeTier::None {
-        let _ = m.buy(i, ShopItem::Pickaxe);
-    }
-    shop_emerald_gear(m, i);
+    (npc.x + dx / len * 1.6, npc.y, npc.z + dz / len * 1.6)
 }
 
-fn shop_emerald_gear(m: &mut BwMatch, i: usize) {
-    if m.players[i].inv.diamond_sword == 0 && m.players[i].inv.emerald >= 4 {
-        let _ = m.buy(i, ShopItem::DiamondSword);
+fn can_afford(inv: &crate::inventory::BwInventory, item: ShopItem) -> bool {
+    let price = item.price();
+    inv.currency(price.currency) >= price.amount
+}
+
+fn wanted_shop_items(p: &Combatant, kit: ShopKit) -> Vec<ShopItem> {
+    let mut items = Vec::new();
+    let wool_cap = match kit {
+        ShopKit::Defense | ShopKit::Gather => 16,
+        ShopKit::Rush => 96,
+    };
+    if p.inv.wool < wool_cap {
+        items.push(ShopItem::Wool);
     }
-    if m.players[i].inv.armor < crate::catalog::ArmorTier::Diamond && m.players[i].inv.emerald >= 6
+    if p.inv.end_stone < 8 {
+        items.push(ShopItem::EndStone);
+    }
+    if matches!(kit, ShopKit::Rush | ShopKit::Gather) {
+        if p.inv.stone_sword == 0 && p.inv.iron_sword == 0 && p.inv.diamond_sword == 0 {
+            items.push(ShopItem::StoneSword);
+        }
+        if p.inv.armor < ArmorTier::Chainmail {
+            items.push(ShopItem::ChainmailArmor);
+        }
+        if p.inv.iron_sword == 0 && p.inv.diamond_sword == 0 {
+            items.push(ShopItem::IronSword);
+        }
+        if p.inv.knockback_stick == 0 {
+            items.push(ShopItem::KnockbackStick);
+        }
+        if p.inv.armor < ArmorTier::Iron {
+            items.push(ShopItem::IronArmor);
+        }
+        if p.inv.fireball < 2 {
+            items.push(ShopItem::Fireball);
+        }
+        if p.inv.tnt == 0 {
+            items.push(ShopItem::Tnt);
+        }
+        if p.inv.pickaxe == crate::catalog::PickaxeTier::None {
+            items.push(ShopItem::Pickaxe);
+        }
+        if p.inv.diamond_sword == 0 {
+            items.push(ShopItem::DiamondSword);
+        }
+        if p.inv.armor < ArmorTier::Diamond {
+            items.push(ShopItem::DiamondArmor);
+        }
+    }
+    items
+}
+
+fn next_affordable(p: &Combatant, kit: ShopKit) -> Option<ShopItem> {
+    wanted_shop_items(p, kit)
+        .into_iter()
+        .find(|item| can_afford(&p.inv, *item))
+}
+
+fn shop_linger_goal(difficulty: BotDifficulty, planned: u32) -> u32 {
+    let base = match difficulty {
+        BotDifficulty::Easy => 70,
+        BotDifficulty::Normal => 60,
+        BotDifficulty::Hard => 50,
+    };
+    (base + planned.saturating_mul(8)).clamp(SHOP_MIN_TICKS, SHOP_MAX_TICKS)
+}
+
+fn upgrade_linger_goal(difficulty: BotDifficulty) -> u32 {
+    match difficulty {
+        BotDifficulty::Easy => 56,
+        BotDifficulty::Normal => 48,
+        BotDifficulty::Hard => 40,
+    }
+    .clamp(UPGRADE_MIN_TICKS, UPGRADE_MAX_TICKS)
+}
+
+/// Walk to the Item Shop, face the villager, linger, then buy. True while this visit owns the tick.
+fn visit_shop(m: &mut BwMatch, i: usize, kit: ShopKit) -> bool {
+    let team = m.players[i].team;
+    let shop = m.map.team(team).shop;
+    let spawn = m.map.team(team).spawn;
+    let dist = m.players[i].distance_to_point(shop.x, shop.y, shop.z);
+    let at_shop = dist <= SHOP_STAND_RANGE;
+    let wanted = wanted_shop_items(&m.players[i], kit);
+    let affordable = next_affordable(&m.players[i], kit);
+    let lingering = m.players[i].shop_ticks > 0;
+
+    if !at_shop {
+        m.players[i].shop_ticks = 0;
+        if lingering {
+            // Keep walking back if the visit already started.
+        } else if affordable.is_none() || wanted.is_empty() || !m.players[i].visited_forge {
+            return false;
+        }
+        let stand = npc_stand_point(shop, spawn);
+        move_towards(m, i, stand, m.players[i].difficulty.walk_speed());
+        return true;
+    }
+
+    if !lingering && (wanted.is_empty() || affordable.is_none()) {
+        m.players[i].shop_ticks = 0;
+        return false;
+    }
+
+    m.players[i].look_at(shop.x, shop.y + 1.62, shop.z);
+    m.players[i].shop_ticks = m.players[i].shop_ticks.saturating_add(1);
+    let ticks = m.players[i].shop_ticks;
+    let planned = wanted
+        .iter()
+        .filter(|item| can_afford(&m.players[i].inv, **item))
+        .count() as u32;
+    let goal = shop_linger_goal(m.players[i].difficulty, planned.max(1));
+
+    if ticks >= SHOP_MIN_TICKS
+        && (ticks - SHOP_MIN_TICKS).is_multiple_of(SHOP_BUY_CADENCE)
+        && let Some(item) = affordable
     {
-        let _ = m.buy(i, ShopItem::DiamondArmor);
+        let _ = m.buy(i, item);
     }
+
+    let still_buying = next_affordable(&m.players[i], kit).is_some() && ticks < SHOP_MAX_TICKS;
+    if ticks < goal || still_buying {
+        return true;
+    }
+    m.players[i].shop_ticks = 0;
+    false
+}
+
+/// Walk to Team Upgrades, face the villager, linger, then spend diamonds.
+fn visit_upgrades(m: &mut BwMatch, i: usize) -> bool {
+    let team = m.players[i].team;
+    let npc = m.map.team(team).upgrades;
+    let spawn = m.map.team(team).spawn;
+    let dist = m.players[i].distance_to_point(npc.x, npc.y, npc.z);
+    let at = dist <= UPGRADE_STAND_RANGE;
+    let diamonds = m.players[i].inv.diamond;
+    let lingering = m.players[i].upgrade_ticks > 0;
+    if diamonds < 4 && !lingering {
+        m.players[i].upgrade_ticks = 0;
+        return false;
+    }
+    if !at {
+        m.players[i].upgrade_ticks = 0;
+        let stand = npc_stand_point(npc, spawn);
+        move_towards(m, i, stand, m.players[i].difficulty.walk_speed());
+        return true;
+    }
+    m.players[i].look_at(npc.x, npc.y + 1.62, npc.z);
+    m.players[i].upgrade_ticks = m.players[i].upgrade_ticks.saturating_add(1);
+    let ticks = m.players[i].upgrade_ticks;
+    let goal = upgrade_linger_goal(m.players[i].difficulty);
+    if ticks >= UPGRADE_MIN_TICKS && m.players[i].inv.diamond >= 4 {
+        spend_diamonds(m, i);
+    }
+    if ticks < goal || (m.players[i].inv.diamond >= 4 && ticks < UPGRADE_MAX_TICKS) {
+        return true;
+    }
+    m.players[i].upgrade_ticks = 0;
+    false
 }
 
 fn should_restock(m: &BwMatch, i: usize, want: u16) -> bool {
@@ -897,12 +1053,25 @@ fn bed_halves(arena: &Arena, bed: BlockPos3) -> Vec<BlockPos3> {
     halves
 }
 
+fn torso_overlaps_block(p: &Combatant, pos: BlockPos3) -> bool {
+    let bx0 = f64::from(pos.0);
+    let by0 = f64::from(pos.1);
+    let bz0 = f64::from(pos.2);
+    let overlap_x = p.x + HALF_W > bx0 && p.x - HALF_W < bx0 + 1.0;
+    let overlap_z = p.z + HALF_W > bz0 && p.z - HALF_W < bz0 + 1.0;
+    let torso0 = p.y + 1.0;
+    let torso1 = p.y + PLAYER_HEIGHT;
+    overlap_x && overlap_z && torso1 > by0 && torso0 < by0 + 1.0
+}
+
 fn would_trap_self(m: &BwMatch, i: usize, pos: BlockPos3) -> bool {
-    let p = &m.players[i];
-    let nx = f64::from(pos.0) + 0.5;
-    let ny = f64::from(pos.1);
-    let nz = f64::from(pos.2) + 0.5;
-    (p.x - nx).abs() < HALF_W + 0.05 && (p.z - nz).abs() < HALF_W + 0.05 && (p.y - ny).abs() < 1.0
+    torso_overlaps_block(&m.players[i], pos)
+}
+
+fn would_trap_anyone(m: &BwMatch, pos: BlockPos3) -> bool {
+    m.players
+        .iter()
+        .any(|p| p.is_alive() && torso_overlaps_block(p, pos))
 }
 
 fn xz_step(x: f64, y: f64, z: f64) -> Step {
@@ -1339,6 +1508,9 @@ fn mine_ticks(block: BwBlock) -> u32 {
 
 fn place_block_at(m: &mut BwMatch, i: usize, pos: (i32, i32, i32)) {
     if !m.arena.get(pos).is_air() {
+        return;
+    }
+    if would_trap_anyone(m, pos) {
         return;
     }
     if !m.players[i].inv.consume_bridge_block() {

@@ -390,9 +390,12 @@ impl EventHandler<EntityDamageByEntityEvent> for DamageHandler {
         let victim = event.entity_id;
         let damager = event.damager_id;
         Box::pin(async move {
-            if runtime::lock().same_team_entities(damager, victim) {
+            let mut rt = runtime::lock();
+            if rt.same_team_entities(damager, victim) {
                 event.cancelled = true;
                 event.damage = 0.0;
+            } else {
+                rt.note_combat_tag(damager, victim);
             }
         })
     }
