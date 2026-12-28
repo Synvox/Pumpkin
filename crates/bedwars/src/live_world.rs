@@ -1,7 +1,7 @@
 //! Void overworld, Hypixel map stamp, and safe spawn footing for live clients.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use pumpkin_core::entity::item::ItemEntity;
 use pumpkin_core::entity::player::Player;
@@ -13,6 +13,10 @@ use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockStateId};
+use pumpkin_inventory::player::player_inventory::PlayerInventory;
+use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
+use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_protocol::java::client::play::CSetPlayerInventory;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
@@ -24,8 +28,9 @@ use pumpkin_world::generation::hooks::{ChunkDecorationContext, ChunkDecorator};
 use pumpkin_world::world::BlockFlags;
 use pumpkin_world::world_info::data_files::write_world_gen_settings;
 use pumpkin_world::world_info::{BiomeSource, GeneratorSettings, WorldGenSettings};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::arena::{Arena, BlockPos3};
 use crate::catalog::BwBlock;
@@ -295,23 +300,101 @@ fn publish_stamp_from(blocks: &[(BlockPos3, BwBlock)]) {
 }
 
 async fn write_blocks(world: &Arc<World>, blocks: &[(BlockPos3, BlockStateId)]) {
-    let mut chunks = FxHashSet::<(i32, i32)>::default();
-    for (pos, _) in blocks {
-        chunks.insert((pos.0 >> 4, pos.2 >> 4));
+    let mut by_chunk: FxHashMap<(i32, i32), Vec<(BlockPos3, BlockStateId)>> = FxHashMap::default();
+    for (pos, state) in blocks {
+        by_chunk
+            .entry((pos.0 >> 4, pos.2 >> 4))
+            .or_default()
+            .push((*pos, *state));
     }
-    for (cx, cz) in chunks {
+    let mut keys: Vec<(i32, i32)> = by_chunk.keys().copied().collect();
+    // Lobby is at origin. Fetch nearest columns first so join and `/bw start`
+    // land on stamped ground instead of waiting on the far side of the map.
+    keys.sort_unstable_by_key(|(x, z)| x.saturating_mul(*x).saturating_add(z.saturating_mul(*z)));
+    for key in keys {
         world
             .level
-            .get_or_fetch_chunk(Vector2::new(cx, cz), |_| ())
+            .get_or_fetch_chunk(Vector2::new(key.0, key.1), |_| ())
+            .await;
+        let Some(placed) = by_chunk.remove(&key) else {
+            continue;
+        };
+        for (pos, state) in placed {
+            world.set_block_state(
+                &BlockPos(Vector3::new(pos.0, pos.1, pos.2)),
+                state,
+                stamp_flags(),
+            );
+        }
+    }
+}
+
+fn playable_chunk_coords(map: &MapConfig) -> Vec<(i32, i32)> {
+    let mut coords = Vec::new();
+    let mut push = |v: Vec3| {
+        coords.push((v.x.floor() as i32 >> 4, v.z.floor() as i32 >> 4));
+    };
+    push(map.lobby);
+    for color in TeamColor::ALL {
+        let team = map.team(color);
+        push(team.spawn);
+        push(team.bed);
+        push(team.forge);
+        push(team.shop);
+        push(team.upgrades);
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    coords
+}
+
+/// Ticket and generate lobby plus every team island before a live client lands there.
+pub fn request_playable_chunks(world: &Arc<World>, map: &MapConfig) {
+    let coords = playable_chunk_coords(map);
+    {
+        let mut lock = world
+            .level
+            .chunk_loading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (x, z) in &coords {
+            lock.add_force_ticket(Vector2::new(*x, *z));
+        }
+        lock.send_change();
+    }
+    let world = world.clone();
+    let level = world.level.clone();
+    let _ = level.spawn_task(async move {
+        for (x, z) in coords {
+            world
+                .level
+                .get_or_fetch_chunk(Vector2::new(x, z), |_| ())
+                .await;
+        }
+    });
+}
+
+/// Wait until lobby and island columns are in `loaded_chunks`.
+pub async fn fetch_playable_chunks(world: &Arc<World>, map: &MapConfig) {
+    for (x, z) in playable_chunk_coords(map) {
+        world
+            .level
+            .get_or_fetch_chunk(Vector2::new(x, z), |_| ())
             .await;
     }
-    for (pos, state) in blocks {
-        world.set_block_state(
-            &BlockPos(Vector3::new(pos.0, pos.1, pos.2)),
-            *state,
-            stamp_flags(),
-        );
-    }
+}
+
+fn send_landing_chunk(player: &Player) {
+    let world = player.world();
+    let Some(player) = world.get_player_by_uuid(player.gameprofile.id) else {
+        return;
+    };
+    let world_c = world.clone();
+    let level = world.level.clone();
+    let _ = level.spawn_task(async move {
+        world_c.send_center_chunk(&player).await;
+        reveal_entities_to_players(&world_c);
+    });
 }
 
 /// Apply only the positions whose live value differs from `applied`.
@@ -350,9 +433,106 @@ pub fn sync_live_blocks(
     }
 }
 
-/// Teleport a connected Java client. `set_pos` alone does not send a teleport packet.
+/// How close two positions must be to treat a second teleport as a no-op.
+const TELEPORT_EPS: f64 = 0.05;
+
+fn pending_teleports() -> &'static Mutex<FxHashMap<Uuid, Vector3<f64>>> {
+    static PENDING: OnceLock<Mutex<FxHashMap<Uuid, Vector3<f64>>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
+
+fn pending_lock() -> std::sync::MutexGuard<'static, FxHashMap<Uuid, Vector3<f64>>> {
+    pending_teleports()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[must_use]
+fn same_pos(a: Vector3<f64>, b: Vector3<f64>) -> bool {
+    (a.x - b.x).abs() < TELEPORT_EPS
+        && (a.y - b.y).abs() < TELEPORT_EPS
+        && (a.z - b.z).abs() < TELEPORT_EPS
+}
+
+/// True when a new `CPlayerPosition` would not overwrite an in-flight teleport id.
+///
+/// Pumpkin's join path sends teleport id 1 from `spawn_java_player`, then fires
+/// `PlayerJoinEvent`. A second `request_teleport` there overwrites `awaiting_teleport`
+/// so the client's `ConfirmTeleportation` for id 1 is kicked as `Wrong teleport id`.
+#[must_use]
+pub fn can_send_teleport(player: &Player) -> bool {
+    if !player.has_client_loaded() {
+        return false;
+    }
+    player
+        .awaiting_teleport
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none()
+}
+
+/// Drop a queued destination (leave, or after the packet is sent).
+pub fn clear_pending_teleport(uuid: Uuid) {
+    pending_lock().remove(&uuid);
+}
+
+/// Drop every queued destination. Tests reset the process-wide match director with this.
+pub fn clear_all_pending_teleports() {
+    pending_lock().clear();
+}
+
+/// Teleport a connected Java client without colliding with an in-flight teleport id.
+///
+/// `set_pos` alone does not send a teleport packet. `request_teleport` sends one and
+/// stores the new id in `awaiting_teleport`. Vanilla confirms every id in order, so we
+/// only send when the previous id is confirmed and `SPlayerLoaded` has arrived.
 pub fn teleport_player(player: &Player, pos: Vector3<f64>) {
-    player.request_teleport(pos, 0.0, 0.0);
+    let uuid = player.gameprofile.id;
+    if !can_send_teleport(player) {
+        pending_lock().insert(uuid, pos);
+        return;
+    }
+    pending_lock().remove(&uuid);
+    let current = player.living_entity.entity.pos.load();
+    if same_pos(current, pos) {
+        return;
+    }
+    let yaw = player.living_entity.entity.yaw.load();
+    let pitch = player.living_entity.entity.pitch.load();
+    player.request_teleport(pos, yaw, pitch);
+    // Join uses `World::send_center_chunk` so the landing column is on the wire
+    // before batches. `/bw start` and respawn must do the same or the client
+    // sits in an unsent island chunk and never receives bot/NPC spawn packets.
+    send_landing_chunk(player);
+}
+
+/// Pair every connected player with nearby tracked entities.
+///
+/// Bots and shopkeepers often spawn while island chunks are still in flight. Vanilla
+/// `isChunkTracked` skips the spawn packet until the chunk is ready, and there is no
+/// retry until the next chunk send. Re-pairing after teleports and each tick closes that gap.
+pub fn reveal_entities_to_players(world: &World) {
+    for player in world.players.load().iter() {
+        world
+            .entity_tracker
+            .pair_new_player_with_tracked_entities(player, world);
+    }
+}
+
+/// Send queued teleports once the client has confirmed the previous id and loaded.
+pub fn flush_pending_teleports(world: &World) {
+    let snapshot: Vec<(Uuid, Vector3<f64>)> = pending_lock()
+        .iter()
+        .map(|(uuid, pos)| (*uuid, *pos))
+        .collect();
+    for (uuid, pos) in snapshot {
+        let Some(player) = world.get_player_by_uuid(uuid) else {
+            continue;
+        };
+        if can_send_teleport(&player) {
+            teleport_player(&player, pos);
+        }
+    }
 }
 
 /// Wooden sword and team-dyed leather armor.
@@ -378,9 +558,14 @@ pub fn equip_starter(player: &Player, team: TeamColor) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             eq.put(&slot, stack.clone());
         }
+        let inv_slot = slot.get_offset_entity_slot_id(PlayerInventory::MAIN_SIZE as i32);
         player
             .living_entity
-            .send_equipment_changes(&[(slot, stack)]);
+            .send_equipment_changes(&[(slot, stack.clone())]);
+        player.try_send_slot_set_packet(&CSetPlayerInventory::new(
+            VarInt(inv_slot),
+            &ItemStackSerializer::from(stack),
+        ));
     }
 }
 
@@ -563,5 +748,13 @@ mod tests {
         let (pos, block) = sample.expect("map should contain solid blocks");
         assert_ne!(block_state_id(block), Block::AIR.default_state.id);
         assert!(pos.1 > arena.void_y);
+    }
+
+    #[test]
+    fn same_pos_treats_sub_block_jitter_as_already_there() {
+        let a = Vector3::new(0.5, 95.0, 0.5);
+        assert!(same_pos(a, Vector3::new(0.5, 95.0, 0.5)));
+        assert!(same_pos(a, Vector3::new(0.52, 95.01, 0.49)));
+        assert!(!same_pos(a, Vector3::new(0.5, 73.0, 75.5)));
     }
 }

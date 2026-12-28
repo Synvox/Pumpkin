@@ -75,6 +75,7 @@ impl Runtime {
                     .map(|(p, b)| (*p, *b))
                     .collect::<Vec<_>>(),
             );
+            live_world::request_playable_chunks(world, &m.map);
             self.applied.clone_from(&m.arena.live);
         }
     }
@@ -103,6 +104,7 @@ impl Runtime {
                     .map(|(p, b)| (*p, *b))
                     .collect::<Vec<_>>(),
             );
+            live_world::request_playable_chunks(world, &m.map);
             self.applied.clone_from(&m.arena.live);
             for player in world.players.load().iter() {
                 let Some(idx) = m.player_by_id(PlayerId(player.gameprofile.id)) else {
@@ -118,6 +120,7 @@ impl Runtime {
             crate::npc::spawn_shopkeepers(world, &m.map);
             self.holograms = crate::hologram::spawn_generators(world, m);
             live_world::spawn_generator_drops(world, &m.map);
+            live_world::reveal_entities_to_players(world);
         }
         format!("Started {} ({} players)", m.map.name, m.players.len())
     }
@@ -137,6 +140,7 @@ impl Runtime {
                         .map(|(p, b)| (*p, *b))
                         .collect::<Vec<_>>(),
                 );
+                live_world::request_playable_chunks(world, &m.map);
                 self.applied.clone_from(&m.arena.live);
             }
             return "Stopped".to_string();
@@ -172,6 +176,7 @@ impl Runtime {
                     .map(|(p, b)| (*p, *b))
                     .collect::<Vec<_>>(),
             );
+            live_world::request_playable_chunks(world, &next.map);
             self.applied.clone_from(&next.arena.live);
         }
         self.r#match = Some(next);
@@ -188,6 +193,13 @@ impl Runtime {
             m.config.bot_difficulty = diff;
         }
         format!("Bots {fill:?} count={count} {diff:?}")
+    }
+
+    /// Replace process-wide match state. Live-protocol tests share this process with unit tests.
+    #[cfg(test)]
+    pub fn reset_for_test(&mut self) {
+        *self = Self::new();
+        live_world::clear_all_pending_teleports();
     }
 
     pub fn join_team(&mut self, uuid: Uuid, team: TeamColor, name: &str) -> String {
@@ -256,6 +268,7 @@ impl Runtime {
     }
 
     pub fn on_leave(&mut self, uuid: Uuid) {
+        live_world::clear_pending_teleport(uuid);
         self.guis.remove(&uuid);
         if let Some(m) = self.r#match.as_mut()
             && let Some(idx) = m.player_by_id(PlayerId(uuid))
@@ -265,6 +278,10 @@ impl Runtime {
     }
 
     pub fn tick(&mut self) {
+        if let Some(world) = &self.world {
+            live_world::flush_pending_teleports(world);
+            live_world::reveal_entities_to_players(world);
+        }
         let Some(m) = self.r#match.as_mut() else {
             return;
         };

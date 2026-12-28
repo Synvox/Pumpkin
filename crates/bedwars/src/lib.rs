@@ -129,9 +129,13 @@ pub fn prepare_server_config(
 
 /// Installs Bedwars commands, events, and the match director.
 pub fn install(server: &Server) {
+    install_with_config(server, BedwarsConfig::load());
+}
+
+/// Install Bedwars with an explicit config (tests boot a server without CLI flags).
+pub fn install_with_config(server: &Server, cfg: BedwarsConfig) {
     pumpkin_core::server::KINGDOMS_TICK_WORLDS_INLINE
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let cfg = BedwarsConfig::load();
     runtime::lock().configure(cfg.clone());
     server.command_dispatcher.rcu(|dispatcher| {
         let mut next = (**dispatcher).clone();
@@ -204,6 +208,9 @@ impl EventHandler<WorldInitEvent> for AttachOnWorldInit {
 pub fn is_requested(args: impl Iterator<Item = String>) -> bool {
     BedwarsConfig::load_with_args(args).enabled
 }
+
+#[cfg(test)]
+mod live_protocol;
 
 #[cfg(test)]
 mod tests {
