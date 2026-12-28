@@ -7,6 +7,9 @@ use crate::upgrades::TeamUpgrades;
 /// Vanilla 1.9+ base attack speed is 4. 1024 removes the cooldown bar.
 pub const ATTACK_SPEED_18: f64 = 1024.0;
 
+/// Ticks between bot/human swings in this sim (about 0.5s).
+pub const SWING_COOLDOWN_TICKS: u32 = 10;
+
 pub fn melee_damage(attacker: &Combatant, upgrades: &TeamUpgrades) -> f32 {
     let mut dmg = attacker.inv.best_melee_damage();
     if upgrades.sharpness {
@@ -35,7 +38,11 @@ pub fn melee_hit(
     if !attacker.is_alive() || !victim.is_alive() || attacker.team == victim.team {
         return 0.0;
     }
+    if attacker.attack_cooldown > 0 {
+        return 0.0;
+    }
     attacker.swinging = true;
+    attacker.attack_cooldown = SWING_COOLDOWN_TICKS;
     victim.invis = 0;
     let raw = melee_damage(attacker, atk_up);
     let reduced = raw * (1.0 - armor_reduction(victim, def_up.protection));
@@ -164,5 +171,37 @@ mod tests {
         assert!(dmg > 7.0);
         assert!(b.health < MAX_HEALTH);
         assert!(b.vx.abs() > 0.0 || b.vz.abs() > 0.0);
+    }
+
+    #[test]
+    fn swing_cooldown_blocks_a_second_hit() {
+        let mut a = dude(TeamColor::Red, "a");
+        let mut b = dude(TeamColor::Blue, "b");
+        b.x = 1.0;
+        let d1 = melee_hit(
+            &mut a,
+            &mut b,
+            &TeamUpgrades::default(),
+            &TeamUpgrades::default(),
+        );
+        assert!(d1 > 0.0);
+        let hp = b.health;
+        let d2 = melee_hit(
+            &mut a,
+            &mut b,
+            &TeamUpgrades::default(),
+            &TeamUpgrades::default(),
+        );
+        assert_eq!(d2, 0.0);
+        assert_eq!(b.health, hp);
+        a.attack_cooldown = 0;
+        let d3 = melee_hit(
+            &mut a,
+            &mut b,
+            &TeamUpgrades::default(),
+            &TeamUpgrades::default(),
+        );
+        assert!(d3 > 0.0);
+        assert!(b.health < hp);
     }
 }

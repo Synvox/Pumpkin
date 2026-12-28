@@ -38,6 +38,19 @@ impl Arena {
         self.live.get(&pos).copied().unwrap_or(BwBlock::Air)
     }
 
+    #[must_use]
+    pub fn solid(&self, pos: BlockPos3) -> bool {
+        !self.get(pos).is_air()
+    }
+
+    /// Highest solid block at `(x, z)` in `[from_y - down, from_y + up]`.
+    #[must_use]
+    pub fn floor_y(&self, x: i32, z: i32, from_y: i32, down: i32, up: i32) -> Option<i32> {
+        let lo = from_y.saturating_sub(down);
+        let hi = from_y.saturating_add(up);
+        (lo..=hi).rev().find(|&y| self.solid((x, y, z)))
+    }
+
     pub fn set_player_block(&mut self, pos: BlockPos3, block: BwBlock) -> bool {
         if !self.in_build_bounds(pos) {
             return false;
@@ -203,6 +216,15 @@ mod tests {
         blocks.insert((3, 65, 3), BwBlock::Bed(TeamColor::Red));
         blocks.insert((3, 65, 4), BwBlock::BedHead(TeamColor::Red));
         Arena::new(blocks, 0)
+    }
+
+    #[test]
+    fn floor_y_finds_highest_solid() {
+        let a = island();
+        assert_eq!(a.floor_y(2, 2, 70, 10, 2), Some(64));
+        assert!(a.floor_y(20, 20, 70, 4, 2).is_none());
+        assert!(a.solid((2, 64, 2)));
+        assert!(!a.solid((2, 66, 2)));
     }
 
     #[test]

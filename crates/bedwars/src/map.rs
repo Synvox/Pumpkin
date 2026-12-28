@@ -282,7 +282,8 @@ pub fn resolve_map(name: &str, maps_dir: &Path) -> (MapConfig, Arena) {
 }
 
 fn finish_anvil(cfg: MapConfig, mut arena: Arena) -> (MapConfig, Arena) {
-    let cfg = crate::discover::discover(cfg, &arena);
+    let mut cfg = crate::discover::discover(cfg, &arena);
+    crate::discover::snap_shared_gens(&mut cfg, &mut arena);
     arena.void_y = cfg.void_y;
     (cfg, arena)
 }

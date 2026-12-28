@@ -349,4 +349,26 @@ mod tests {
             report.p95_ns
         );
     }
+
+    #[test]
+    fn anvil_dreamgrove_gens_are_above_void() {
+        let dir = Path::new("/tmp/bedwars-maps");
+        if !dir.join("dreamgrove/region").is_dir() {
+            return;
+        }
+        let (map, arena, source) = load_sim_map("dreamgrove", dir);
+        assert!(source.contains("Anvil"), "{source}");
+        for d in &map.diamonds {
+            assert!(
+                d.y > f64::from(arena.void_y) + 1.0,
+                "diamond {d:?} in void {}",
+                arena.void_y
+            );
+            let p = d.block();
+            assert!(
+                arena.floor_y(p.0, p.2, p.1, 4, 2).is_some(),
+                "diamond pad missing at {p:?}"
+            );
+        }
+    }
 }

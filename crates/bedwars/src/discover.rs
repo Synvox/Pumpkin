@@ -93,6 +93,61 @@ pub fn discover(mut map: MapConfig, arena: &Arena) -> MapConfig {
     map
 }
 
+/// Hypixel WDL captures often omit diamond/emerald pads and keep a lobby roof.
+/// Snap gens onto the playable island layer (bed Y), and stamp a pad if the column is void.
+pub fn snap_shared_gens(map: &mut MapConfig, arena: &mut Arena) {
+    let playable = playable_y(map);
+    for d in &mut map.diamonds {
+        *d = snap_or_pad(arena, *d, playable, BwBlock::DiamondBlock);
+    }
+    for e in &mut map.emeralds {
+        *e = snap_or_pad(arena, *e, playable, BwBlock::EmeraldBlock);
+    }
+}
+
+fn playable_y(map: &MapConfig) -> i32 {
+    let mut ys: Vec<i32> = crate::team::TeamColor::ALL
+        .iter()
+        .map(|c| map.team(*c).bed.y.round() as i32)
+        .collect();
+    ys.sort_unstable();
+    ys.get(ys.len() / 2).copied().unwrap_or(70)
+}
+
+fn snap_or_pad(arena: &mut Arena, at: Vec3, playable: i32, top: BwBlock) -> Vec3 {
+    let x = at.x.round() as i32;
+    let z = at.z.round() as i32;
+    if let Some((sx, sy, sz)) = nearby_stand(arena, x, z, playable) {
+        return Vec3::new(f64::from(sx) + 0.5, f64::from(sy + 1), f64::from(sz) + 0.5);
+    }
+    let y = playable.max(arena.void_y + 4).max(arena.min.1 + 1);
+    for dx in -2..=2 {
+        for dz in -2..=2 {
+            arena.insert_original((x + dx, y, z + dz), BwBlock::Sandstone);
+        }
+    }
+    arena.insert_original((x, y + 1, z), top);
+    Vec3::new(f64::from(x) + 0.5, f64::from(y + 1), f64::from(z) + 0.5)
+}
+
+fn nearby_stand(arena: &Arena, x: i32, z: i32, playable: i32) -> Option<(i32, i32, i32)> {
+    for r in 0i32..=4 {
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx.abs() != r && dz.abs() != r && r > 0 {
+                    continue;
+                }
+                if let Some(fy) = arena.floor_y(x + dx, z + dz, playable, 16, 10)
+                    && (fy - playable).abs() <= 16
+                {
+                    return Some((x + dx, fy, z + dz));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn map_team_mut(map: &mut MapConfig, color: TeamColor) -> &mut TeamSpot {
     match color {
         TeamColor::Red => &mut map.red,
@@ -144,5 +199,22 @@ mod tests {
             assert!(arena.get(bed).is_bed() || arena.get((bed.0, bed.1, bed.2 - 1)).is_bed());
         }
         assert!(found.void_y <= 40);
+    }
+
+    #[test]
+    fn snap_shared_gens_stamps_a_pad_over_void() {
+        let (mut map, mut arena) = builtin_map("d");
+        map.diamonds = vec![Vec3::new(50.0, 10.0, 50.0)];
+        snap_shared_gens(&mut map, &mut arena);
+        let d = map.diamonds[0];
+        assert!(
+            d.y > 30.0,
+            "pad should sit on the playable layer, got {d:?}"
+        );
+        let pos = d.block();
+        assert!(
+            arena.floor_y(pos.0, pos.2, pos.1, 4, 2).is_some(),
+            "stamped pad must be walkable"
+        );
     }
 }

@@ -103,6 +103,9 @@ pub struct Combatant {
     pub jump: u32,
     pub blindness: u32,
     pub mining_fatigue: u32,
+    pub attack_cooldown: u32,
+    pub last_attacker: Option<usize>,
+    pub last_hit_tick: u64,
     pub spawn_x: f64,
     pub spawn_y: f64,
     pub spawn_z: f64,
@@ -155,6 +158,9 @@ impl Combatant {
             jump: 0,
             blindness: 0,
             mining_fatigue: 0,
+            attack_cooldown: 0,
+            last_attacker: None,
+            last_hit_tick: 0,
             spawn_x: spawn.0,
             spawn_y: spawn.1,
             spawn_z: spawn.2,
@@ -179,6 +185,7 @@ impl Combatant {
         self.jump = self.jump.saturating_sub(1);
         self.blindness = self.blindness.saturating_sub(1);
         self.mining_fatigue = self.mining_fatigue.saturating_sub(1);
+        self.attack_cooldown = self.attack_cooldown.saturating_sub(1);
         self.swinging = false;
         if let LifeState::Respawning { ticks } = self.life {
             if ticks <= 1 {
@@ -235,6 +242,7 @@ impl Combatant {
         self.vy = 0.0;
         self.vz = 0.0;
         self.invis = 0;
+        self.last_attacker = None;
         if bed_alive {
             self.life = LifeState::Respawning {
                 ticks: RESPAWN_TICKS,
@@ -269,6 +277,12 @@ impl Combatant {
     pub fn distance_to_point(&self, x: f64, y: f64, z: f64) -> f64 {
         (self.x - x).hypot(self.z - z).hypot(self.y - y)
     }
+
+    /// True while knockback/fall should override bot pathing.
+    #[must_use]
+    pub fn riding_knockback(&self) -> bool {
+        self.vx.hypot(self.vz) > 0.20 || self.vy > 0.25 || self.vy < -0.30
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +307,23 @@ mod tests {
         assert_eq!(p.health, MAX_HEALTH);
         assert!(p.die(false));
         assert!(p.is_eliminated());
+    }
+
+    #[test]
+    fn knockback_velocity_counts_as_riding() {
+        let mut p = Combatant::new(
+            "Bot",
+            TeamColor::Red,
+            true,
+            BotRole::Rusher,
+            BotDifficulty::Normal,
+            (0.0, 70.0, 0.0),
+        );
+        assert!(!p.riding_knockback());
+        p.vx = 0.5;
+        assert!(p.riding_knockback());
+        p.vx = 0.0;
+        p.vy = -0.5;
+        assert!(p.riding_knockback());
     }
 }

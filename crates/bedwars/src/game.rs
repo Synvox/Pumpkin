@@ -388,7 +388,8 @@ impl BwMatch {
                 .heal_pool;
             heal_tick(&mut self.players[i], heal, at_base);
             if self.arena.is_void(self.players[i].y) || self.players[i].y < f64::from(void_y) {
-                self.kill(i, None, "void");
+                let killer = self.combat_log_killer(i);
+                self.kill(i, killer, "void");
             }
             self.players[i].tick_effects();
         }
@@ -399,7 +400,7 @@ impl BwMatch {
         let bx = p.x.floor() as i32;
         let bz = p.z.floor() as i32;
         let by = p.y.floor() as i32;
-        for y in (by.saturating_sub(3)..=by).rev() {
+        for y in (by.saturating_sub(8)..=by).rev() {
             if self.arena.get((bx, y, bz)).is_air() {
                 continue;
             }
@@ -588,9 +589,30 @@ impl BwMatch {
             let (atk, vic) = two_players(&mut self.players, attacker, victim);
             melee_hit(atk, vic, &atk_up, &def_up)
         };
+        if dmg > 0.0 {
+            self.players[victim].last_attacker = Some(attacker);
+            self.players[victim].last_hit_tick = self.tick;
+        }
         if dmg > 0.0 && self.players[victim].health <= 0.0 {
             self.kill(victim, Some(attacker), "melee");
         }
+    }
+
+    /// Credit a void death to whoever last hit this player (Hypixel combat log).
+    fn combat_log_killer(&self, victim: usize) -> Option<usize> {
+        const WINDOW: u64 = 80;
+        let p = &self.players[victim];
+        let attacker = p.last_attacker?;
+        if self.tick.saturating_sub(p.last_hit_tick) > WINDOW {
+            return None;
+        }
+        if attacker == victim || attacker >= self.players.len() {
+            return None;
+        }
+        if self.players[attacker].team == p.team {
+            return None;
+        }
+        Some(attacker)
     }
 
     pub fn launch_fireball(&mut self, idx: usize) -> bool {
@@ -645,11 +667,34 @@ impl BwMatch {
         }
     }
 
+    /// Rank for Game End: bed, alive, final kills, kills, beds broken, then a seed mix.
+    #[must_use]
+    pub fn team_rank_key(&self, team: TeamColor) -> (u8, usize, u32, u32, u32, u64) {
+        let bed = u8::from(self.teams[team.id() as usize].bed_alive);
+        let alive = self.team_alive(team);
+        let mut finals = 0;
+        let mut kills = 0;
+        let mut beds = 0;
+        for p in &self.players {
+            if p.team != team {
+                continue;
+            }
+            finals += p.final_kills;
+            kills += p.kills;
+            beds += p.beds;
+        }
+        let tie = self
+            .seed
+            .rotate_left(u32::from(team.id()).saturating_mul(7))
+            ^ 0x9E37_79B9_7F4A_7C15;
+        (bed, alive, finals, kills, beds, tie)
+    }
+
     fn leading_team(&self) -> Option<TeamColor> {
         TeamColor::ALL
             .iter()
             .copied()
-            .max_by_key(|t| self.team_alive(*t))
+            .max_by_key(|t| self.team_rank_key(*t))
     }
 
     pub fn reset_arena(&mut self) {
@@ -897,5 +942,94 @@ mod tests {
             m.tick_once();
         }
         assert!(m.players[i].inv.iron >= 2);
+    }
+
+    #[test]
+    fn melee_connects_on_the_same_island() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        let blue = first_of(&m, TeamColor::Blue);
+        let spawn = m.map.team(TeamColor::Red).spawn;
+        m.players[red].set_pos(spawn.x, spawn.y, spawn.z);
+        m.players[blue].set_pos(spawn.x + 1.2, spawn.y, spawn.z);
+        m.players[red].attack_cooldown = 0;
+        m.players[blue].attack_cooldown = 0;
+        for _ in 0..80 {
+            m.melee(red, blue);
+            if m.players[blue].health < crate::player::MAX_HEALTH {
+                break;
+            }
+            m.players[red].attack_cooldown = 0;
+        }
+        assert!(m.players[blue].health < crate::player::MAX_HEALTH);
+        assert!(m.players[red].attack_cooldown > 0);
+    }
+
+    #[test]
+    fn game_end_ranks_bed_alive_first() {
+        let mut m = started();
+        m.teams[TeamColor::Red.id() as usize].bed_alive = false;
+        assert!(m.team_rank_key(TeamColor::Blue) > m.team_rank_key(TeamColor::Red));
+    }
+
+    #[test]
+    fn game_end_ranks_alive_count_next() {
+        let mut m = started();
+        for p in &mut m.players {
+            if p.team == TeamColor::Red {
+                p.life = LifeState::Eliminated;
+            }
+        }
+        assert!(m.team_rank_key(TeamColor::Blue) > m.team_rank_key(TeamColor::Red));
+        assert_eq!(m.team_alive(TeamColor::Red), 0);
+    }
+
+    #[test]
+    fn game_end_tie_is_not_always_yellow() {
+        let mut winners = rustc_hash::FxHashSet::default();
+        for seed in 0..32u64 {
+            let mut m = started();
+            m.seed = seed;
+            let w = TeamColor::ALL
+                .iter()
+                .copied()
+                .max_by_key(|t| m.team_rank_key(*t));
+            if let Some(team) = w {
+                winners.insert(team);
+            }
+        }
+        assert!(
+            winners.len() > 1,
+            "tie-break must not collapse to one team, got {winners:?}"
+        );
+    }
+
+    #[test]
+    fn game_end_ranks_final_kills_after_alive() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        let blue = first_of(&m, TeamColor::Blue);
+        m.players[red].final_kills = 3;
+        m.players[blue].final_kills = 1;
+        assert!(m.team_rank_key(TeamColor::Red) > m.team_rank_key(TeamColor::Blue));
+    }
+
+    #[test]
+    fn last_hit_credits_a_void_kill() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        let blue = first_of(&m, TeamColor::Blue);
+        m.players[red].bot = false;
+        m.players[blue].bot = false;
+        let spawn = m.map.team(TeamColor::Red).spawn;
+        m.players[red].set_pos(spawn.x, spawn.y, spawn.z);
+        m.players[blue].set_pos(spawn.x + 1.0, spawn.y, spawn.z);
+        m.players[red].attack_cooldown = 0;
+        m.melee(red, blue);
+        assert_eq!(m.players[blue].last_attacker, Some(red));
+        m.players[blue].y = f64::from(m.arena.void_y) - 2.0;
+        m.tick_once();
+        assert!(m.players[blue].void_deaths >= 1);
+        assert!(m.players[red].kills >= 1);
     }
 }
