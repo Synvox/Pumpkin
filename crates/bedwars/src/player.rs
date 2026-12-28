@@ -12,11 +12,12 @@ pub const MAX_HEALTH: f32 = 20.0;
 pub const MAGIC_MILK_TICKS: u32 = 30 * 20;
 pub const INVIS_TICKS: u32 = 30 * 20;
 
-/// Role assigned to a bot (and optionally shown for humans).
+/// Per-team bot archetype (4 bots = Builder, Bridger, Attacker, Gatherer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BotRole {
-    Defender,
-    Rusher,
+    Builder,
+    Bridger,
+    Attacker,
     Gatherer,
 }
 
@@ -24,8 +25,9 @@ impl BotRole {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Defender => "Defender",
-            Self::Rusher => "Rusher",
+            Self::Builder => "Builder",
+            Self::Bridger => "Bridger",
+            Self::Attacker => "Attacker",
             Self::Gatherer => "Gatherer",
         }
     }
@@ -33,10 +35,10 @@ impl BotRole {
     #[must_use]
     pub const fn for_slot(slot: usize) -> Self {
         match slot % 4 {
-            0 => Self::Rusher,
-            1 => Self::Defender,
+            0 => Self::Bridger,
+            1 => Self::Builder,
             2 => Self::Gatherer,
-            _ => Self::Rusher,
+            _ => Self::Attacker,
         }
     }
 }
@@ -76,6 +78,8 @@ pub struct Combatant {
     pub team: TeamColor,
     pub bot: bool,
     pub role: BotRole,
+    pub home_role: BotRole,
+    pub idle_ticks: u32,
     pub difficulty: BotDifficulty,
     pub x: f64,
     pub y: f64,
@@ -135,6 +139,8 @@ impl Combatant {
             team,
             bot,
             role,
+            home_role: role,
+            idle_ticks: 0,
             difficulty,
             x: spawn.0,
             y: spawn.1,
@@ -349,7 +355,7 @@ mod tests {
             "Bot",
             TeamColor::Red,
             true,
-            BotRole::Rusher,
+            BotRole::Bridger,
             BotDifficulty::Normal,
             (0.0, 70.0, 0.0),
         );
@@ -369,7 +375,7 @@ mod tests {
             "Bot",
             TeamColor::Red,
             true,
-            BotRole::Rusher,
+            BotRole::Bridger,
             BotDifficulty::Normal,
             (0.0, 70.0, 0.0),
         );
@@ -398,7 +404,7 @@ mod tests {
             "Bot",
             TeamColor::Red,
             true,
-            BotRole::Rusher,
+            BotRole::Bridger,
             BotDifficulty::Normal,
             (0.0, 70.0, 0.0),
         );

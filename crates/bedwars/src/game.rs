@@ -61,6 +61,7 @@ pub struct BwMatch {
     pub iron_spawned: u32,
     pub seed: u64,
     pub log: Vec<MatchLog>,
+    pub plans: [crate::ai::TeamPlan; 4],
 }
 
 impl BwMatch {
@@ -93,6 +94,7 @@ impl BwMatch {
             iron_spawned: 0,
             seed: 0,
             log: Vec::new(),
+            plans: Default::default(),
         }
     }
 
@@ -728,6 +730,7 @@ impl BwMatch {
             .filter(|g| matches!(g.kind, GenKind::Emerald))
             .map(|_| SharedGenClock::default())
             .collect();
+        self.plans = Default::default();
     }
 
     #[must_use]
@@ -968,7 +971,7 @@ mod tests {
             "Synvox".to_string(),
             TeamColor::Red,
             false,
-            BotRole::Rusher,
+            BotRole::Bridger,
             BotDifficulty::Normal,
             (0.0, 0.0, 0.0),
         ));
@@ -1008,7 +1011,51 @@ mod tests {
         for t in TeamColor::ALL {
             assert_eq!(m.team_size(t), 4);
             assert!(m.teams[t.id() as usize].bed_alive);
+            let roles: Vec<_> = m
+                .players
+                .iter()
+                .filter(|p| p.team == t)
+                .map(|p| p.home_role)
+                .collect();
+            assert!(roles.contains(&BotRole::Builder));
+            assert!(roles.contains(&BotRole::Bridger));
+            assert!(roles.contains(&BotRole::Attacker));
+            assert!(roles.contains(&BotRole::Gatherer));
         }
+    }
+
+    #[test]
+    fn bots_stay_active_on_builtin() {
+        let mut m = started();
+        let mut idle = 0u32;
+        let mut total = 0u32;
+        for _ in 0..240 {
+            let snap: Vec<_> = m
+                .players
+                .iter()
+                .map(|p| (p.x, p.z, p.blocks_placed, p.shop_buys, p.idle_ticks))
+                .collect();
+            m.tick_once();
+            for (i, p) in m.players.iter().enumerate() {
+                if !p.bot || !p.is_alive() {
+                    continue;
+                }
+                total += 1;
+                let (x, z, placed, buys, _) = snap[i];
+                let forge = m.map.team(p.team).forge;
+                let at_forge = p.distance_to_point(forge.x, forge.y, forge.z) < 2.5;
+                if (p.x - x).hypot(p.z - z) < 0.04
+                    && p.blocks_placed == placed
+                    && p.shop_buys == buys
+                    && !at_forge
+                    && !p.swinging
+                {
+                    idle += 1;
+                }
+            }
+        }
+        assert!(idle * 5 < total * 3, "bots idle too often: {idle}/{total}");
+        assert_eq!(m.players.iter().filter(|p| p.bot).count(), 16);
     }
 
     #[test]
@@ -1296,7 +1343,8 @@ mod tests {
         );
         for (i, p) in m.players.iter_mut().enumerate() {
             if i == red {
-                p.role = crate::player::BotRole::Defender;
+                p.role = crate::player::BotRole::Builder;
+                p.home_role = crate::player::BotRole::Builder;
                 p.bot = true;
                 p.inv.wool = 64;
                 p.inv.oak_planks = 16;

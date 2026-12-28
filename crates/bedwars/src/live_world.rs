@@ -10,6 +10,7 @@ use pumpkin_core::world::World;
 use pumpkin_data::data_component_impl::{DyedColorImpl, EquipmentSlot};
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::game_rules::{GameRule, GameRuleValue};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockStateId};
@@ -42,6 +43,27 @@ fn stamp_flags() -> BlockFlags {
         | BlockFlags::SKIP_DROPS
         | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
         | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+}
+
+pub const NOON_TICK: i64 = 6000;
+
+/// Bright noon, no rain, clocks frozen. Called every tick so long matches stay day.
+pub fn pin_daylight(world: &World) {
+    world.set_game_rule(&GameRule::AdvanceTime, GameRuleValue::Bool(false));
+    world.set_game_rule(&GameRule::AdvanceWeather, GameRuleValue::Bool(false));
+    world.set_time_of_day(NOON_TICK);
+    if world.is_raining() {
+        world.set_raining(false);
+    }
+    if world.is_thundering() {
+        world.set_thundering(false);
+    }
+}
+
+#[must_use]
+pub fn is_bright_day(world: &World) -> bool {
+    let t = world.get_time_of_day().rem_euclid(24_000);
+    (0..12_000).contains(&t) && !world.is_raining() && !world.is_thundering()
 }
 
 static STAMP: OnceLock<RwLock<StampIndex>> = OnceLock::new();

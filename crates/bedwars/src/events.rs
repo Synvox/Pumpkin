@@ -6,6 +6,7 @@ use pumpkin_core::entity::player::TitleMode;
 use pumpkin_core::plugin::api::events::Cancellable;
 use pumpkin_core::plugin::api::events::block::block_break::BlockBreakEvent;
 use pumpkin_core::plugin::api::events::block::block_place::BlockPlaceEvent;
+use pumpkin_core::plugin::api::events::block::sign_change::SignChangeEvent;
 use pumpkin_core::plugin::api::events::entity::entity_damage::EntityDamageEvent;
 use pumpkin_core::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent;
 use pumpkin_core::plugin::api::events::entity::entity_death::{EntityDeathEvent, PlayerDeathEvent};
@@ -187,6 +188,16 @@ pub fn register(server: &Server) {
             _phantom: std::marker::PhantomData,
         }),
     );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(SignHandler),
+            priority: EventPriority::Normal,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
 }
 
 fn push<E, H>(server: &Server, handler: Arc<TypedEventHandler<E, H>>)
@@ -335,6 +346,7 @@ impl EventHandler<BlockPlaceEvent> for PlaceHandler {
         let player = Arc::clone(&event.player);
         let pos = event.block_position;
         let tnt = event.block_placed.id == Block::TNT.id;
+        let sign = crate::edit::is_sign_block(event.block_placed);
         Box::pin(async move {
             if tnt {
                 event.set_cancelled(true);
@@ -343,7 +355,27 @@ impl EventHandler<BlockPlaceEvent> for PlaceHandler {
             }
             if !runtime::lock().player_place(player.gameprofile.id, pos) {
                 event.set_cancelled(true);
+                return;
             }
+            if sign {
+                runtime::lock().on_sign_placed(&player, pos);
+            }
+        })
+    }
+}
+
+struct SignHandler;
+impl EventHandler<SignChangeEvent> for SignHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut SignChangeEvent,
+    ) -> PluginFuture<'a, ()> {
+        let player = Arc::clone(&event.player);
+        let pos = event.block_pos;
+        let lines = event.lines.clone();
+        Box::pin(async move {
+            runtime::lock().on_sign_text(&player, pos, &lines);
         })
     }
 }

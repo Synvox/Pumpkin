@@ -1,10 +1,12 @@
 //! Role-based Bedwars bots that use the same shop, blocks, and combat as humans.
 
+use rustc_hash::FxHashMap;
+
 use crate::arena::{Arena, BlockPos3};
 use crate::catalog::{BwBlock, ShopItem};
 use crate::game::{BwMatch, UpgradeKind};
 use crate::generators::GenKind;
-use crate::player::{BotRole, Combatant};
+use crate::player::{BotRole, Combatant, PlayerId};
 use crate::shop::BuyResult;
 use crate::team::TeamColor;
 use crate::traps::TrapKind;
@@ -23,31 +25,99 @@ pub const JUMP_VY: f64 = 0.42;
 pub const PLAYER_WIDTH: f64 = 0.6;
 pub const PLAYER_HEIGHT: f64 = 1.8;
 const HALF_W: f64 = PLAYER_WIDTH / 2.0;
+const DEFEND_RANGE: f64 = 14.0;
+const IDLE_LIMIT: u32 = 40;
+
+/// One claimed offensive bridge per destination, per team.
+#[derive(Debug, Clone)]
+pub struct BridgeClaim {
+    pub builder: PlayerId,
+    pub dest: (i32, i32),
+    pub waypoints: Vec<(f64, f64, f64)>,
+    pub tip: (f64, f64, f64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TeamPlan {
+    pub bridges: FxHashMap<(i32, i32), BridgeClaim>,
+}
+
+#[must_use]
+pub fn dest_key(x: f64, z: f64) -> (i32, i32) {
+    (x.floor() as i32, z.floor() as i32)
+}
 
 pub fn tick_bots(m: &mut BwMatch) {
+    assign_dynamic_roles(m);
     let n = m.players.len();
     for i in 0..n {
         if !m.players[i].bot || !m.players[i].is_alive() {
             continue;
         }
+        let before = progress_snapshot(m, i);
         try_fight(m, i);
         match m.players[i].role {
-            BotRole::Defender => tick_defender(m, i),
-            BotRole::Rusher => tick_rusher(m, i),
+            BotRole::Builder => tick_builder(m, i),
+            BotRole::Bridger => tick_bridger(m, i),
+            BotRole::Attacker => tick_attacker(m, i),
             BotRole::Gatherer => tick_gatherer(m, i),
         }
         try_fight(m, i);
+        note_progress(m, i, before);
+        if m.players[i].idle_ticks > IDLE_LIMIT {
+            unstick(m, i);
+        }
     }
 }
 
-fn tick_defender(m: &mut BwMatch, i: usize) {
+fn assign_dynamic_roles(m: &mut BwMatch) {
+    let n = m.players.len();
+    for i in 0..n {
+        if !m.players[i].bot || !m.players[i].is_alive() {
+            continue;
+        }
+        let team = m.players[i].team;
+        let bed = m.map.team(team).bed.block();
+        let bed_alive = m.teams[team.id() as usize].bed_alive;
+        let threat = bed_alive && nearest_threat(m, i, bed, DEFEND_RANGE).is_some();
+        let closest = closest_teammate_to_bed(m, team, bed);
+        if threat && closest == Some(i) {
+            m.players[i].role = BotRole::Builder;
+            continue;
+        }
+        let home = m.players[i].home_role;
+        let defense_done = bed_defense_complete(&m.arena, bed);
+        m.players[i].role = match home {
+            BotRole::Builder if !bed_alive || defense_done => BotRole::Attacker,
+            other => other,
+        };
+    }
+}
+
+fn closest_teammate_to_bed(m: &BwMatch, team: TeamColor, bed: BlockPos3) -> Option<usize> {
+    let bx = f64::from(bed.0);
+    let by = f64::from(bed.1);
+    let bz = f64::from(bed.2);
+    m.players
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.bot && p.team == team && p.is_alive())
+        .min_by(|(_, a), (_, b)| {
+            a.distance_to_point(bx, by, bz)
+                .partial_cmp(&b.distance_to_point(bx, by, bz))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+}
+
+fn tick_builder(m: &mut BwMatch, i: usize) {
     shop_basics(m, i);
     let team = m.players[i].team;
     let forge = m.map.team(team).forge;
     let bed = m.map.team(team).bed.block();
     let spawn = m.map.team(team).spawn.block();
     let bed_alive = m.teams[team.id() as usize].bed_alive;
-    if let Some(j) = nearest_threat(m, i, bed, 16.0) {
+    if let Some(j) = nearest_threat(m, i, bed, DEFEND_RANGE) {
         chase(m, i, j);
         return;
     }
@@ -55,62 +125,65 @@ fn tick_defender(m: &mut BwMatch, i: usize) {
         hunt_survivor(m, i);
         return;
     }
-    if m.players[i].inv.wool < 8 {
+    if m.players[i].inv.wool < 8
+        && m.players[i].inv.end_stone < 4
+        && m.players[i].inv.oak_planks < 4
+    {
         move_towards(m, i, forge.xyz(), 0.22);
         return;
     }
-    let shells = bed_defense_cells(&m.arena, bed);
     let spawn_cell = (spawn.0, spawn.1, spawn.2);
-    if let Some(layer) = shells.into_iter().find(|pos| {
+    let mut cells = bed_defense_cells(&m.arena, bed);
+    cells.extend(bed_defense_layer2(&m.arena, bed));
+    if let Some(layer) = cells.into_iter().find(|pos| {
         *pos != spawn_cell && m.arena.get(*pos).is_air() && !would_trap_self(m, i, *pos)
     }) {
-        let lx = f64::from(layer.0) + 0.5;
-        let lz = f64::from(layer.2) + 0.5;
-        let sx = f64::from(spawn.0) + 0.5;
-        let sz = f64::from(spawn.2) + 0.5;
-        let dx = sx - lx;
-        let dz = sz - lz;
-        let len = dx.hypot(dz).max(0.001);
-        let stand = (
-            lx + dx / len * 1.35,
-            f64::from(layer.1),
-            lz + dz / len * 1.35,
-        );
-        move_towards(m, i, stand, 0.22);
-        m.players[i].look_at(lx, f64::from(layer.1) + 0.5, lz);
-        if m.tick % u64::from(PLACE_CADENCE) == 0
-            && m.players[i].distance_to_point(lx, f64::from(layer.1), lz) < 4.5
-            && let Some(item) = m.players[i].inv.consume_defense_block()
-        {
-            let block = match item {
-                ShopItem::EndStone => BwBlock::EndStone,
-                ShopItem::OakPlanks => BwBlock::OakPlanks,
-                _ => BwBlock::Wool(team),
-            };
-            if m.place_block(i, layer, block) {
-                m.players[i].swinging = true;
-            }
-        }
+        stand_and_place_defense(m, i, team, spawn, layer);
         return;
     }
-    move_towards(m, i, forge.xyz(), 0.15);
+    hunt_survivor(m, i);
 }
 
-fn tick_rusher(m: &mut BwMatch, i: usize) {
-    shop_rush(m, i);
-    if let Some(target) = nearest_enemy_bed(m, i) {
-        let dest = (
-            f64::from(target.0) + 0.5,
-            f64::from(target.1) + 1.0,
-            f64::from(target.2) + 0.5,
-        );
-        let reach = m.players[i].distance_to_point(dest.0, dest.1, dest.2);
-        if reach < BED_REACH {
-            let _ = m.break_bed(i, target);
-            if m.players[i].inv.tnt > 0 {
-                let _ = m.place_tnt(i, target);
-            }
+fn stand_and_place_defense(
+    m: &mut BwMatch,
+    i: usize,
+    team: TeamColor,
+    spawn: BlockPos3,
+    layer: BlockPos3,
+) {
+    let lx = f64::from(layer.0) + 0.5;
+    let lz = f64::from(layer.2) + 0.5;
+    let sx = f64::from(spawn.0) + 0.5;
+    let sz = f64::from(spawn.2) + 0.5;
+    let dx = sx - lx;
+    let dz = sz - lz;
+    let len = dx.hypot(dz).max(0.001);
+    let stand = (
+        lx + dx / len * 1.35,
+        f64::from(layer.1),
+        lz + dz / len * 1.35,
+    );
+    move_towards(m, i, stand, 0.22);
+    m.players[i].look_at(lx, f64::from(layer.1) + 0.5, lz);
+    if m.tick % u64::from(PLACE_CADENCE) == 0
+        && m.players[i].distance_to_point(lx, f64::from(layer.1), lz) < 4.5
+        && let Some(item) = m.players[i].inv.consume_defense_block()
+    {
+        let block = match item {
+            ShopItem::EndStone => BwBlock::EndStone,
+            ShopItem::OakPlanks => BwBlock::OakPlanks,
+            _ => BwBlock::Wool(team),
+        };
+        if m.place_block(i, layer, block) {
+            m.players[i].swinging = true;
         }
+    }
+}
+
+fn tick_bridger(m: &mut BwMatch, i: usize) {
+    shop_rush(m, i);
+    if smash_nearby_bed(m, i) {
+        return;
     }
     if let Some(j) = nearest_enemy(m, i, 8.0) {
         chase(m, i, j);
@@ -126,11 +199,79 @@ fn tick_rusher(m: &mut BwMatch, i: usize) {
             f64::from(target.1) + 1.0,
             f64::from(target.2) + 0.5,
         );
-        let speed = m.players[i].difficulty.walk_speed();
-        move_towards(m, i, dest, speed);
+        travel_to(m, i, dest, true);
         return;
     }
     hunt_survivor(m, i);
+}
+
+fn tick_attacker(m: &mut BwMatch, i: usize) {
+    shop_rush(m, i);
+    if smash_nearby_bed(m, i) {
+        return;
+    }
+    if let Some(j) = nearest_enemy(m, i, 8.0) {
+        chase(m, i, j);
+        return;
+    }
+    if should_restock(m, i, GATHER_WOOL) {
+        go_forge(m, i);
+        return;
+    }
+    if let Some(dest) = attacker_dest(m, i) {
+        travel_to(m, i, dest, false);
+        return;
+    }
+    hunt_survivor(m, i);
+}
+
+fn smash_nearby_bed(m: &mut BwMatch, i: usize) -> bool {
+    let Some(target) = nearest_enemy_bed(m, i) else {
+        return false;
+    };
+    let dest = (
+        f64::from(target.0) + 0.5,
+        f64::from(target.1) + 1.0,
+        f64::from(target.2) + 0.5,
+    );
+    if m.players[i].distance_to_point(dest.0, dest.1, dest.2) >= BED_REACH {
+        return false;
+    }
+    let _ = m.break_bed(i, target);
+    if m.players[i].inv.tnt > 0 {
+        let _ = m.place_tnt(i, target);
+    }
+    true
+}
+
+fn attacker_dest(m: &BwMatch, i: usize) -> Option<(f64, f64, f64)> {
+    let team = m.players[i].team;
+    let plan = &m.plans[team.id() as usize];
+    let mut beds: Vec<_> = TeamColor::ALL
+        .into_iter()
+        .filter(|c| *c != team && m.teams[c.id() as usize].bed_alive)
+        .map(|c| m.map.team(c).bed)
+        .collect();
+    beds.sort_by(|a, b| {
+        m.players[i]
+            .distance_to_point(a.x, a.y, a.z)
+            .partial_cmp(&m.players[i].distance_to_point(b.x, b.y, b.z))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut follow = None;
+    let mut unclaimed = None;
+    for bed in beds {
+        let dest = (bed.x, bed.y + 1.0, bed.z);
+        let key = dest_key(dest.0, dest.2);
+        if plan.bridges.contains_key(&key) {
+            if follow.is_none() {
+                follow = Some(dest);
+            }
+        } else if unclaimed.is_none() {
+            unclaimed = Some(dest);
+        }
+    }
+    follow.or(unclaimed)
 }
 
 fn tick_gatherer(m: &mut BwMatch, i: usize) {
@@ -171,10 +312,144 @@ fn tick_gatherer(m: &mut BwMatch, i: usize) {
         return;
     }
     if let Some(spot) = nearest_shared_gen(m, i) {
-        let speed = m.players[i].difficulty.walk_speed();
-        move_towards(m, i, spot, speed);
+        travel_to(m, i, spot, false);
     } else {
         go_forge(m, i);
+    }
+}
+
+fn travel_to(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), may_claim: bool) {
+    let key = dest_key(dest.0, dest.2);
+    let team = m.players[i].team.id() as usize;
+    let id = m.players[i].id;
+    let speed = m.players[i].difficulty.walk_speed();
+    let owner_alive = m.plans[team]
+        .bridges
+        .get(&key)
+        .is_some_and(|c| player_alive(m, c.builder));
+    let i_own = m.plans[team]
+        .bridges
+        .get(&key)
+        .is_some_and(|c| c.builder == id);
+    if owner_alive && !i_own {
+        let builder_id = m.plans[team].bridges[&key].builder;
+        let tip = m.plans[team].bridges[&key].tip;
+        let follow = m
+            .players
+            .iter()
+            .find(|p| p.id == builder_id)
+            .map(Combatant::pos)
+            .unwrap_or(tip);
+        move_towards_ex(m, i, follow, speed, false);
+        return;
+    }
+    if may_claim || i_own || !owner_alive && m.plans[team].bridges.contains_key(&key) {
+        claim_bridge(m, i, key, dest);
+        let bridged = move_towards_ex(m, i, dest, speed, true);
+        if bridged && let Some(claim) = m.plans[team].bridges.get_mut(&key) {
+            claim.tip = m.players[i].pos();
+            claim.waypoints.push(claim.tip);
+        }
+        return;
+    }
+    move_towards_ex(m, i, dest, speed, false);
+}
+
+fn claim_bridge(m: &mut BwMatch, i: usize, key: (i32, i32), dest: (f64, f64, f64)) {
+    let team = m.players[i].team.id() as usize;
+    let id = m.players[i].id;
+    let pos = m.players[i].pos();
+    let adopt = m.plans[team]
+        .bridges
+        .get(&key)
+        .is_none_or(|claim| claim.builder == id || !player_alive(m, claim.builder));
+    if !adopt {
+        return;
+    }
+    if let Some(claim) = m.plans[team].bridges.get_mut(&key) {
+        claim.builder = id;
+        return;
+    }
+    m.plans[team].bridges.insert(
+        key,
+        BridgeClaim {
+            builder: id,
+            dest: key,
+            waypoints: vec![pos],
+            tip: pos,
+        },
+    );
+    let _ = dest;
+}
+
+fn player_alive(m: &BwMatch, id: PlayerId) -> bool {
+    m.players.iter().any(|p| p.id == id && p.is_alive())
+}
+
+struct Progress {
+    x: f64,
+    y: f64,
+    z: f64,
+    placed: u32,
+    buys: u32,
+}
+
+fn progress_snapshot(m: &BwMatch, i: usize) -> Progress {
+    Progress {
+        x: m.players[i].x,
+        y: m.players[i].y,
+        z: m.players[i].z,
+        placed: m.players[i].blocks_placed,
+        buys: m.players[i].shop_buys,
+    }
+}
+
+fn note_progress(m: &mut BwMatch, i: usize, before: Progress) {
+    let p = &m.players[i];
+    let moved = (p.x - before.x).hypot(p.z - before.z).hypot(p.y - before.y) > 0.04;
+    let working = p.blocks_placed > before.placed || p.shop_buys > before.buys || p.swinging;
+    let forge = m.map.team(p.team).forge;
+    let at_forge = p.distance_to_point(forge.x, forge.y, forge.z) < 2.5;
+    if moved || working || at_forge {
+        m.players[i].idle_ticks = 0;
+    } else {
+        m.players[i].idle_ticks = m.players[i].idle_ticks.saturating_add(1);
+    }
+}
+
+fn unstick(m: &mut BwMatch, i: usize) {
+    m.players[i].idle_ticks = 0;
+    m.players[i].mining = None;
+    if m.players[i].inv.wool < 16 {
+        go_forge(m, i);
+        return;
+    }
+    match m.players[i].role {
+        BotRole::Builder => {
+            let bed = m.map.team(m.players[i].team).bed.block();
+            if bed_defense_complete(&m.arena, bed) {
+                m.players[i].role = BotRole::Attacker;
+                if let Some(dest) = attacker_dest(m, i) {
+                    travel_to(m, i, dest, false);
+                }
+            } else {
+                go_forge(m, i);
+            }
+        }
+        BotRole::Gatherer => {
+            if let Some(spot) = nearest_shared_gen(m, i) {
+                travel_to(m, i, spot, false);
+            } else {
+                go_forge(m, i);
+            }
+        }
+        _ => {
+            if let Some(dest) = attacker_dest(m, i) {
+                travel_to(m, i, dest, m.players[i].role == BotRole::Bridger);
+            } else {
+                hunt_survivor(m, i);
+            }
+        }
     }
 }
 
@@ -234,9 +509,13 @@ fn should_restock(m: &BwMatch, i: usize, want: u16) -> bool {
     if wool >= want {
         return false;
     }
+    if wool < RESTOCK_WOOL {
+        return true;
+    }
     let spawn = m.map.team(m.players[i].team).spawn;
     let home = m.players[i].distance_to_point(spawn.x, spawn.y, spawn.z);
-    home <= 14.0 || wool < RESTOCK_WOOL
+    // Leave the pit once we have a working stack instead of camping for a full rush buy.
+    home <= 14.0 && wool < 16
 }
 
 fn go_forge(m: &mut BwMatch, i: usize) {
@@ -564,6 +843,45 @@ pub fn bed_defense_cells(arena: &Arena, bed: BlockPos3) -> Vec<BlockPos3> {
     cells
 }
 
+/// Outer reinforcement around the layer-1 shell.
+#[must_use]
+pub fn bed_defense_layer2(arena: &Arena, bed: BlockPos3) -> Vec<BlockPos3> {
+    let layer1 = bed_defense_cells(arena, bed);
+    let halves = bed_halves(arena, bed);
+    let mut extra = Vec::new();
+    for &(x, y, z) in &layer1 {
+        for pos in [
+            (x + 1, y, z),
+            (x - 1, y, z),
+            (x, y, z + 1),
+            (x, y, z - 1),
+            (x, y + 1, z),
+        ] {
+            if layer1.contains(&pos) || halves.contains(&pos) || arena.get(pos).is_bed() {
+                continue;
+            }
+            if !extra.contains(&pos) {
+                extra.push(pos);
+            }
+        }
+    }
+    extra
+}
+
+#[must_use]
+pub fn bed_defense_complete(arena: &Arena, bed: BlockPos3) -> bool {
+    let layer1 = bed_defense_cells(arena, bed);
+    if layer1.iter().any(|pos| arena.get(*pos).is_air()) {
+        return false;
+    }
+    let layer2 = bed_defense_layer2(arena, bed);
+    let filled = layer2
+        .iter()
+        .filter(|pos| !arena.get(**pos).is_air())
+        .count();
+    filled >= layer2.len().min(8)
+}
+
 fn bed_halves(arena: &Arena, bed: BlockPos3) -> Vec<BlockPos3> {
     let mut halves = vec![bed];
     for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -842,19 +1160,29 @@ fn walkable(arena: &Arena, nx: f64, y: f64, nz: f64, bx: i32, bz: i32, cur_y: i3
 }
 
 fn move_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
+    move_towards_ex(m, i, dest, speed, true);
+}
+
+fn move_towards_ex(
+    m: &mut BwMatch,
+    i: usize,
+    dest: (f64, f64, f64),
+    speed: f64,
+    allow_bridge: bool,
+) -> bool {
     if m.players[i].riding_knockback() {
         look_idle(m, i);
-        return;
+        return false;
     }
     if continue_mining(m, i) {
-        return;
+        return false;
     }
     let over_void = !m.players[i].on_ground
         && m.players[i].vy < 0.0
         && aabb_ground_y(&m.arena, m.players[i].x, m.players[i].y, m.players[i].z).is_none();
     if over_void {
         m.players[i].pitch = m.players[i].pitch.clamp(-25.0, 35.0);
-        return;
+        return false;
     }
     let from = m.players[i].pos();
     let on_ground = m.players[i].on_ground;
@@ -868,14 +1196,20 @@ fn move_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
     ) else {
         look_idle(m, i);
         m.players[i].sneaking = false;
-        return;
+        return false;
     };
+    if step.bridge && !allow_bridge {
+        look_idle(m, i);
+        m.players[i].sneaking = false;
+        return false;
+    }
     if let Some(pos) = step.mine {
         start_mining(m, i, pos);
-        return;
+        return false;
     }
     let travel_dx = step.x - from.0;
     let travel_dz = step.z - from.2;
+    let mut bridged = false;
     if step.bridge {
         m.players[i].sneaking = true;
         m.players[i].face_bridge_back(travel_dx, travel_dz);
@@ -889,14 +1223,17 @@ fn move_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
             m.players[i].x = step.x;
             m.players[i].z = step.z;
             m.players[i].on_ground = false;
-            return;
+            return false;
         }
         if let Some(pos) = step.place {
             place_block_at(m, i, pos);
             m.players[i].face_bridge_back(travel_dx, travel_dz);
             m.players[i].sneaking = true;
+            if !m.arena.get(pos).is_air() {
+                bridged = true;
+            }
             if m.arena.get(pos).is_air() {
-                return;
+                return bridged;
             }
         }
     } else {
@@ -904,7 +1241,7 @@ fn move_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
         if let Some(pos) = step.place {
             place_block_at(m, i, pos);
             if m.arena.get(pos).is_air() {
-                return;
+                return false;
             }
         }
         m.players[i].face_walk(travel_dx, travel_dz);
@@ -928,6 +1265,7 @@ fn move_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
         let dz = m.players[i].z - from.2;
         m.players[i].face_walk(dx, dz);
     }
+    bridged
 }
 
 fn look_idle(m: &mut BwMatch, i: usize) {
@@ -1274,7 +1612,7 @@ mod tests {
             "Looker",
             TeamColor::Red,
             true,
-            BotRole::Rusher,
+            BotRole::Bridger,
             crate::config::BotDifficulty::Normal,
             spawn,
         ));
@@ -1381,5 +1719,134 @@ mod tests {
                 "bridge step should be ~1.7 b/s, got {span}"
             );
         }
+    }
+
+    fn filled_match() -> BwMatch {
+        let (map, arena) = crate::map::builtin_map("plan");
+        let mut cfg = crate::config::BedwarsConfig::default();
+        cfg.bot_fill = crate::config::BotFillMode::Fill;
+        cfg.bot_difficulty = crate::config::BotDifficulty::Hard;
+        let mut m = BwMatch::new(map, arena, cfg);
+        m.start();
+        m
+    }
+
+    #[test]
+    fn one_bridge_claim_per_team_destination() {
+        let mut m = filled_match();
+        let red = TeamColor::Red;
+        let target = m.map.blue.bed;
+        let dest = (target.x, target.y + 1.0, target.z);
+        let bots: Vec<usize> = m
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.team == red && p.bot)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(bots.len() >= 2);
+        for &i in &bots {
+            m.players[i].inv.wool = 64;
+            m.players[i].role = BotRole::Bridger;
+            m.players[i].home_role = BotRole::Bridger;
+            let spawn = m.map.team(red).spawn;
+            m.players[i].set_pos(spawn.x, spawn.y, spawn.z);
+            m.players[i].on_ground = true;
+        }
+        for _ in 0..80 {
+            for &i in &bots {
+                if m.players[i].is_alive() {
+                    travel_to(&mut m, i, dest, true);
+                }
+            }
+        }
+        let key = dest_key(dest.0, dest.2);
+        let owners: Vec<_> = m.plans[red.id() as usize]
+            .bridges
+            .get(&key)
+            .into_iter()
+            .map(|c| c.builder)
+            .collect();
+        assert!(
+            owners.len() <= 1,
+            "duplicate claims for one dest: {owners:?}"
+        );
+        let bridging = bots
+            .iter()
+            .filter(|&&i| {
+                m.plans[red.id() as usize]
+                    .bridges
+                    .get(&key)
+                    .is_some_and(|c| c.builder == m.players[i].id)
+            })
+            .count();
+        assert!(bridging <= 1, "two red bots owned the same bridge claim");
+    }
+
+    #[test]
+    fn builder_fills_shell_then_switches_to_attacker() {
+        let mut m = filled_match();
+        let red = m
+            .players
+            .iter()
+            .position(|p| p.team == TeamColor::Red)
+            .unwrap();
+        let bed = m.map.team(TeamColor::Red).bed.block();
+        for (i, p) in m.players.iter_mut().enumerate() {
+            if i == red {
+                p.role = BotRole::Builder;
+                p.home_role = BotRole::Builder;
+                p.bot = true;
+                p.inv.wool = 64;
+                p.inv.oak_planks = 32;
+                p.inv.end_stone = 32;
+                let spawn = m.map.team(TeamColor::Red).spawn;
+                p.set_pos(spawn.x, spawn.y, spawn.z);
+                p.on_ground = true;
+            } else {
+                p.bot = false;
+                p.set_pos(200.0, 80.0, 200.0);
+            }
+        }
+        let mut idle_streak = 0u32;
+        let mut max_idle = 0u32;
+        for _ in 0..1_600 {
+            let placed = m.players[red].blocks_placed;
+            m.tick_once();
+            if m.players[red].blocks_placed == placed
+                && m.players[red].role == BotRole::Builder
+                && m.teams[TeamColor::Red.id() as usize].bed_alive
+            {
+                idle_streak += 1;
+            } else {
+                idle_streak = 0;
+            }
+            max_idle = max_idle.max(idle_streak);
+        }
+        assert!(
+            max_idle <= 80,
+            "builder idled {max_idle} ticks while the bed still needed work"
+        );
+        assert_eq!(m.players[red].role, BotRole::Attacker);
+        let covered = bed_defense_cells(&m.arena, bed)
+            .iter()
+            .filter(|pos| !m.arena.get(**pos).is_air())
+            .count();
+        assert!(covered >= 6, "layer-1 shell incomplete: {covered}");
+    }
+
+    #[test]
+    fn builder_switches_when_bed_is_gone() {
+        let mut m = filled_match();
+        let red = m
+            .players
+            .iter()
+            .position(|p| p.team == TeamColor::Red && p.bot)
+            .unwrap();
+        m.players[red].home_role = BotRole::Builder;
+        m.players[red].role = BotRole::Builder;
+        m.teams[TeamColor::Red.id() as usize].bed_alive = false;
+        m.tick_once();
+        assert_eq!(m.players[red].role, BotRole::Attacker);
     }
 }

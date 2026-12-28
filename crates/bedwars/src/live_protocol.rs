@@ -47,6 +47,7 @@ use pumpkin_protocol::java::server::play::{
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkWriteExt};
 use pumpkin_protocol::{ClientPacket, ConnectionState, RawPacket, ServerPacket};
+use pumpkin_util::GameMode;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
@@ -787,7 +788,7 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
     assert_eq!(CURRENT_MC_VERSION, JavaMinecraftVersion::V_26_3);
     assert_eq!(CURRENT_MC_VERSION.protocol_version(), 777);
 
-    let (server, addr, _temp, lobby) = boot_server().await.expect("boot Bedwars server");
+    let (server, addr, temp, lobby) = boot_server().await.expect("boot Bedwars server");
     eprintln!("live-protocol: listening on {addr}, lobby {lobby:?}");
 
     let mut client = connect_play(addr).await.expect("first join");
@@ -878,6 +879,126 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         );
     }
 
+    for i in 0..2_000 {
+        live_tick(&server);
+        if i % 40 == 0 {
+            client
+                .pump_while(&server, Duration::from_millis(80), |_| true)
+                .await
+                .ok();
+        }
+    }
+    client
+        .pump_while(&server, Duration::from_millis(200), |_| true)
+        .await
+        .ok();
+    assert!(
+        live_world::is_bright_day(&world),
+        "world must stay daytime after 2000 ticks (time={} raining={})",
+        world.get_time_of_day(),
+        world.is_raining()
+    );
+    assert_eq!(
+        world.get_time_of_day().rem_euclid(24_000),
+        live_world::NOON_TICK,
+        "clock should stay pinned at noon"
+    );
+
+    let maps_overlay = temp.path().join("maps");
+    runtime::lock().config.maps_dir = maps_overlay.to_string_lossy().into_owned();
+    client
+        .send_packet(&SChatCommand { command: "bw edit" })
+        .await
+        .expect("send /bw edit");
+    client
+        .pump_while(&server, Duration::from_secs(8), |_| {
+            server
+                .get_player_by_name(NAME)
+                .is_some_and(|p| p.gamemode.load() == GameMode::Creative)
+        })
+        .await
+        .expect("/bw edit creative");
+    let (orig_shop, orig_bed) = runtime::lock()
+        .r#match
+        .as_ref()
+        .map(|m| (m.map.red.shop, m.map.red.bed))
+        .unwrap_or((
+            crate::map::Vec3::new(4.0, 73.0, 80.0),
+            crate::map::Vec3::new(0.0, 72.0, 80.0),
+        ));
+    let shop_cell = orig_shop.block();
+    let expect_shop = crate::edit::standing_at(shop_cell);
+    if let Some(player) = server.get_player_by_name(NAME) {
+        assert_eq!(player.gamemode.load(), GameMode::Creative);
+        let labels: Vec<String> = (0..7)
+            .map(|slot| player.inventory.get_slot(slot).get_hover_name())
+            .collect();
+        for want in crate::edit::MARKER_LABELS {
+            assert!(
+                labels.iter().any(|l| l.contains(want)),
+                "missing {want} sign in hotbar {labels:?}"
+            );
+        }
+        let marked = runtime::lock().record_edit_marker(
+            shop_cell,
+            crate::edit::MarkerKind::Shop,
+            Some(crate::team::TeamColor::Red),
+            45.0,
+        );
+        assert!(
+            marked
+                .as_ref()
+                .is_some_and(|m| m.contains("Red") && m.contains("Item Shop")),
+            "nearest-team shop mark: {marked:?}"
+        );
+        let typed = runtime::lock().record_edit_marker(
+            (36, 72, 36),
+            crate::edit::MarkerKind::Diamond,
+            None,
+            0.0,
+        );
+        assert!(
+            typed.as_ref().is_some_and(|m| m.contains("Diamond")),
+            "diamond gen mark: {typed:?}"
+        );
+    }
+    client
+        .send_packet(&SChatCommand { command: "bw save" })
+        .await
+        .expect("send /bw save");
+    client
+        .pump_while(&server, Duration::from_secs(8), |_| {
+            runtime::lock().edit.is_none()
+        })
+        .await
+        .expect("/bw save");
+    let saved = maps_overlay.join("eastwood/map.toml");
+    assert!(
+        saved.is_file(),
+        " /bw save should write {}",
+        saved.display()
+    );
+    let reloaded = crate::map::MapConfig::load_path(&saved).expect("saved map.toml");
+    assert!(
+        (reloaded.red.shop.x - expect_shop.x).abs() < 0.01
+            && (reloaded.red.shop.z - expect_shop.z).abs() < 0.01,
+        "saved shop {:?} want {expect_shop:?}",
+        reloaded.red.shop
+    );
+    assert_eq!(reloaded.red.shop_yaw, Some(45.0));
+    assert_eq!(reloaded.red.bed.x, orig_bed.x, "beds must stay untouched");
+    assert!(
+        reloaded
+            .diamonds
+            .iter()
+            .any(|d| (d.x - 36.5).abs() < 0.01 && (d.z - 36.5).abs() < 0.01),
+        "diamond gen should round-trip, got {:?}",
+        reloaded.diamonds
+    );
+    if let Some(player) = server.get_player_by_name(NAME) {
+        assert_eq!(player.gamemode.load(), GameMode::Survival);
+    }
+
     client
         .send_packet(&SChatCommand {
             command: "bw start",
@@ -898,6 +1019,25 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         });
 
     let island = human_island().expect("human combatant after /bw start");
+    {
+        let rt = runtime::lock();
+        let live_shop = rt.r#match.as_ref().expect("match after start").map.red.shop;
+        assert!(
+            (live_shop.x - expect_shop.x).abs() < 0.01
+                && (live_shop.z - expect_shop.z).abs() < 0.01,
+            "next /bw start should use annotated shop, got {live_shop:?}"
+        );
+        assert!(
+            rt.npc_anchors
+                .iter()
+                .any(|a| (a.x - expect_shop.x).abs() < 0.2 && (a.z - expect_shop.z).abs() < 0.2),
+            "item-shop villager should stand at annotated shop, anchors={:?}",
+            rt.npc_anchors
+                .iter()
+                .map(|a| (a.x, a.y, a.z))
+                .collect::<Vec<_>>()
+        );
+    }
 
     let island_chunk = (island.x.floor() as i32 >> 4, island.z.floor() as i32 >> 4);
     let started = client
@@ -1046,7 +1186,7 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         player.inventory.count_item(&Item::IRON_INGOT)
     });
     client
-        .pump_while(&server, Duration::from_secs(5), |c| {
+        .pump_while(&server, Duration::from_secs(10), |c| {
             c.stats.open_screens > screens_before_shop
         })
         .await

@@ -31,18 +31,26 @@ pub fn spawn_shopkeepers(world: &Arc<World>, map: &MapConfig) -> Vec<NpcAnchor> 
     for color in TeamColor::ALL {
         let shop = map.team(color).shop;
         let spawn = map.team(color).spawn;
+        let shop_yaw = map
+            .team(color)
+            .shop_yaw
+            .unwrap_or_else(|| yaw_towards(shop.x, shop.z, spawn.x, spawn.z));
         anchors.push(spawn_named(
             world,
             Vector3::new(shop.x, shop.y, shop.z),
-            yaw_towards(shop.x, shop.z, spawn.x, spawn.z),
+            shop_yaw,
             format!("Item Shop [{}]", color.name()),
             TAG_SHOP,
         ));
         let up = map.team(color).upgrades;
+        let up_yaw = map
+            .team(color)
+            .upgrades_yaw
+            .unwrap_or_else(|| yaw_towards(up.x, up.z, spawn.x, spawn.z));
         anchors.push(spawn_named(
             world,
             Vector3::new(up.x, up.y, up.z),
-            yaw_towards(up.x, up.z, spawn.x, spawn.z),
+            up_yaw,
             format!("Team Upgrades [{}]", color.name()),
             TAG_UPGRADES,
         ));

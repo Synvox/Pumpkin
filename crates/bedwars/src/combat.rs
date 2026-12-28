@@ -137,7 +137,7 @@ mod tests {
             name,
             team,
             true,
-            BotRole::Rusher,
+            BotRole::Bridger,
             BotDifficulty::Normal,
             (0.0, 70.0, 0.0),
         )

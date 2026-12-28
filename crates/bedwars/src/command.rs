@@ -1,4 +1,4 @@
-//! `/bw start|stop|map|bots|team|status`
+//! `/bw start|stop|map|bots|team|status|edit|save`
 
 use pumpkin_core::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use pumpkin_core::command::argument_types::core::integer::IntegerArgumentType;
@@ -82,6 +82,33 @@ impl CommandExecutor for BotsCountExecutor {
     }
 }
 
+struct EditExecutor;
+impl CommandExecutor for EditExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let msg = runtime::lock().begin_edit();
+        feedback(context, &msg, NamedColor::Gold);
+        Ok(1)
+    }
+}
+
+struct SaveExecutor;
+impl CommandExecutor for SaveExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let msg = runtime::lock().save_edit();
+        feedback(context, &msg, NamedColor::Green);
+        Ok(1)
+    }
+}
+
+struct CancelEditExecutor;
+impl CommandExecutor for CancelEditExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let msg = runtime::lock().cancel_edit();
+        feedback(context, &msg, NamedColor::Yellow);
+        Ok(1)
+    }
+}
+
 struct TeamExecutor;
 impl CommandExecutor for TeamExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
@@ -140,6 +167,13 @@ pub fn register(dispatcher: &mut CommandDispatcher, permissions: &PermissionMana
             .then(
                 literal("team")
                     .then(argument("color", StringArgumentType::SingleWord).executes(TeamExecutor)),
-            ),
+            )
+            .then(
+                literal("edit")
+                    .executes(EditExecutor)
+                    .then(literal("save").executes(SaveExecutor))
+                    .then(literal("cancel").executes(CancelEditExecutor)),
+            )
+            .then(literal("save").executes(SaveExecutor)),
     );
 }

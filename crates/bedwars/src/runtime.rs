@@ -20,6 +20,7 @@ use crate::arena::{BlockPos3, BreakResult};
 use crate::catalog::{BwBlock, ShopCategory, ShopItem};
 use crate::combat::ATTACK_SPEED_18;
 use crate::config::{BedwarsConfig, BotDifficulty, BotFillMode};
+use crate::edit::{self, EditSession, MarkerKind};
 use crate::game::{BwMatch, MatchPhase, UpgradeKind};
 use crate::gui::{self, OpenGui};
 use crate::live_world;
@@ -49,6 +50,7 @@ pub struct Runtime {
     pub shop_invs: HashMap<Uuid, Arc<PluginInventory>>,
     pub npc_anchors: Vec<NpcAnchor>,
     pub holograms: Vec<i32>,
+    pub edit: Option<EditSession>,
     applied: FxHashMap<BlockPos3, BwBlock>,
 }
 
@@ -63,6 +65,7 @@ impl Runtime {
             shop_invs: HashMap::new(),
             npc_anchors: Vec::new(),
             holograms: Vec::new(),
+            edit: None,
             applied: FxHashMap::default(),
         }
     }
@@ -74,6 +77,7 @@ impl Runtime {
 
     pub fn attach_world(&mut self, world: &Arc<World>) {
         self.world = Some(world.clone());
+        live_world::pin_daylight(world);
         live_world::install_void_generator(world);
         self.ensure_match();
         if let Some(m) = self.r#match.as_mut() {
@@ -186,6 +190,135 @@ impl Runtime {
             .unwrap_or_else(|| "Bedwars idle".to_string())
     }
 
+    pub fn begin_edit(&mut self) -> String {
+        self.ensure_match();
+        if self
+            .r#match
+            .as_ref()
+            .is_some_and(|m| matches!(m.phase, MatchPhase::Playing | MatchPhase::SuddenDeath))
+        {
+            let _ = self.stop();
+        }
+        let Some(m) = self.r#match.as_mut() else {
+            return "No map loaded".to_string();
+        };
+        if let Some(world) = &self.world {
+            live_world::clear_lobby_cage(&mut m.arena, &m.map);
+            live_world::unstamp_lobby_cage(world, &m.map, &m.arena);
+            for player in world.players.load().iter() {
+                edit::enter_creative_flight(player);
+                edit::give_marker_hotbar(player);
+                player.send_system_message(
+                    &TextComponent::text(
+                        "Edit mode: place named signs, then /bw save or /bw edit cancel",
+                    )
+                    .color_named(NamedColor::Gold),
+                );
+            }
+        }
+        self.edit = Some(EditSession::new(m.map.clone()));
+        "Edit mode on. Fly, place marker signs, /bw save when done.".to_string()
+    }
+
+    pub fn save_edit(&mut self) -> String {
+        let Some(session) = self.edit.take() else {
+            return "Not in edit mode".to_string();
+        };
+        let maps = self.config.maps_path();
+        match edit::save_map_toml(&session.working, &maps) {
+            Ok(path) => {
+                if let Some(m) = self.r#match.as_mut() {
+                    m.map = session.working.clone();
+                    m.generators = m.map.generators();
+                }
+                if let Some(world) = self.world.clone() {
+                    for marker in &session.markers {
+                        edit::remove_sign_block(&world, marker.pos);
+                    }
+                    self.leave_edit_world(&world);
+                }
+                format!("{} -> {}", edit::save_summary(&session), path.display())
+            }
+            Err(err) => {
+                self.edit = Some(session);
+                format!("Save failed: {err}")
+            }
+        }
+    }
+
+    pub fn cancel_edit(&mut self) -> String {
+        let Some(session) = self.edit.take() else {
+            return "Not in edit mode".to_string();
+        };
+        if let Some(world) = self.world.clone() {
+            for marker in &session.markers {
+                edit::remove_sign_block(&world, marker.pos);
+            }
+            self.leave_edit_world(&world);
+        }
+        "Edit cancelled".to_string()
+    }
+
+    fn leave_edit_world(&mut self, world: &Arc<World>) {
+        if let Some(m) = self.r#match.as_mut() {
+            live_world::ensure_spawn_footing(&mut m.arena, &m.map);
+            live_world::stamp_into_world(
+                world,
+                &m.arena
+                    .live
+                    .iter()
+                    .map(|(p, b)| (*p, *b))
+                    .collect::<Vec<_>>(),
+            );
+            let lobby = live_world::safe_spawn(&m.arena, m.map.lobby);
+            for player in world.players.load().iter() {
+                self.clear_gui(player.gameprofile.id);
+                edit::leave_creative(player);
+                edit::clear_hotbar(player);
+                live_world::teleport_player(player, lobby);
+            }
+        }
+    }
+
+    pub fn on_sign_placed(&mut self, player: &Player, pos: BlockPos) -> Option<String> {
+        let session = self.edit.as_mut()?;
+        let label = edit::held_marker_label(player)?;
+        let (kind, team) = edit::parse_marker_text(&label)?;
+        let yaw = player.living_entity.entity.yaw.load();
+        let msg = edit::record_marker(session, block_pos3(pos), kind, team, yaw);
+        player
+            .send_system_message(&TextComponent::text(msg.clone()).color_named(NamedColor::Green));
+        Some(msg)
+    }
+
+    pub fn on_sign_text(
+        &mut self,
+        player: &Player,
+        pos: BlockPos,
+        lines: &[String],
+    ) -> Option<String> {
+        let session = self.edit.as_mut()?;
+        let text = lines.join(" ");
+        let (kind, team) = edit::parse_marker_text(&text)?;
+        let yaw = player.living_entity.entity.yaw.load();
+        let msg = edit::record_marker(session, block_pos3(pos), kind, team, yaw);
+        player
+            .send_system_message(&TextComponent::text(msg.clone()).color_named(NamedColor::Green));
+        Some(msg)
+    }
+
+    /// Test helper: record a marker as if a sign was placed.
+    pub fn record_edit_marker(
+        &mut self,
+        pos: BlockPos3,
+        kind: MarkerKind,
+        team: Option<TeamColor>,
+        yaw: f32,
+    ) -> Option<String> {
+        let session = self.edit.as_mut()?;
+        Some(edit::record_marker(session, pos, kind, team, yaw))
+    }
+
     pub fn set_map(&mut self, name: &str) -> String {
         self.config.map = name.to_string();
         let maps = self.config.maps_path();
@@ -247,7 +380,7 @@ impl Runtime {
                 name.to_string(),
                 team,
                 false,
-                BotRole::Rusher,
+                BotRole::Bridger,
                 self.config.bot_difficulty,
                 spawn.xyz(),
             ));
@@ -285,7 +418,7 @@ impl Runtime {
             name,
             team,
             false,
-            BotRole::Rusher,
+            BotRole::Bridger,
             self.config.bot_difficulty,
             spawn.xyz(),
         );
@@ -329,10 +462,18 @@ impl Runtime {
 
     pub fn tick(&mut self) {
         if let Some(world) = &self.world {
+            live_world::pin_daylight(world);
             live_world::flush_pending_teleports(world);
             live_world::reveal_entities_to_players(world);
             npc::tick_lock(world, &self.npc_anchors);
             self.lock_hunger();
+            if self.edit.is_some() {
+                for player in world.players.load().iter() {
+                    if player.gamemode.load() != GameMode::Creative {
+                        edit::enter_creative_flight(player);
+                    }
+                }
+            }
         }
         let Some(m) = self.r#match.as_mut() else {
             return;
@@ -363,12 +504,30 @@ impl Runtime {
     }
 
     pub fn try_player_break(&mut self, uuid: Uuid, pos: BlockPos) -> Option<BreakResult> {
+        if let Some(session) = self.edit.as_mut() {
+            let cell = block_pos3(pos);
+            if let Some(msg) = edit::remove_marker(session, cell)
+                && let Some(world) = &self.world
+            {
+                for player in world.players.load().iter() {
+                    if player.gameprofile.id == uuid {
+                        player.send_system_message(
+                            &TextComponent::text(msg.clone()).color_named(NamedColor::Yellow),
+                        );
+                    }
+                }
+            }
+            return Some(BreakResult::Broken(BwBlock::Air));
+        }
         let m = self.r#match.as_mut()?;
         let idx = m.player_by_id(PlayerId(uuid))?;
         Some(m.break_bed(idx, block_pos3(pos)))
     }
 
     pub fn player_place(&mut self, uuid: Uuid, pos: BlockPos) -> bool {
+        if self.edit.is_some() {
+            return true;
+        }
         let Some(m) = self.r#match.as_mut() else {
             return true;
         };

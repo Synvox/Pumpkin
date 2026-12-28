@@ -38,6 +38,14 @@ impl Vec3 {
             self.z.floor() as i32,
         )
     }
+
+    #[must_use]
+    pub fn distance_sq(self, x: f64, y: f64, z: f64) -> f64 {
+        let dx = self.x - x;
+        let dy = self.y - y;
+        let dz = self.z - z;
+        dx * dx + dy * dy + dz * dz
+    }
 }
 
 impl Default for Vec3 {
@@ -53,6 +61,10 @@ pub struct TeamSpot {
     pub forge: Vec3,
     pub shop: Vec3,
     pub upgrades: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shop_yaw: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrades_yaw: Option<f32>,
 }
 
 impl TeamSpot {
@@ -64,6 +76,8 @@ impl TeamSpot {
             forge: Vec3::new(x, y + 1.0, z - 3.0),
             shop: Vec3::new(x + 3.0, y + 1.0, z),
             upgrades: Vec3::new(x - 3.0, y + 1.0, z),
+            shop_yaw: None,
+            upgrades_yaw: None,
         }
     }
 }
@@ -94,6 +108,15 @@ impl MapConfig {
             TeamColor::Blue => &self.blue,
             TeamColor::Green => &self.green,
             TeamColor::Yellow => &self.yellow,
+        }
+    }
+
+    pub fn team_mut(&mut self, color: TeamColor) -> &mut TeamSpot {
+        match color {
+            TeamColor::Red => &mut self.red,
+            TeamColor::Blue => &mut self.blue,
+            TeamColor::Green => &mut self.green,
+            TeamColor::Yellow => &mut self.yellow,
         }
     }
 

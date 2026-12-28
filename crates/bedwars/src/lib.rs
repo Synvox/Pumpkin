@@ -60,6 +60,7 @@ pub mod combat;
 pub mod command;
 pub mod config;
 pub mod discover;
+pub mod edit;
 pub mod events;
 pub mod fetch;
 pub mod game;
