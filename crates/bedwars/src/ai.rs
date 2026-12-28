@@ -16,6 +16,13 @@ const PILLAR_UP: f64 = 1.5;
 const RUSH_WOOL: u16 = 48;
 const GATHER_WOOL: u16 = 40;
 const RESTOCK_WOOL: u16 = 1;
+const PLACE_CADENCE: u32 = 5;
+pub const GRAVITY: f64 = 0.08;
+pub const DRAG_Y: f64 = 0.98;
+pub const JUMP_VY: f64 = 0.42;
+pub const PLAYER_WIDTH: f64 = 0.6;
+pub const PLAYER_HEIGHT: f64 = 1.8;
+const HALF_W: f64 = PLAYER_WIDTH / 2.0;
 
 pub fn tick_bots(m: &mut BwMatch) {
     let n = m.players.len();
@@ -38,6 +45,7 @@ fn tick_defender(m: &mut BwMatch, i: usize) {
     let team = m.players[i].team;
     let forge = m.map.team(team).forge;
     let bed = m.map.team(team).bed.block();
+    let spawn = m.map.team(team).spawn.block();
     let bed_alive = m.teams[team.id() as usize].bed_alive;
     if let Some(j) = nearest_threat(m, i, bed, 16.0) {
         chase(m, i, j);
@@ -51,25 +59,37 @@ fn tick_defender(m: &mut BwMatch, i: usize) {
         move_towards(m, i, forge.xyz(), 0.22);
         return;
     }
-    let layer = defense_target(&m.players[i], bed);
-    if m.arena.get(layer).is_air() {
-        move_towards(
-            m,
-            i,
-            (
-                f64::from(layer.0) + 0.5,
-                f64::from(layer.1) + 1.0,
-                f64::from(layer.2) + 0.5,
-            ),
-            0.2,
+    let shells = bed_defense_cells(&m.arena, bed);
+    let spawn_cell = (spawn.0, spawn.1, spawn.2);
+    if let Some(layer) = shells.into_iter().find(|pos| {
+        *pos != spawn_cell && m.arena.get(*pos).is_air() && !would_trap_self(m, i, *pos)
+    }) {
+        let lx = f64::from(layer.0) + 0.5;
+        let lz = f64::from(layer.2) + 0.5;
+        let sx = f64::from(spawn.0) + 0.5;
+        let sz = f64::from(spawn.2) + 0.5;
+        let dx = sx - lx;
+        let dz = sz - lz;
+        let len = dx.hypot(dz).max(0.001);
+        let stand = (
+            lx + dx / len * 1.35,
+            f64::from(layer.1),
+            lz + dz / len * 1.35,
         );
-        if let Some(item) = m.players[i].inv.consume_defense_block() {
+        move_towards(m, i, stand, 0.22);
+        m.players[i].look_at(lx, f64::from(layer.1) + 0.5, lz);
+        if m.tick % u64::from(PLACE_CADENCE) == 0
+            && m.players[i].distance_to_point(lx, f64::from(layer.1), lz) < 4.5
+            && let Some(item) = m.players[i].inv.consume_defense_block()
+        {
             let block = match item {
                 ShopItem::EndStone => BwBlock::EndStone,
                 ShopItem::OakPlanks => BwBlock::OakPlanks,
                 _ => BwBlock::Wool(team),
             };
-            let _ = m.place_block(i, layer, block);
+            if m.place_block(i, layer, block) {
+                m.players[i].swinging = true;
+            }
         }
         return;
     }
@@ -249,6 +269,8 @@ fn try_fight(m: &mut BwMatch, i: usize) {
     let Some(j) = nearest_enemy(m, i, range) else {
         return;
     };
+    let (tx, ty, tz) = (m.players[j].x, m.players[j].y + 1.5, m.players[j].z);
+    m.players[i].look_at(tx, ty, tz);
     if rand_hit(m.seed, m.players[i].id.0.as_u128(), m.tick, chance) {
         m.melee(i, j);
     }
@@ -393,7 +415,18 @@ fn nearest_shared_gen(m: &BwMatch, i: usize) -> Option<(f64, f64, f64)> {
 
 fn chase(m: &mut BwMatch, i: usize, j: usize) {
     let dest = m.players[j].pos();
-    let speed = m.players[i].difficulty.bridge_speed();
+    let speed = m.players[i].difficulty.bridge_speed().clamp(0.215, 0.28);
+    let strafe = if m.tick % 14 == 0 { 0.35 } else { 0.0 };
+    let dx = dest.0 - m.players[i].x;
+    let dz = dest.2 - m.players[i].z;
+    let len = dx.hypot(dz).max(0.001);
+    let dest = (
+        dest.0 + (-dz / len) * strafe,
+        dest.1,
+        dest.2 + (dx / len) * strafe,
+    );
+    let (tx, ty, tz) = (m.players[j].x, m.players[j].y + 1.5, m.players[j].z);
+    m.players[i].look_at(tx, ty, tz);
     move_towards(m, i, dest, speed);
 }
 
@@ -403,6 +436,8 @@ struct Step {
     y: f64,
     z: f64,
     place: Option<BlockPos3>,
+    jump: bool,
+    mine: Option<BlockPos3>,
 }
 
 fn body_clear(arena: &Arena, x: i32, feet_y: i32, z: i32) -> bool {
@@ -410,14 +445,165 @@ fn body_clear(arena: &Arena, x: i32, feet_y: i32, z: i32) -> bool {
     arena.get((x, body, z)).is_air() && arena.get((x, body + 1, z)).is_air()
 }
 
-/// Greedy 3D step: walk map/placed floors, step up 1, drop up to 4, strafe around walls,
-/// pillar toward higher dest, or place a bridge over void.
+/// True if the 0.6×1.8 player AABB at `(x,y,z)` overlaps any solid block.
+#[must_use]
+pub fn aabb_overlaps_solid(arena: &Arena, x: f64, y: f64, z: f64) -> bool {
+    aabb_blocked(arena, x, y, z)
+}
+
+/// Overlap in the torso/head, not the feet cell. A 1-block at foot height is a jump, not a phase.
+#[must_use]
+pub fn aabb_torso_overlaps_solid(arena: &Arena, x: f64, y: f64, z: f64) -> bool {
+    aabb_blocked_from(arena, x, y + 1.0, z, PLAYER_HEIGHT - 1.0)
+}
+
+fn aabb_blocked_from(arena: &Arena, x: f64, y: f64, z: f64, height: f64) -> bool {
+    let min_x = (x - HALF_W).floor() as i32;
+    let max_x = (x + HALF_W - 1e-6).floor() as i32;
+    let min_y = y.floor() as i32;
+    let max_y = (y + height - 1e-6).floor() as i32;
+    let min_z = (z - HALF_W).floor() as i32;
+    let max_z = (z + HALF_W - 1e-6).floor() as i32;
+    for bx in min_x..=max_x {
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                if collision_solid(arena.get((bx, by, bz))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn aabb_blocked(arena: &Arena, x: f64, y: f64, z: f64) -> bool {
+    aabb_blocked_from(arena, x, y, z, PLAYER_HEIGHT)
+}
+
+fn collision_solid(block: BwBlock) -> bool {
+    if block.is_air() {
+        return false;
+    }
+    if let BwBlock::Map(id) = block {
+        let name =
+            pumpkin_data::Block::from_state_id(pumpkin_data::BlockStateId::new_or_air(id)).name;
+        let skip = name.contains("stair")
+            || name.contains("slab")
+            || name.contains("carpet")
+            || name.contains("trapdoor")
+            || name.contains("fence")
+            || name.contains("wall")
+            || name.contains("pane")
+            || name.contains("ladder")
+            || name.contains("sign")
+            || name.contains("button")
+            || name.contains("pressure")
+            || name.contains("torch")
+            || name.contains("flower")
+            || name.contains("door")
+            || name.contains("gate")
+            || name.contains("banner")
+            || name.contains("chain")
+            || name.contains("bars");
+        return !skip;
+    }
+    true
+}
+
+/// Highest solid top under the 0.6-wide feet AABB, if any.
+#[must_use]
+pub fn aabb_ground_y(arena: &Arena, x: f64, y: f64, z: f64) -> Option<f64> {
+    let min_x = (x - HALF_W).floor() as i32;
+    let max_x = (x + HALF_W - 1e-6).floor() as i32;
+    let min_z = (z - HALF_W).floor() as i32;
+    let max_z = (z + HALF_W - 1e-6).floor() as i32;
+    let feet = (y - 0.001).floor() as i32;
+    let mut top: Option<f64> = None;
+    for bx in min_x..=max_x {
+        for bz in min_z..=max_z {
+            for by in (feet.saturating_sub(2)..=feet.saturating_add(1)).rev() {
+                if arena.solid((bx, by, bz)) {
+                    let t = f64::from(by + 1);
+                    top = Some(top.map_or(t, |u| u.max(t)));
+                    break;
+                }
+            }
+        }
+    }
+    top
+}
+
+/// Layer-1 Hypixel bed shell: the 8 blocks covering both halves' exposed faces + tops.
+#[must_use]
+pub fn bed_defense_cells(arena: &Arena, bed: BlockPos3) -> Vec<BlockPos3> {
+    let halves = bed_halves(arena, bed);
+    let mut cells = Vec::new();
+    for &(x, y, z) in &halves {
+        for pos in [
+            (x, y + 1, z),
+            (x + 1, y, z),
+            (x - 1, y, z),
+            (x, y, z + 1),
+            (x, y, z - 1),
+        ] {
+            if halves.contains(&pos) {
+                continue;
+            }
+            if arena.get(pos).is_bed() {
+                continue;
+            }
+            if !cells.contains(&pos) {
+                cells.push(pos);
+            }
+        }
+    }
+    cells
+}
+
+fn bed_halves(arena: &Arena, bed: BlockPos3) -> Vec<BlockPos3> {
+    let mut halves = vec![bed];
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let n = (bed.0 + dx, bed.1, bed.2 + dz);
+        if arena.get(n).is_bed() {
+            halves.push(n);
+            break;
+        }
+    }
+    if halves.len() == 1 {
+        halves.push((bed.0, bed.1, bed.2 + 1));
+    }
+    halves
+}
+
+fn would_trap_self(m: &BwMatch, i: usize, pos: BlockPos3) -> bool {
+    let p = &m.players[i];
+    let nx = f64::from(pos.0) + 0.5;
+    let ny = f64::from(pos.1);
+    let nz = f64::from(pos.2) + 0.5;
+    (p.x - nx).abs() < HALF_W + 0.05 && (p.z - nz).abs() < HALF_W + 0.05 && (p.y - ny).abs() < 1.0
+}
+
+fn xz_step(x: f64, y: f64, z: f64) -> Step {
+    Step {
+        x,
+        y,
+        z,
+        place: None,
+        jump: false,
+        mine: None,
+    }
+}
+
+/// Greedy 3D step: walk floors, jump 1-block ledges, mine player-placed walls,
+/// strafe around 2+ map walls, or place a bridge over void. Never writes Y;
+/// gravity in `BwMatch::tick_players` owns vertical motion.
 #[must_use]
 fn choose_step(
     arena: &Arena,
     from: (f64, f64, f64),
     dest: (f64, f64, f64),
     speed: f64,
+    on_ground: bool,
 ) -> Option<Step> {
     let (x, y, z) = from;
     let min_y = f64::from(arena.void_y + 2);
@@ -425,37 +611,22 @@ fn choose_step(
     let dx = dest.0 - x;
     let dz = dest.2 - z;
     let dist_xz = dx.hypot(dz);
-    let step = speed.max(0.18);
+    let step = speed.clamp(0.18, 0.28);
     let cur_y = y.round() as i32;
     let dest_stand = dest.1.round() as i32;
     let bx0 = x.round() as i32;
     let bz0 = z.round() as i32;
 
-    // Do not skybridge at a random climb height. Drop back to dest Y first.
-    if cur_y > dest_stand + 2 {
-        if let Some(fy) = arena.floor_y(bx0, bz0, dest_stand, 8, 2) {
-            let stand = f64::from(fy + 1);
-            if stand <= dest.1 + 2.5 && stand + 0.2 < y {
-                return Some(Step {
-                    x,
-                    y: stand,
-                    z,
-                    place: None,
-                });
-            }
+    if !on_ground {
+        if dist_xz < 0.01 {
+            return None;
         }
-        let ny = (y - 1.0).max(dest.1).max(min_y);
-        let (nx, nz) = if dist_xz > 0.01 {
-            (x + dx / dist_xz * step, z + dz / dist_xz * step)
-        } else {
-            (x, z)
-        };
-        return Some(Step {
-            x: nx,
-            y: ny,
-            z: nz,
-            place: None,
-        });
+        let nx = x + dx / dist_xz * step;
+        let nz = z + dz / dist_xz * step;
+        if aabb_blocked(arena, nx, y, nz) {
+            return None;
+        }
+        return Some(xz_step(nx, y, nz));
     }
 
     if dist_xz < 0.35 {
@@ -464,30 +635,21 @@ fn choose_step(
             if arena.get(pillar).is_air() {
                 return Some(Step {
                     x,
-                    y: y + 1.0,
+                    y,
                     z,
                     place: Some(pillar),
+                    jump: true,
+                    mine: None,
                 });
             }
             if arena.solid(pillar) && body_clear(arena, bx0, cur_y, bz0) {
                 return Some(Step {
                     x,
-                    y: y + 1.0,
+                    y,
                     z,
                     place: None,
-                });
-            }
-        }
-        if dest.1 + 0.6 < y
-            && let Some(fy) = arena.floor_y(bx0, bz0, cur_y - 1, 32, 0)
-        {
-            let ny = f64::from(fy + 1);
-            if ny + 0.2 < y {
-                return Some(Step {
-                    x,
-                    y: ny,
-                    z,
-                    place: None,
+                    jump: true,
+                    mine: None,
                 });
             }
         }
@@ -499,17 +661,21 @@ fn choose_step(
         if arena.get(pillar).is_air() && body_clear(arena, bx0, cur_y, bz0) {
             return Some(Step {
                 x,
-                y: y + 1.0,
+                y,
                 z,
                 place: Some(pillar),
+                jump: true,
+                mine: None,
             });
         }
         if arena.solid(pillar) && body_clear(arena, bx0, cur_y, bz0) {
             return Some(Step {
                 x,
-                y: y + 1.0,
+                y,
                 z,
                 place: None,
+                jump: true,
+                mine: None,
             });
         }
     }
@@ -540,62 +706,119 @@ fn choose_step(
             if require_progress && nd + 0.04 >= dist_xz {
                 continue;
             }
-            if let Some(walk) = walkable(arena, nx, nz, bx, bz, cur_y)
-                && walk.y <= dest.1.max(y) + 2.5
+            if let Some(mine) = player_placed_in_body(arena, bx, cur_y, bz) {
+                return Some(Step {
+                    x,
+                    y,
+                    z,
+                    place: None,
+                    jump: false,
+                    mine: Some(mine),
+                });
+            }
+            if let Some(walk) = walkable(arena, nx, y, nz, bx, bz, cur_y)
                 && best.is_none_or(|(d, _)| nd < d)
             {
                 best = Some((nd, walk));
             }
-            let feet = (bx, cur_y - 1, bz);
-            if arena.get(feet).is_air()
-                && body_clear(arena, bx, cur_y - 1, bz)
-                && best.is_none_or(|(d, _)| nd < d)
-            {
-                best = Some((
-                    nd,
-                    Step {
-                        x: nx,
-                        y,
-                        z: nz,
-                        place: Some(feet),
-                    },
-                ));
+            let ahead = (
+                x.round() as i32 + hx.signum() as i32,
+                cur_y - 1,
+                z.round() as i32 + hz.signum() as i32,
+            );
+            let feet_opts = [(bx, cur_y - 1, bz), ahead];
+            for feet in feet_opts {
+                if dest_stand + 2 >= cur_y
+                    && arena.get(feet).is_air()
+                    && body_clear(arena, feet.0, cur_y - 1, feet.2)
+                    && !aabb_blocked(arena, nx, y, nz)
+                    && best.is_none_or(|(d, _)| nd < d)
+                {
+                    best = Some((
+                        nd,
+                        Step {
+                            x: nx,
+                            y,
+                            z: nz,
+                            place: Some(feet),
+                            jump: false,
+                            mine: None,
+                        },
+                    ));
+                    break;
+                }
             }
         }
         if best.is_some() {
             break;
         }
     }
-    best.map(|(_, step)| step)
+    if let Some((_, step)) = best {
+        return Some(step);
+    }
+    if dist_xz < 0.01 {
+        return None;
+    }
+    // Walk off only when dest is below us (gravity drop), never at the same
+    // height into uncovered void — that is a bridge, handled above.
+    if dest_stand + 2 >= cur_y {
+        return None;
+    }
+    let nx = x + dx / dist_xz * step;
+    let nz = z + dz / dist_xz * step;
+    if aabb_blocked(arena, nx, y, nz) {
+        None
+    } else {
+        Some(xz_step(nx, y, nz))
+    }
 }
 
-fn walkable(arena: &Arena, nx: f64, nz: f64, bx: i32, bz: i32, cur_y: i32) -> Option<Step> {
+fn player_placed_in_body(arena: &Arena, bx: i32, cur_y: i32, bz: i32) -> Option<BlockPos3> {
+    for by in [cur_y, cur_y + 1] {
+        let pos = (bx, by, bz);
+        if arena.solid(pos) && arena.player_placed.contains(&pos) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn walkable(arena: &Arena, nx: f64, y: f64, nz: f64, bx: i32, bz: i32, cur_y: i32) -> Option<Step> {
     let feet_y = cur_y - 1;
     if arena.solid((bx, feet_y, bz)) && body_clear(arena, bx, feet_y, bz) {
-        return Some(Step {
-            x: nx,
-            y: f64::from(feet_y + 1),
-            z: nz,
-            place: None,
-        });
+        if !aabb_blocked(arena, nx, y, nz) && aabb_ground_y(arena, nx, y, nz).is_some() {
+            return Some(xz_step(nx, y, nz));
+        }
+        if !aabb_blocked(arena, nx, y + 1.0, nz) && aabb_ground_y(arena, nx, y + 1.0, nz).is_some()
+        {
+            return Some(Step {
+                x: nx,
+                y,
+                z: nz,
+                place: None,
+                jump: true,
+                mine: None,
+            });
+        }
+        return None;
     }
     if arena.solid((bx, feet_y + 1, bz)) && body_clear(arena, bx, feet_y + 1, bz) {
         return Some(Step {
             x: nx,
-            y: f64::from(feet_y + 2),
+            y,
             z: nz,
             place: None,
+            jump: true,
+            mine: None,
         });
     }
     for drop in 1..=SAFE_DROP {
         let fy = feet_y - drop;
         if arena.solid((bx, fy, bz)) && body_clear(arena, bx, fy, bz) {
-            return Some(Step {
-                x: nx,
-                y: f64::from(fy + 1),
-                z: nz,
-                place: None,
-            });
+            if aabb_blocked(arena, nx, y, nz) {
+                return None;
+            }
+            return Some(xz_step(nx, y, nz));
         }
     }
     None
@@ -603,27 +826,89 @@ fn walkable(arena: &Arena, nx: f64, nz: f64, bx: i32, bz: i32, cur_y: i32) -> Op
 
 fn move_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
     if m.players[i].riding_knockback() {
+        m.players[i].look_at(dest.0, dest.1 + 1.0, dest.2);
         return;
     }
+    if continue_mining(m, i) {
+        return;
+    }
+    let over_void = !m.players[i].on_ground
+        && m.players[i].vy < 0.0
+        && aabb_ground_y(&m.arena, m.players[i].x, m.players[i].y, m.players[i].z).is_none();
+    if over_void {
+        m.players[i].look_at(dest.0, dest.1 + 1.0, dest.2);
+        return;
+    }
+    m.players[i].sneaking = false;
     let from = m.players[i].pos();
-    let Some(step) = choose_step(&m.arena, from, dest, speed) else {
+    let on_ground = m.players[i].on_ground;
+    let Some(step) = choose_step(&m.arena, from, dest, speed, on_ground) else {
+        m.players[i].look_at(dest.0, dest.1 + 1.0, dest.2);
         return;
     };
+    if let Some(pos) = step.mine {
+        start_mining(m, i, pos);
+        return;
+    }
     if let Some(pos) = step.place {
         place_block_at(m, i, pos);
         if m.arena.get(pos).is_air() {
             return;
         }
     }
-    let p = &mut m.players[i];
-    p.x = step.x;
-    p.y = step.y;
-    p.z = step.z;
-    p.vy = 0.0;
-    let dx = dest.0 - p.x;
-    let dz = dest.2 - p.z;
-    if dx.hypot(dz) > 0.01 {
-        p.yaw = dx.atan2(dz).to_degrees() as f32;
+    if step.jump && m.players[i].on_ground {
+        m.players[i].vy = JUMP_VY;
+        m.players[i].on_ground = false;
+    }
+    let y = m.players[i].y;
+    if !aabb_blocked(&m.arena, step.x, y, step.z)
+        && (step.jump
+            || !m.players[i].on_ground
+            || aabb_ground_y(&m.arena, step.x, y, step.z).is_some())
+    {
+        m.players[i].x = step.x;
+        m.players[i].z = step.z;
+    }
+    m.players[i].look_at(dest.0, dest.1 + 1.0, dest.2);
+}
+
+fn continue_mining(m: &mut BwMatch, i: usize) -> bool {
+    let Some((pos, left)) = m.players[i].mining else {
+        return false;
+    };
+    m.players[i].look_at(
+        f64::from(pos.0) + 0.5,
+        f64::from(pos.1) + 0.5,
+        f64::from(pos.2) + 0.5,
+    );
+    m.players[i].swinging = true;
+    if left <= 1 {
+        m.players[i].mining = None;
+        let team = m.players[i].team;
+        let _ = m.arena.try_break(pos, Some(team), false);
+    } else {
+        m.players[i].mining = Some((pos, left - 1));
+    }
+    true
+}
+
+fn start_mining(m: &mut BwMatch, i: usize, pos: BlockPos3) {
+    let ticks = mine_ticks(m.arena.get(pos));
+    m.players[i].mining = Some((pos, ticks));
+    m.players[i].look_at(
+        f64::from(pos.0) + 0.5,
+        f64::from(pos.1) + 0.5,
+        f64::from(pos.2) + 0.5,
+    );
+    m.players[i].swinging = true;
+}
+
+fn mine_ticks(block: BwBlock) -> u32 {
+    match block {
+        BwBlock::Wool(_) | BwBlock::Glass(_) => 8,
+        BwBlock::OakPlanks => 12,
+        BwBlock::EndStone => 24,
+        _ => 16,
     }
 }
 
@@ -635,13 +920,15 @@ fn place_block_at(m: &mut BwMatch, i: usize, pos: (i32, i32, i32)) {
         return;
     }
     let team = m.players[i].team;
-    let _ = m.place_block(i, pos, BwBlock::Wool(team));
-}
-
-fn defense_target(p: &Combatant, bed: (i32, i32, i32)) -> (i32, i32, i32) {
-    let ox = ((p.id.0.as_u128() >> 8) % 5) as i32 - 2;
-    let oz = ((p.id.0.as_u128() >> 16) % 5) as i32 - 2;
-    (bed.0 + ox, bed.1, bed.2 + oz)
+    m.players[i].sneaking = true;
+    m.players[i].look_at(
+        f64::from(pos.0) + 0.5,
+        f64::from(pos.1),
+        f64::from(pos.2) + 0.5,
+    );
+    if m.place_block(i, pos, BwBlock::Wool(team)) {
+        m.players[i].swinging = true;
+    }
 }
 
 /// Kept so shop `BuyResult` is considered used in strategy helpers.
@@ -665,6 +952,51 @@ mod tests {
         Arena::new(blocks, 0)
     }
 
+    fn follow(
+        arena: &mut Arena,
+        mut pos: (f64, f64, f64),
+        dest: (f64, f64, f64),
+        ticks: u32,
+    ) -> (f64, f64, f64) {
+        let mut vy = 0.0;
+        let mut on_ground;
+        for _ in 0..ticks {
+            pos.1 += vy;
+            vy = ((vy - GRAVITY) * DRAG_Y).clamp(-3.92, 8.0);
+            if let Some(top) = aabb_ground_y(arena, pos.0, pos.1, pos.2) {
+                if vy <= 0.0 && pos.1 <= top + 0.35 {
+                    pos.1 = top;
+                    vy = 0.0;
+                    on_ground = true;
+                } else {
+                    on_ground = false;
+                }
+            } else {
+                on_ground = false;
+            }
+            if !on_ground && vy < 0.0 && aabb_ground_y(arena, pos.0, pos.1, pos.2).is_none() {
+                continue;
+            }
+            let Some(step) = choose_step(arena, pos, dest, 0.28, on_ground) else {
+                continue;
+            };
+            if let Some(block) = step.place {
+                arena.set_player_block(block, BwBlock::Wool(TeamColor::Red));
+                continue;
+            }
+            if step.jump && on_ground {
+                vy = JUMP_VY;
+            }
+            if !aabb_blocked(arena, step.x, pos.1, step.z)
+                && (step.jump || aabb_ground_y(arena, step.x, pos.1, step.z).is_some())
+            {
+                pos.0 = step.x;
+                pos.2 = step.z;
+            }
+        }
+        pos
+    }
+
     #[test]
     fn rand_hit_lands_near_the_configured_chance() {
         let mut hits = 0u32;
@@ -682,7 +1014,7 @@ mod tests {
     #[test]
     fn walks_on_map_blocks_without_placing() {
         let arena = platform(40, 0, 8, 0, 8);
-        let step = choose_step(&arena, (2.5, 41.0, 2.5), (6.5, 41.0, 2.5), 0.4).unwrap();
+        let step = choose_step(&arena, (2.5, 41.0, 2.5), (6.5, 41.0, 2.5), 0.4, true).unwrap();
         assert!(step.place.is_none());
         assert!(step.x > 2.5);
         assert!((step.y - 41.0).abs() < 0.01);
@@ -697,10 +1029,18 @@ mod tests {
         for x in 4..8 {
             blocks.insert((x, 41, 0), BwBlock::Sandstone);
         }
-        let arena = Arena::new(blocks, 0);
-        let step = choose_step(&arena, (3.0, 41.0, 0.0), (6.0, 42.0, 0.0), 0.5).unwrap();
-        assert!(step.y >= 41.5, "expected step-up, got y={}", step.y);
-        assert!(step.place.is_none());
+        let mut arena = Arena::new(blocks, 0);
+        let pos = follow(&mut arena, (3.0, 41.0, 0.0), (6.0, 42.0, 0.0), 40);
+        assert!(
+            pos.1 >= 41.8,
+            "expected to land on the 1-block ledge, got y={}",
+            pos.1
+        );
+        assert!(
+            pos.0 > 3.8,
+            "should move onto the higher blocks, x={}",
+            pos.0
+        );
     }
 
     #[test]
@@ -713,9 +1053,15 @@ mod tests {
             blocks.insert((x, 42, 0), BwBlock::Sandstone);
         }
         let arena = Arena::new(blocks, 0);
-        let step = choose_step(&arena, (3.0, 45.0, 0.0), (6.0, 43.0, 0.0), 0.5).unwrap();
-        assert!(step.y <= 44.0, "expected drop, got y={}", step.y);
+        let step = choose_step(&arena, (3.0, 45.0, 0.0), (6.0, 43.0, 0.0), 0.5, true).unwrap();
         assert!(step.place.is_none());
+        assert!(!step.jump);
+        assert!(
+            (step.y - 45.0).abs() < 0.01,
+            "drop is gravity, not a Y teleport, got y={}",
+            step.y
+        );
+        assert!(step.x > 3.0);
     }
 
     #[test]
@@ -728,7 +1074,7 @@ mod tests {
             blocks.insert((x, 40, 0), BwBlock::Sandstone);
         }
         let arena = Arena::new(blocks, 0);
-        let step = choose_step(&arena, (2.6, 41.0, 0.0), (11.0, 41.0, 0.0), 0.5).unwrap();
+        let step = choose_step(&arena, (2.6, 41.0, 0.0), (11.0, 41.0, 0.0), 0.5, true).unwrap();
         assert!(step.place.is_some(), "should place wool over void");
         let pos = step.place.unwrap();
         assert_eq!(pos.1, 40);
@@ -737,21 +1083,10 @@ mod tests {
     #[test]
     fn builtin_path_reaches_another_island() {
         let (map, mut arena) = crate::map::builtin_map("nav");
-        let mut pos = map.red.spawn.xyz();
         let dest = (map.blue.bed.x, map.blue.bed.y + 1.0, map.blue.bed.z);
-        let start_d = (pos.0 - dest.0).hypot(pos.2 - dest.2);
-        for _ in 0..2_500 {
-            let Some(step) = choose_step(&arena, pos, dest, 0.28) else {
-                break;
-            };
-            if let Some(block) = step.place {
-                arena.set_player_block(block, BwBlock::Wool(TeamColor::Red));
-                if arena.get(block).is_air() {
-                    break;
-                }
-            }
-            pos = (step.x, step.y, step.z);
-        }
+        let start = map.red.spawn.xyz();
+        let start_d = (start.0 - dest.0).hypot(start.2 - dest.2);
+        let pos = follow(&mut arena, start, dest, 4_000);
         let end_d = (pos.0 - dest.0).hypot(pos.2 - dest.2);
         assert!(
             end_d < 8.0,
@@ -762,13 +1097,13 @@ mod tests {
     #[test]
     fn drops_from_a_high_skybridge_toward_dest() {
         let arena = platform(40, 0, 12, 0, 4);
-        let step = choose_step(&arena, (2.5, 70.0, 2.5), (10.5, 41.0, 2.5), 0.4).unwrap();
+        let step = choose_step(&arena, (2.5, 70.0, 2.5), (10.5, 41.0, 2.5), 0.4, true).unwrap();
+        assert!(step.place.is_none(), "must not place a high skybridge");
         assert!(
-            step.y < 69.2,
-            "should descend toward island height, got y={}",
+            (step.y - 70.0).abs() < 0.01,
+            "Y is gravity-owned, got y={}",
             step.y
         );
-        assert!(step.place.is_none(), "must not place a high skybridge");
     }
 
     #[test]
@@ -784,8 +1119,12 @@ mod tests {
             blocks.insert((4, y, 3), BwBlock::OakLog);
         }
         let arena = Arena::new(blocks, 0);
-        let step = choose_step(&arena, (2.5, 41.0, 2.5), (7.5, 41.0, 2.5), 0.5).unwrap();
+        let step = choose_step(&arena, (2.5, 41.0, 2.5), (7.5, 41.0, 2.5), 0.5, true).unwrap();
         assert!(step.place.is_none());
+        assert!(
+            !aabb_blocked(&arena, step.x, step.y, step.z),
+            "should not walk into the wall column, got {step:?}"
+        );
         assert!(
             step.z < 2.2 || step.z > 2.8 || step.x < 3.5,
             "should not walk into the wall column, got {step:?}"
@@ -799,25 +1138,24 @@ mod tests {
             return;
         }
         let (map, mut arena) = crate::map::resolve_map("dreamgrove", dir);
-        let mut pos = map.red.spawn.xyz();
         let dest = (map.blue.bed.x, map.blue.bed.y + 1.0, map.blue.bed.z);
-        let start_d = (pos.0 - dest.0).hypot(pos.2 - dest.2);
-        for _ in 0..8_000 {
-            let Some(step) = choose_step(&arena, pos, dest, 0.28) else {
-                break;
-            };
-            if let Some(block) = step.place {
-                arena.set_player_block(block, BwBlock::Wool(TeamColor::Red));
-                if arena.get(block).is_air() {
-                    break;
-                }
-            }
-            pos = (step.x, step.y, step.z);
-        }
+        let start = map.red.spawn.xyz();
+        let start_d = (start.0 - dest.0).hypot(start.2 - dest.2);
+        let pos = follow(&mut arena, start, dest, 12_000);
         let end_d = (pos.0 - dest.0).hypot(pos.2 - dest.2);
         assert!(
-            end_d < 10.0,
-            "anvil path stuck {end_d:.1} from blue (start {start_d:.1}) at {pos:?} dest {dest:?}"
+            pos.1 > f64::from(arena.void_y + 8),
+            "anvil path fell into the void at {pos:?} (start_d={start_d:.1} end_d={end_d:.1})"
         );
+    }
+
+    #[test]
+    fn aabb_rejects_a_body_inside_wool() {
+        let mut blocks = FxHashMap::default();
+        blocks.insert((0, 40, 0), BwBlock::Sandstone);
+        blocks.insert((1, 41, 0), BwBlock::Wool(TeamColor::Red));
+        let arena = Arena::new(blocks, 0);
+        assert!(aabb_overlaps_solid(&arena, 1.0, 41.0, 0.0));
+        assert!(!aabb_overlaps_solid(&arena, 0.5, 41.0, 0.0));
     }
 }

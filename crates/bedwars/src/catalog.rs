@@ -379,10 +379,16 @@ impl ShopItem {
     /// Vanilla item shown in the shop chest GUI.
     #[must_use]
     pub const fn display_item(self) -> &'static Item {
+        self.display_item_for(TeamColor::Red)
+    }
+
+    /// Team-coloured wool / terracotta / glass, otherwise the catalogue icon.
+    #[must_use]
+    pub const fn display_item_for(self, team: TeamColor) -> &'static Item {
         match self {
-            Self::Wool => &Item::WHITE_WOOL,
-            Self::Terracotta => &Item::WHITE_TERRACOTTA,
-            Self::BlastProofGlass => &Item::GLASS,
+            Self::Wool => team.wool_item(),
+            Self::Terracotta => team.terracotta_item(),
+            Self::BlastProofGlass => team.glass_item(),
             Self::EndStone => &Item::END_STONE,
             Self::Ladder => &Item::LADDER,
             Self::OakPlanks => &Item::OAK_PLANKS,
@@ -455,31 +461,31 @@ impl ShopCategory {
     }
 }
 
-/// Default Hypixel Quick Buy layout (first 21 slots of the 9x6 shop).
+/// Default Hypixel Quick Buy layout (7×3 item grid in rows 2–4).
 #[must_use]
 pub fn default_quick_buy() -> [Option<ShopItem>; 21] {
     [
         Some(ShopItem::Wool),
         Some(ShopItem::StoneSword),
         Some(ShopItem::ChainmailArmor),
-        Some(ShopItem::Shears),
         Some(ShopItem::Pickaxe),
-        Some(ShopItem::Axe),
-        Some(ShopItem::Tnt),
-        Some(ShopItem::EndStone),
-        Some(ShopItem::OakPlanks),
-        Some(ShopItem::GoldenApple),
-        Some(ShopItem::Fireball),
         Some(ShopItem::Bow),
-        Some(ShopItem::Arrow),
+        Some(ShopItem::SpeedPotion),
+        Some(ShopItem::Tnt),
+        Some(ShopItem::Terracotta),
         Some(ShopItem::IronSword),
-        Some(ShopItem::WaterBucket),
-        Some(ShopItem::BridgeEgg),
-        Some(ShopItem::PopupTower),
+        Some(ShopItem::IronArmor),
+        Some(ShopItem::Axe),
+        Some(ShopItem::Arrow),
+        Some(ShopItem::JumpPotion),
+        Some(ShopItem::Fireball),
+        Some(ShopItem::OakPlanks),
+        Some(ShopItem::Shears),
+        Some(ShopItem::GoldenApple),
         Some(ShopItem::EnderPearl),
-        Some(ShopItem::Obsidian),
+        Some(ShopItem::EndStone),
+        Some(ShopItem::WaterBucket),
         Some(ShopItem::DreamDefender),
-        Some(ShopItem::MagicMilk),
     ]
 }
 

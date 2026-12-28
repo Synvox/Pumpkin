@@ -2,15 +2,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use pumpkin_core::entity::living::LivingEntity;
 use pumpkin_core::entity::{Entity, EntityBase};
 use pumpkin_core::world::World;
-use pumpkin_data::entity::EntityType;
+use pumpkin_data::entity::{EntityPose, EntityType};
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::{
-    CPlayerInfoUpdate, CRemoveEntities, CRemovePlayerInfo, CSwingArm, Player, PlayerAction,
-    PlayerInfoFlags,
+    CHeadRot, CPlayerInfoUpdate, CRemoveEntities, CRemovePlayerInfo, CSwingArm, Player,
+    PlayerAction, PlayerInfoFlags,
 };
 use pumpkin_util::GameMode;
 use pumpkin_util::math::vector3::Vector3;
@@ -35,6 +36,7 @@ pub fn spawn_bots(world: &Arc<World>, m: &BwMatch, presence: &mut BotPresence) {
             TextComponent::text(bot.name.clone()).color_named(bot.team.chat_color()),
         );
         entity.set_custom_name_visible(true);
+        lock_puppet(&entity);
         let living = LivingEntity::new(entity);
         let id = living.entity.entity_id;
         let base: Arc<dyn EntityBase> = Arc::new(living);
@@ -52,17 +54,31 @@ pub fn sync_bots(world: &World, m: &BwMatch, presence: &mut BotPresence) {
         let Some(entity) = world.get_entity_by_id(id) else {
             continue;
         };
-        let pos = Vector3::new(bot.x, bot.y, bot.z);
-        entity.get_entity().teleport(pos, None, None, world);
-        if bot.swinging {
+        let base = entity.get_entity();
+        lock_puppet(base);
+        let pos = if bot.is_alive() {
+            Vector3::new(bot.x, bot.y, bot.z)
+        } else {
+            Vector3::new(bot.x, bot.y - 20.0, bot.z)
+        };
+        base.teleport(pos, Some(bot.yaw), Some(bot.pitch), world);
+        let head = ((bot.yaw * 256.0 / 360.0).rem_euclid(256.0)) as u8;
+        world.broadcast_packet_all(&CHeadRot::new(VarInt(id), head));
+        base.set_pose(if bot.sneaking && bot.is_alive() {
+            EntityPose::Crouching
+        } else {
+            EntityPose::Standing
+        });
+        if bot.swinging && bot.is_alive() {
             world.broadcast_packet_all(&CSwingArm::new(VarInt(id), false));
         }
-        if !bot.is_alive() {
-            entity
-                .get_entity()
-                .set_pos(Vector3::new(bot.x, bot.y - 20.0, bot.z));
-        }
     }
+}
+
+fn lock_puppet(entity: &Entity) {
+    entity.no_physics.store(true, Ordering::Relaxed);
+    entity.has_no_gravity.store(true, Ordering::Relaxed);
+    entity.velocity.store(Vector3::new(0.0, 0.0, 0.0));
 }
 
 pub fn despawn_bots(world: &World, presence: &mut BotPresence) {

@@ -5,23 +5,29 @@ use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use pumpkin_core::entity::player::Player;
+use pumpkin_core::plugin::gui::PluginInventory;
 use pumpkin_core::world::World;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::text::TextComponent;
+use pumpkin_util::text::color::NamedColor;
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
 use crate::arena::{BlockPos3, BreakResult};
-use crate::catalog::{BwBlock, ShopItem};
+use crate::catalog::{BwBlock, ShopCategory, ShopItem};
 use crate::combat::ATTACK_SPEED_18;
 use crate::config::{BedwarsConfig, BotDifficulty, BotFillMode};
 use crate::game::{BwMatch, MatchPhase, UpgradeKind};
-use crate::gui::OpenGui;
+use crate::gui::{self, OpenGui};
 use crate::live_world;
 use crate::map::{self, MapConfig};
+use crate::npc::{self, NpcAnchor};
 use crate::player::{BotRole, Combatant, PlayerId};
 use crate::presence::{self, BotPresence};
+use crate::shop::BuyResult;
 use crate::team::TeamColor;
+use crate::upgrades::UpgradeBuy;
 
 static STATE: OnceLock<Mutex<Runtime>> = OnceLock::new();
 
@@ -38,6 +44,8 @@ pub struct Runtime {
     pub world: Option<Arc<World>>,
     pub bots: BotPresence,
     pub guis: HashMap<Uuid, OpenGui>,
+    pub shop_invs: HashMap<Uuid, Arc<PluginInventory>>,
+    pub npc_anchors: Vec<NpcAnchor>,
     pub holograms: Vec<i32>,
     applied: FxHashMap<BlockPos3, BwBlock>,
 }
@@ -50,6 +58,8 @@ impl Runtime {
             world: None,
             bots: BotPresence::default(),
             guis: HashMap::new(),
+            shop_invs: HashMap::new(),
+            npc_anchors: Vec::new(),
             holograms: Vec::new(),
             applied: FxHashMap::default(),
         }
@@ -125,7 +135,7 @@ impl Runtime {
                 crate::hologram::send_scoreboard(player, m);
             }
             presence::spawn_bots(world, m, &mut self.bots);
-            crate::npc::spawn_shopkeepers(world, &m.map);
+            self.npc_anchors = npc::spawn_shopkeepers(world, &m.map);
             self.holograms = crate::hologram::spawn_generators(world, m);
             live_world::spawn_generator_drops(world, &m.map);
             live_world::reveal_entities_to_players(world);
@@ -307,6 +317,8 @@ impl Runtime {
         if let Some(world) = &self.world {
             live_world::flush_pending_teleports(world);
             live_world::reveal_entities_to_players(world);
+            npc::tick_lock(world, &self.npc_anchors);
+            self.lock_hunger();
         }
         let Some(m) = self.r#match.as_mut() else {
             return;
@@ -428,9 +440,72 @@ impl Runtime {
         self.guis.insert(uuid, gui);
     }
 
+    pub fn clear_gui(&mut self, uuid: Uuid) {
+        self.guis.remove(&uuid);
+        self.shop_invs.remove(&uuid);
+    }
+
     #[must_use]
     pub fn open_gui(&self, uuid: Uuid) -> Option<OpenGui> {
         self.guis.get(&uuid).copied()
+    }
+
+    fn gui_inventory(&mut self, uuid: Uuid) -> Arc<PluginInventory> {
+        self.shop_invs
+            .entry(uuid)
+            .or_insert_with(|| Arc::new(PluginInventory::new(54)))
+            .clone()
+    }
+
+    pub fn open_item_shop(&mut self, player: &Player) {
+        let uuid = player.gameprofile.id;
+        let team = self.player_team(uuid).unwrap_or(TeamColor::Red);
+        let mut purse = crate::inventory::BwInventory::starter();
+        gui::sync_currencies_from_live(player, &mut purse);
+        if let Some(m) = self.r#match.as_ref()
+            && let Some(idx) = m.player_by_id(PlayerId(uuid))
+        {
+            purse = m.players[idx].inv.clone();
+            gui::sync_currencies_from_live(player, &mut purse);
+        }
+        let inv = self.gui_inventory(uuid);
+        gui::open_shop(player, &inv, ShopCategory::QuickBuy, team, &purse);
+        self.set_gui(uuid, OpenGui::Shop(ShopCategory::QuickBuy));
+    }
+
+    pub fn open_team_upgrades(&mut self, player: &Player) {
+        let uuid = player.gameprofile.id;
+        let (upgrades, mut purse) = self
+            .r#match
+            .as_ref()
+            .and_then(|m| {
+                let idx = m.player_by_id(PlayerId(uuid))?;
+                Some((
+                    m.teams[m.players[idx].team.id() as usize].upgrades.clone(),
+                    m.players[idx].inv.clone(),
+                ))
+            })
+            .unwrap_or_else(|| {
+                (
+                    crate::upgrades::TeamUpgrades::default(),
+                    crate::inventory::BwInventory::starter(),
+                )
+            });
+        gui::sync_currencies_from_live(player, &mut purse);
+        let inv = self.gui_inventory(uuid);
+        gui::open_upgrades(player, &inv, &upgrades, &purse);
+        self.set_gui(uuid, OpenGui::Upgrades);
+    }
+
+    pub fn switch_shop_tab(&mut self, player: &Player, next: ShopCategory) {
+        let uuid = player.gameprofile.id;
+        let team = self.player_team(uuid).unwrap_or(TeamColor::Red);
+        let mut purse = self.player_purse(uuid);
+        gui::sync_currencies_from_live(player, &mut purse);
+        if let Some(inv) = self.shop_invs.get(&uuid).cloned() {
+            gui::refresh_shop(player, &inv, next, team, &purse);
+        }
+        self.set_gui(uuid, OpenGui::Shop(next));
     }
 
     pub fn buy_for(&mut self, uuid: Uuid, item: ShopItem) -> String {
@@ -443,6 +518,45 @@ impl Runtime {
         crate::shop::buy_message(m.buy(idx, item)).to_string()
     }
 
+    pub fn buy_for_player(&mut self, player: &Player, item: ShopItem) -> String {
+        let uuid = player.gameprofile.id;
+        let Some(m) = self.r#match.as_mut() else {
+            return "No match".to_string();
+        };
+        let Some(idx) = m.player_by_id(PlayerId(uuid)) else {
+            return "Not in match".to_string();
+        };
+        gui::sync_currencies_from_live(player, &mut m.players[idx].inv);
+        let team = m.players[idx].team;
+        let result = m.buy(idx, item);
+        let msg = crate::shop::buy_message(result);
+        match result {
+            BuyResult::Bought => {
+                gui::push_currencies_to_live(player, &m.players[idx].inv);
+                gui::grant_purchased(player, item, team);
+                gui::play_feedback(player, true);
+                player.send_system_message(
+                    &TextComponent::text("Purchased").color_named(NamedColor::Green),
+                );
+            }
+            BuyResult::CannotAfford { .. } => {
+                gui::play_feedback(player, false);
+            }
+            BuyResult::AlreadyOwned => {}
+        }
+        if let Some(inv) = self.shop_invs.get(&uuid).cloned()
+            && let OpenGui::Shop(cat) = self
+                .guis
+                .get(&uuid)
+                .copied()
+                .unwrap_or(OpenGui::Shop(crate::catalog::ShopCategory::QuickBuy))
+        {
+            let purse = m.players[idx].inv.clone();
+            gui::refresh_shop(player, &inv, cat, team, &purse);
+        }
+        msg.to_string()
+    }
+
     pub fn upgrade_for(&mut self, uuid: Uuid, kind: UpgradeKind) -> String {
         let Some(m) = self.r#match.as_mut() else {
             return "No match".to_string();
@@ -451,6 +565,65 @@ impl Runtime {
             return "Not in match".to_string();
         };
         crate::upgrades::upgrade_message(m.buy_upgrade(idx, kind)).to_string()
+    }
+
+    pub fn upgrade_for_player(&mut self, player: &Player, kind: UpgradeKind) -> String {
+        let uuid = player.gameprofile.id;
+        let Some(m) = self.r#match.as_mut() else {
+            return "No match".to_string();
+        };
+        let Some(idx) = m.player_by_id(PlayerId(uuid)) else {
+            return "Not in match".to_string();
+        };
+        gui::sync_currencies_from_live(player, &mut m.players[idx].inv);
+        let team = m.players[idx].team;
+        let result = m.buy_upgrade(idx, kind);
+        if result == UpgradeBuy::Bought {
+            gui::push_currencies_to_live(player, &m.players[idx].inv);
+            gui::play_feedback(player, true);
+        } else {
+            gui::play_feedback(player, false);
+        }
+        if let Some(inv) = self.shop_invs.get(&uuid).cloned() {
+            let upgrades = m.teams[team.id() as usize].upgrades.clone();
+            let purse = m.players[idx].inv.clone();
+            gui::refresh_upgrades(player, &inv, &upgrades, &purse);
+        }
+        crate::upgrades::upgrade_message(result).to_string()
+    }
+
+    fn player_team(&self, uuid: Uuid) -> Option<TeamColor> {
+        let m = self.r#match.as_ref()?;
+        let idx = m.player_by_id(PlayerId(uuid))?;
+        Some(m.players[idx].team)
+    }
+
+    fn player_purse(&self, uuid: Uuid) -> crate::inventory::BwInventory {
+        self.r#match
+            .as_ref()
+            .and_then(|m| {
+                m.player_by_id(PlayerId(uuid))
+                    .map(|idx| m.players[idx].inv.clone())
+            })
+            .unwrap_or_else(crate::inventory::BwInventory::starter)
+    }
+
+    pub fn lock_hunger(&self) {
+        let Some(world) = &self.world else {
+            return;
+        };
+        for player in world.players.load().iter() {
+            let hunger = &player.hunger_manager;
+            let dirty = hunger.level.load() != 20
+                || (hunger.saturation.load() - 20.0).abs() > 0.01
+                || hunger.exhaustion.load() > 0.0;
+            hunger.set_level(20);
+            hunger.set_saturation(20.0);
+            hunger.set_exhaustion(0.0);
+            if dirty {
+                player.send_health();
+            }
+        }
     }
 }
 

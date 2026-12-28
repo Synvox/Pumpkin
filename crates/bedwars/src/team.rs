@@ -81,6 +81,26 @@ impl TeamColor {
     }
 
     #[must_use]
+    pub const fn terracotta_item(self) -> &'static Item {
+        match self {
+            Self::Red => &Item::RED_TERRACOTTA,
+            Self::Blue => &Item::BLUE_TERRACOTTA,
+            Self::Green => &Item::LIME_TERRACOTTA,
+            Self::Yellow => &Item::YELLOW_TERRACOTTA,
+        }
+    }
+
+    #[must_use]
+    pub const fn glass_item(self) -> &'static Item {
+        match self {
+            Self::Red => &Item::RED_STAINED_GLASS,
+            Self::Blue => &Item::BLUE_STAINED_GLASS,
+            Self::Green => &Item::LIME_STAINED_GLASS,
+            Self::Yellow => &Item::YELLOW_STAINED_GLASS,
+        }
+    }
+
+    #[must_use]
     pub const fn wool_block_name(self) -> &'static str {
         match self {
             Self::Red => "red_wool",

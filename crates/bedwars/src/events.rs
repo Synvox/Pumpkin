@@ -8,11 +8,14 @@ use pumpkin_core::plugin::api::events::block::block_break::BlockBreakEvent;
 use pumpkin_core::plugin::api::events::block::block_place::BlockPlaceEvent;
 use pumpkin_core::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent;
 use pumpkin_core::plugin::api::events::entity::entity_death::EntityDeathEvent;
+use pumpkin_core::plugin::api::events::entity::entity_exhaustion::EntityExhaustionEvent;
+use pumpkin_core::plugin::api::events::player::inventory_close::InventoryCloseEvent;
 use pumpkin_core::plugin::api::events::player::inventory_interact::InventoryClickEvent;
 use pumpkin_core::plugin::api::events::player::player_interact_entity_event::PlayerInteractEntityEvent;
 use pumpkin_core::plugin::api::events::player::player_interact_event::PlayerInteractEvent;
 use pumpkin_core::plugin::api::events::player::player_join::PlayerJoinEvent;
 use pumpkin_core::plugin::api::events::player::player_leave::PlayerLeaveEvent;
+use pumpkin_core::plugin::api::events::server::ServerTickEndEvent;
 use pumpkin_core::plugin::api::events::server::ServerTickStartEvent;
 use pumpkin_core::plugin::{EventHandler, EventPriority, Payload, PluginFuture, TypedEventHandler};
 use pumpkin_core::server::Server;
@@ -24,7 +27,6 @@ use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::NamedColor;
 
 use crate::arena::BreakResult;
-use crate::catalog::ShopCategory;
 use crate::gui::{self, OpenGui, ShopAction};
 use crate::npc;
 use crate::player::PlayerId;
@@ -37,6 +39,36 @@ pub fn register(server: &Server) {
         server,
         Arc::new(TypedEventHandler {
             handler: Arc::new(TickHandler),
+            priority: EventPriority::Normal,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(TickEndHandler),
+            priority: EventPriority::Normal,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(ExhaustionHandler),
+            priority: EventPriority::High,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(CloseHandler),
             priority: EventPriority::Normal,
             blocking: true,
             source: Some("bedwars".to_owned()),
@@ -157,6 +189,42 @@ impl EventHandler<ServerTickStartEvent> for TickHandler {
         _event: &'a mut ServerTickStartEvent,
     ) -> PluginFuture<'a, ()> {
         runtime::lock().tick();
+        Box::pin(async {})
+    }
+}
+
+struct TickEndHandler;
+impl EventHandler<ServerTickEndEvent> for TickEndHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        _event: &'a mut ServerTickEndEvent,
+    ) -> PluginFuture<'a, ()> {
+        runtime::lock().lock_hunger();
+        Box::pin(async {})
+    }
+}
+
+struct ExhaustionHandler;
+impl EventHandler<EntityExhaustionEvent> for ExhaustionHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut EntityExhaustionEvent,
+    ) -> PluginFuture<'a, ()> {
+        event.set_cancelled(true);
+        Box::pin(async {})
+    }
+}
+
+struct CloseHandler;
+impl EventHandler<InventoryCloseEvent> for CloseHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut InventoryCloseEvent,
+    ) -> PluginFuture<'a, ()> {
+        runtime::lock().clear_gui(event.player.gameprofile.id);
         Box::pin(async {})
     }
 }
@@ -304,15 +372,10 @@ impl EventHandler<PlayerInteractEntityEvent> for NpcHandler {
             let target = event.target.get_entity();
             if npc::is_shop(target) {
                 event.set_cancelled(true);
-                gui::open_shop(&event.player, ShopCategory::QuickBuy);
-                runtime::lock().set_gui(
-                    event.player.gameprofile.id,
-                    OpenGui::Shop(ShopCategory::QuickBuy),
-                );
+                runtime::lock().open_item_shop(&event.player);
             } else if npc::is_upgrades(target) {
                 event.set_cancelled(true);
-                gui::open_upgrades(&event.player);
-                runtime::lock().set_gui(event.player.gameprofile.id, OpenGui::Upgrades);
+                runtime::lock().open_team_upgrades(&event.player);
             }
         })
     }
@@ -336,11 +399,10 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
             match open {
                 OpenGui::Shop(cat) => match gui::shop_click(cat, slot) {
                     Some(ShopAction::OpenCategory(next)) => {
-                        gui::open_shop(&player, next);
-                        runtime::lock().set_gui(uuid, OpenGui::Shop(next));
+                        runtime::lock().switch_shop_tab(&player, next);
                     }
                     Some(ShopAction::Buy(item)) => {
-                        let msg = runtime::lock().buy_for(uuid, item);
+                        let msg = runtime::lock().buy_for_player(&player, item);
                         player.send_system_message(
                             &TextComponent::text(msg).color_named(NamedColor::Gold),
                         );
@@ -349,7 +411,7 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
                 },
                 OpenGui::Upgrades => {
                     if let Some(kind) = gui::upgrade_click(slot) {
-                        let msg = runtime::lock().upgrade_for(uuid, kind);
+                        let msg = runtime::lock().upgrade_for_player(&player, kind);
                         player.send_system_message(
                             &TextComponent::text(msg).color_named(NamedColor::Gold),
                         );

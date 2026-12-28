@@ -109,6 +109,8 @@ pub struct Combatant {
     pub spawn_x: f64,
     pub spawn_y: f64,
     pub spawn_z: f64,
+    pub on_ground: bool,
+    pub mining: Option<((i32, i32, i32), u32)>,
     /// Entity id on the live server, if spawned.
     pub entity_id: Option<i32>,
 }
@@ -164,6 +166,8 @@ impl Combatant {
             spawn_x: spawn.0,
             spawn_y: spawn.1,
             spawn_z: spawn.2,
+            on_ground: true,
+            mining: None,
             entity_id: None,
         }
     }
@@ -197,6 +201,8 @@ impl Combatant {
                 self.vx = 0.0;
                 self.vy = 0.0;
                 self.vz = 0.0;
+                self.on_ground = true;
+                self.mining = None;
             } else {
                 self.life = LifeState::Respawning { ticks: ticks - 1 };
             }
@@ -265,6 +271,15 @@ impl Combatant {
         self.z = z;
     }
 
+    pub fn look_at(&mut self, x: f64, y: f64, z: f64) {
+        let dx = x - self.x;
+        let dy = y - (self.y + 1.62);
+        let dz = z - self.z;
+        self.yaw = dx.atan2(dz).to_degrees() as f32;
+        let dist = dx.hypot(dz).max(0.001);
+        self.pitch = ((-dy).atan2(dist).to_degrees() as f32).clamp(-90.0, 90.0);
+    }
+
     #[must_use]
     pub fn distance_to(&self, other: &Self) -> f64 {
         let dx = self.x - other.x;
@@ -278,10 +293,11 @@ impl Combatant {
         (self.x - x).hypot(self.z - z).hypot(self.y - y)
     }
 
-    /// True while knockback/fall should override bot pathing.
+    /// True while melee/fireball knockback should override bot pathing.
+    /// Falling is owned by gravity, not this flag, so Y never fights itself.
     #[must_use]
     pub fn riding_knockback(&self) -> bool {
-        self.vx.hypot(self.vz) > 0.20 || self.vy > 0.25 || self.vy < -0.30
+        self.vx.hypot(self.vz) > 0.20
     }
 }
 
@@ -324,6 +340,9 @@ mod tests {
         assert!(p.riding_knockback());
         p.vx = 0.0;
         p.vy = -0.5;
-        assert!(p.riding_knockback());
+        assert!(
+            !p.riding_knockback(),
+            "vertical fall is gravity, not knockback"
+        );
     }
 }

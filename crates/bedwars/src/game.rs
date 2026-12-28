@@ -376,13 +376,17 @@ impl BwMatch {
                 self.players[i].tick_effects();
                 continue;
             }
-            self.players[i].x += self.players[i].vx;
-            self.players[i].y += self.players[i].vy;
-            self.players[i].z += self.players[i].vz;
-            self.players[i].vx *= 0.6;
-            self.players[i].vz *= 0.6;
-            self.players[i].vy = (self.players[i].vy - 0.08).max(-3.9);
-            self.stand_on_ground(i);
+            if self.players[i].bot {
+                self.players[i].x += self.players[i].vx;
+                self.players[i].y += self.players[i].vy;
+                self.players[i].z += self.players[i].vz;
+                self.players[i].vx *= 0.6;
+                self.players[i].vz *= 0.6;
+                self.players[i].vy = ((self.players[i].vy - crate::ai::GRAVITY)
+                    * crate::ai::DRAG_Y)
+                    .clamp(-3.92, 8.0);
+                self.stand_on_ground(i);
+            }
             let at_base = self.near_own_base(i);
             let heal = self.teams[self.players[i].team.id() as usize]
                 .upgrades
@@ -398,20 +402,25 @@ impl BwMatch {
 
     fn stand_on_ground(&mut self, idx: usize) {
         let p = &mut self.players[idx];
-        let bx = p.x.floor() as i32;
-        let bz = p.z.floor() as i32;
-        let by = p.y.floor() as i32;
-        for y in (by.saturating_sub(8)..=by).rev() {
-            if self.arena.get((bx, y, bz)).is_air() {
-                continue;
-            }
-            let top = f64::from(y + 1);
-            if p.y <= top + 0.35 && p.vy <= 0.0 {
-                p.y = top;
-                p.vy = 0.0;
-            }
+        if let Some(top) = crate::ai::aabb_ground_y(&self.arena, p.x, p.y, p.z)
+            && p.vy <= 0.0
+            && p.y <= top + 0.35
+        {
+            p.y = top;
+            p.vy = 0.0;
+            p.on_ground = true;
             return;
         }
+        if p.vy <= 0.0
+            && crate::ai::aabb_overlaps_solid(&self.arena, p.x, p.y, p.z)
+            && let Some(top) = crate::ai::aabb_ground_y(&self.arena, p.x, p.y + 1.0, p.z)
+        {
+            p.y = top;
+            p.vy = 0.0;
+            p.on_ground = true;
+            return;
+        }
+        p.on_ground = false;
     }
 
     fn near_own_base(&self, idx: usize) -> bool {
@@ -1075,5 +1084,183 @@ mod tests {
         m.tick_once();
         assert!(m.players[blue].void_deaths >= 1);
         assert!(m.players[red].kills >= 1);
+    }
+
+    #[test]
+    fn falling_bot_y_decreases_monotonically_until_void() {
+        let mut m = started();
+        let i = m.players.iter().position(|p| p.bot).expect("bot");
+        let team = m.players[i].team;
+        let spawn = m.map.team(team).spawn;
+        for (j, p) in m.players.iter_mut().enumerate() {
+            if j == i {
+                continue;
+            }
+            p.bot = false;
+            p.set_pos(120.0, 80.0, 120.0);
+        }
+        m.players[i].set_pos(spawn.x, spawn.y, spawn.z);
+        m.players[i].on_ground = true;
+        m.players[i].vx = 0.0;
+        m.players[i].vy = 0.0;
+        m.players[i].vz = 0.0;
+        let (ox, oz) = if spawn.x.abs() >= spawn.z.abs() {
+            (spawn.x.signum(), 0.0)
+        } else {
+            (0.0, spawn.z.signum())
+        };
+        let mut fall_x = spawn.x;
+        let mut fall_z = spawn.z;
+        for _ in 0..64 {
+            fall_x += ox * 0.5;
+            fall_z += oz * 0.5;
+            if crate::ai::aabb_ground_y(&m.arena, fall_x, spawn.y, fall_z).is_none() {
+                break;
+            }
+        }
+        m.players[i].set_pos(fall_x, spawn.y, fall_z);
+        m.players[i].vx = ox * 0.35;
+        m.players[i].vz = oz * 0.35;
+        m.players[i].vy = 0.0;
+        m.players[i].on_ground = false;
+        let mut prev = m.players[i].y;
+        let mut falling = false;
+        let mut ticks = 0u32;
+        while m.players[i].is_alive() && ticks < 800 {
+            m.players[i].inv.wool = 0;
+            m.players[i].inv.oak_planks = 0;
+            m.players[i].inv.end_stone = 0;
+            m.players[i].inv.terracotta = 0;
+            m.players[i].inv.iron = 0;
+            m.players[i].inv.gold = 0;
+            m.tick_once();
+            ticks += 1;
+            if !m.players[i].is_alive() {
+                break;
+            }
+            let y = m.players[i].y;
+            let over_void = !m.players[i].on_ground
+                && crate::ai::aabb_ground_y(&m.arena, m.players[i].x, y, m.players[i].z).is_none();
+            if over_void {
+                falling = true;
+                assert!(
+                    y <= prev + 1e-9,
+                    "bot Y bobbed upward at tick {ticks}: {prev} -> {y} pos=({:.2},{:.2},{:.2})",
+                    m.players[i].x,
+                    y,
+                    m.players[i].z
+                );
+            }
+            prev = y;
+        }
+        assert!(falling, "bot never left the island ledge, ticks={ticks}");
+        assert!(
+            m.players[i].void_deaths >= 1,
+            "bot should die to void after walking off, ticks={ticks} y={}",
+            m.players[i].y
+        );
+    }
+
+    #[test]
+    fn bots_never_phase_into_solids_on_builtin() {
+        let mut m = started();
+        for tick in 0..1_200u32 {
+            m.tick_once();
+            for p in &m.players {
+                if !p.bot || !p.is_alive() || !p.on_ground {
+                    continue;
+                }
+                assert!(
+                    !crate::ai::aabb_torso_overlaps_solid(&m.arena, p.x, p.y, p.z),
+                    "bot {} phased at tick {tick} ({:.2},{:.2},{:.2})",
+                    p.name,
+                    p.x,
+                    p.y,
+                    p.z
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anvil_maps_have_zero_bot_phasing() {
+        let dir = std::path::Path::new("/tmp/bedwars-maps");
+        for name in ["dreamgrove", "eastwood"] {
+            if !dir.join(name).join("region").is_dir() {
+                continue;
+            }
+            let (map, arena) = crate::map::resolve_map(name, dir);
+            let mut cfg = BedwarsConfig::default();
+            cfg.bot_fill = BotFillMode::Fill;
+            let mut m = BwMatch::new(map, arena, cfg);
+            m.start();
+            for tick in 0..600u32 {
+                m.tick_once();
+                for p in &m.players {
+                    if !p.bot || !p.is_alive() || !p.on_ground {
+                        continue;
+                    }
+                    assert!(
+                        !crate::ai::aabb_torso_overlaps_solid(&m.arena, p.x, p.y, p.z),
+                        "{name} bot {} phased at tick {tick} ({:.2},{:.2},{:.2}) block={:?} floor={:?}",
+                        p.name,
+                        p.x,
+                        p.y,
+                        p.z,
+                        m.arena
+                            .get((p.x.round() as i32, p.y.round() as i32, p.z.round() as i32)),
+                        m.arena.get((
+                            p.x.round() as i32,
+                            p.y.round() as i32 - 1,
+                            p.z.round() as i32
+                        ))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn defender_places_a_hypixel_bed_shell() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        let bed = m.map.team(TeamColor::Red).bed.block();
+        let shells = crate::ai::bed_defense_cells(&m.arena, bed);
+        assert!(
+            (6..=10).contains(&shells.len()),
+            "layer-1 shell should be ~8 cells, got {}",
+            shells.len()
+        );
+        for (i, p) in m.players.iter_mut().enumerate() {
+            if i == red {
+                p.role = crate::player::BotRole::Defender;
+                p.bot = true;
+                p.inv.wool = 64;
+                p.inv.oak_planks = 16;
+                p.inv.end_stone = 16;
+                let spawn = m.map.team(TeamColor::Red).spawn;
+                p.set_pos(spawn.x, spawn.y, spawn.z);
+                p.on_ground = true;
+            } else {
+                p.bot = false;
+                p.set_pos(120.0, 80.0, 120.0);
+            }
+        }
+        for _ in 0..1_200 {
+            m.tick_once();
+        }
+        let covered = shells
+            .iter()
+            .filter(|pos| !m.arena.get(**pos).is_air())
+            .count();
+        assert!(
+            covered >= 6,
+            "defender covered {covered}/{} bed cells in 60s: {:?}",
+            shells.len(),
+            shells
+                .iter()
+                .map(|p| (p, m.arena.get(*p)))
+                .collect::<Vec<_>>()
+        );
     }
 }

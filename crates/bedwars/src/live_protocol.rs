@@ -14,20 +14,23 @@ use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig}
 use pumpkin_core::data::VanillaData;
 use pumpkin_core::net::PacketRateLimiter;
 use pumpkin_core::net::java::pending::PendingConnection;
+use pumpkin_core::plugin::api::events::server::ServerTickEndEvent;
 use pumpkin_core::plugin::api::events::server::ServerTickStartEvent;
 use pumpkin_core::serve_java_connection;
 use pumpkin_core::server::Server;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::{Block, BlockState};
+use pumpkin_protocol::codec::item_stack_seralizer::OptionalItemStackHash;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::config::{CConfigPing, CFinishConfig, CKnownPacks};
 use pumpkin_protocol::java::client::login::CLoginSuccess;
 use pumpkin_protocol::java::client::play::{
-    CBlockUpdate, CChunkBatchEnd, CChunkData, CDisplayObjective, CEntityPositionSync, CKeepAlive,
-    CLogin, CPlayDisconnect, CPlayerInfoUpdate, CPlayerPosition, CSetEquipment, CSetHealth,
-    CSpawnEntity, CUpdateEntityPos, CUpdateScore,
+    CBlockUpdate, CChunkBatchEnd, CChunkData, CDisplayObjective, CEntityPositionSync, CHeadRot,
+    CKeepAlive, CLogin, COpenScreen, CPlayDisconnect, CPlayerInfoUpdate, CPlayerPosition,
+    CSetEquipment, CSetHealth, CSpawnEntity, CSwingArm, CUpdateEntityPos, CUpdateScore,
 };
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
@@ -37,8 +40,8 @@ use pumpkin_protocol::java::server::config::{
 use pumpkin_protocol::java::server::handshake::SHandShake;
 use pumpkin_protocol::java::server::login::{SLoginAcknowledged, SLoginStart};
 use pumpkin_protocol::java::server::play::{
-    SChatCommand, SChunkBatch, SClientTickEnd, SConfirmTeleport, SKeepAlive, SPlayerLoaded,
-    SPlayerPosition,
+    SChatCommand, SChunkBatch, SClickSlot, SClientTickEnd, SConfirmTeleport, SKeepAlive,
+    SPlayerLoaded, SPlayerPosition, SlotActionType,
 };
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkWriteExt};
@@ -82,6 +85,14 @@ struct WireStats {
     leather_armor: u32,
     scoreboard: bool,
     min_health: f32,
+    min_food: i32,
+    last_food: i32,
+    open_screens: u32,
+    last_sync_id: i32,
+    head_rots: u32,
+    swings: u32,
+    villager_pos: Vec<(i32, Vector3<f64>)>,
+    max_villager_drift: f64,
     disconnects: Vec<String>,
     loaded_sent: bool,
     batch_ends: u32,
@@ -106,6 +117,14 @@ impl WireStats {
             leather_armor: 0,
             scoreboard: false,
             min_health: 20.0,
+            min_food: 20,
+            last_food: 20,
+            open_screens: 0,
+            last_sync_id: 0,
+            head_rots: 0,
+            swings: 0,
+            villager_pos: Vec::new(),
+            max_villager_drift: 0.0,
             disconnects: Vec::new(),
             loaded_sent: false,
             batch_ends: 0,
@@ -164,6 +183,9 @@ impl LiveClient {
         let block_id = CBlockUpdate::to_id(version);
         let kick_id = CPlayDisconnect::to_id(version);
         let inv_id = pumpkin_data::packet::clientbound::play::SET_PLAYER_INVENTORY.to_id(version);
+        let open_id = COpenScreen::to_id(version);
+        let head_id = CHeadRot::to_id(version);
+        let swing_id = CSwingArm::to_id(version);
 
         if (0..128).contains(&pkt.id) {
             self.stats.packet_ids[pkt.id as usize] += 1;
@@ -240,6 +262,9 @@ impl LiveClient {
                         self.stats.player_spawns += 1;
                     } else if ty == i32::from(EntityType::VILLAGER.id) {
                         self.stats.villager_spawns += 1;
+                        self.stats
+                            .villager_pos
+                            .push((spawn.entity_id.0, spawn.position));
                     } else if ty == i32::from(EntityType::ITEM.id) {
                         self.stats.item_spawns += 1;
                     }
@@ -290,14 +315,52 @@ impl LiveClient {
             let mut slice = &pkt.payload[..];
             if let Ok(health) = CSetHealth::read(&mut slice, &version) {
                 self.stats.min_health = self.stats.min_health.min(health.health);
+                self.stats.last_food = health.food.0;
+                self.stats.min_food = self.stats.min_food.min(health.food.0);
             }
+            return Ok(());
+        }
+        if pkt.id == open_id {
+            self.stats.open_screens += 1;
+            let mut slice = &pkt.payload[..];
+            if let Ok(sync) = slice.get_var_int() {
+                self.stats.last_sync_id = sync.0;
+            }
+            return Ok(());
+        }
+        if pkt.id == head_id {
+            self.stats.head_rots += 1;
+            return Ok(());
+        }
+        if pkt.id == swing_id {
+            self.stats.swings += 1;
             return Ok(());
         }
         if pkt.id == score_id || pkt.id == display_id {
             self.stats.scoreboard = true;
             return Ok(());
         }
-        if pkt.id == sync_id || pkt.id == rel_id {
+        if pkt.id == sync_id {
+            self.stats.entity_moves += 1;
+            let mut slice = &pkt.payload[..];
+            if let Ok(id) = slice.get_var_int()
+                && slice.get_var_int().is_ok()
+                && let (Ok(x), Ok(y), Ok(z)) =
+                    (slice.get_f64_be(), slice.get_f64_be(), slice.get_f64_be())
+            {
+                for (vid, origin) in &self.stats.villager_pos {
+                    if *vid == id.0 {
+                        let d = (x - origin.x)
+                            .abs()
+                            .max((y - origin.y).abs())
+                            .max((z - origin.z).abs());
+                        self.stats.max_villager_drift = self.stats.max_villager_drift.max(d);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if pkt.id == rel_id {
             self.stats.entity_moves += 1;
             return Ok(());
         }
@@ -381,6 +444,9 @@ fn live_tick(server: &Arc<Server>) {
         .plugin_manager
         .fire_blocking(server, &mut ServerTickStartEvent::new(tick));
     server.tick();
+    server
+        .plugin_manager
+        .fire_blocking(server, &mut ServerTickEndEvent::new(tick, 0));
 }
 
 fn maps_dir() -> PathBuf {
@@ -678,6 +744,32 @@ fn assert_footing(state_below: &BlockState, at_feet: &BlockState, at_head: &Bloc
     );
 }
 
+fn assert_hunger_full(server: &Server, client: &LiveClient, phase: &str) {
+    assert!(
+        client.stats.min_food >= 20,
+        "{phase}: hunger dropped on the wire: min_food={} last={}",
+        client.stats.min_food,
+        client.stats.last_food
+    );
+    if let Some(player) = server.get_player_by_name(NAME) {
+        assert_eq!(
+            player.hunger_manager.level.load(),
+            20,
+            "{phase}: food level"
+        );
+        assert!(
+            (player.hunger_manager.saturation.load() - 20.0).abs() < 0.05,
+            "{phase}: saturation {}",
+            player.hunger_manager.saturation.load()
+        );
+        assert!(
+            player.hunger_manager.exhaustion.load() < 0.05,
+            "{phase}: exhaustion {}",
+            player.hunger_manager.exhaustion.load()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn java_26_3_protocol_777_join_start_stop_rejoin() {
     let _guard = E2E_LOCK.lock().await;
@@ -740,6 +832,7 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         Block::GRASS_BLOCK.default_state.id,
         "lobby pad must not be vanilla grass"
     );
+    assert_hunger_full(&server, &client, "waiting lobby");
 
     client
         .send_packet(&SChatCommand {
@@ -856,6 +949,57 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         "suffocation or other damage on the wire: health {}",
         client.stats.min_health
     );
+    assert_hunger_full(&server, &client, "active match");
+    assert!(
+        client.stats.max_villager_drift < 0.01,
+        "shopkeepers drifted {:.4} blocks",
+        client.stats.max_villager_drift
+    );
+
+    let screens_before_shop = client.stats.open_screens;
+    if let Some(player) = server.get_player_by_name(NAME) {
+        let mut iron = ItemStack::new(4, &Item::IRON_INGOT);
+        player.inventory.insert_stack_anywhere(&mut iron);
+        runtime::lock().open_item_shop(&player);
+    }
+    client
+        .pump_while(&server, Duration::from_secs(5), |c| {
+            c.stats.open_screens > screens_before_shop
+        })
+        .await
+        .expect("item shop OpenScreen");
+    let screens_after_open = client.stats.open_screens;
+    client
+        .send_packet(&SClickSlot {
+            sync_id: VarInt(client.stats.last_sync_id),
+            revision: VarInt(0),
+            slot: 19,
+            button: SClickSlot::BUTTON_LEFT,
+            mode: SlotActionType::Pickup,
+            length_of_array: VarInt(0),
+            array_of_changed_slots: Vec::new(),
+            carried_item: OptionalItemStackHash(None),
+        })
+        .await
+        .expect("click wool");
+    client
+        .pump_while(&server, Duration::from_secs(4), |c| {
+            c.stats.open_screens > screens_after_open
+        })
+        .await
+        .ok();
+    assert_eq!(
+        client.stats.open_screens, screens_after_open,
+        "shop click must not send another OpenScreen (cursor reset)"
+    );
+    if let Some(player) = server.get_player_by_name(NAME) {
+        let iron = player.inventory.count_item(&Item::IRON_INGOT);
+        let wool = player
+            .inventory
+            .count_item(crate::team::TeamColor::Red.wool_item());
+        assert_eq!(iron, 0, "wool costs 4 iron");
+        assert_eq!(wool, 16, "wool grant is 16 team wool");
+    }
     assert!(
         near(client.position, island, 3.0),
         "after /bw start at {:?} not island {:?}",
@@ -957,7 +1101,7 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
     );
 
     eprintln!(
-        "live-protocol first session: tps={:?} chunks={} players={} villagers={} items={} moves={} blocks={} sword={} leather={} score={} batch_ends={} min_health={}",
+        "live-protocol first session: tps={:?} chunks={} players={} villagers={} items={} moves={} blocks={} sword={} leather={} score={} batch_ends={} min_health={} food={} drift={:.4} opens={} heads={} swings={}",
         client.stats.teleports,
         client.stats.chunks.len(),
         client.stats.player_spawns,
@@ -969,7 +1113,12 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         client.stats.leather_armor,
         client.stats.scoreboard,
         client.stats.batch_ends,
-        client.stats.min_health
+        client.stats.min_health,
+        client.stats.min_food,
+        client.stats.max_villager_drift,
+        client.stats.open_screens,
+        client.stats.head_rots,
+        client.stats.swings
     );
 
     drop(client);
