@@ -59,6 +59,8 @@ pub struct BwMatch {
     pub config: BedwarsConfig,
     pub broadcasts: Vec<String>,
     pub iron_spawned: u32,
+    pub seed: u64,
+    pub log: Vec<MatchLog>,
 }
 
 impl BwMatch {
@@ -89,6 +91,8 @@ impl BwMatch {
             config,
             broadcasts: Vec::new(),
             iron_spawned: 0,
+            seed: 0,
+            log: Vec::new(),
         }
     }
 
@@ -123,14 +127,17 @@ impl BwMatch {
         let slot = self.team_size(team);
         let spawn = self.map.team(team).spawn;
         let name = format!("{}{}", team.name(), slot + 1);
-        let bot = Combatant::new(
+        let mut bot = Combatant::new(
             name,
             team,
             true,
-            BotRole::for_slot(slot),
+            BotRole::for_slot(slot.wrapping_add(self.seed as usize)),
             self.config.bot_difficulty,
             spawn.xyz(),
         );
+        bot.id = PlayerId(uuid::Uuid::from_u128(
+            bot.id.0.as_u128() ^ u128::from(self.seed),
+        ));
         self.players.push(bot);
     }
 
@@ -203,6 +210,10 @@ impl BwMatch {
     fn handle_timeline(&mut self, prev: u64) {
         for event in timeline::events_due(prev, self.tick) {
             self.broadcasts.push(format!("{}!", event.name()));
+            self.log.push(MatchLog {
+                tick: self.tick,
+                kind: LogKind::Timeline(event),
+            });
             match event {
                 GameEvent::BedDestruction => {
                     for team in &mut self.teams {
@@ -214,6 +225,12 @@ impl BwMatch {
                 GameEvent::GameEnd => {
                     self.phase = MatchPhase::Ended;
                     self.winner = self.leading_team();
+                    if let Some(w) = self.winner {
+                        self.log.push(MatchLog {
+                            tick: self.tick,
+                            kind: LogKind::Win { team: w },
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -465,18 +482,34 @@ impl BwMatch {
             }
             self.players[k].kills += 1;
         }
+        if reason == "void" {
+            self.players[victim].void_deaths += 1;
+        }
+        let name = self.players[victim].name.clone();
         let final_kill = self.players[victim].die(bed);
         if final_kill {
             if let Some(k) = killer {
                 self.players[k].final_kills += 1;
             }
-            self.broadcasts.push(format!(
-                "{} was FINAL KILLED ({reason})",
-                self.players[victim].name
-            ));
-        } else {
             self.broadcasts
-                .push(format!("{} died ({reason})", self.players[victim].name));
+                .push(format!("{name} was FINAL KILLED ({reason})"));
+            self.log.push(MatchLog {
+                tick: self.tick,
+                kind: LogKind::FinalKill {
+                    name,
+                    team,
+                    reason: reason.to_string(),
+                },
+            });
+            if self.team_alive(team) == 0 {
+                self.broadcasts.push(format!("{} eliminated!", team.name()));
+                self.log.push(MatchLog {
+                    tick: self.tick,
+                    kind: LogKind::TeamEliminated { team },
+                });
+            }
+        } else {
+            self.broadcasts.push(format!("{name} died ({reason})"));
         }
     }
 
@@ -486,11 +519,13 @@ impl BwMatch {
         if let BreakResult::Bed(victim) = result {
             self.teams[victim.id() as usize].bed_alive = false;
             self.players[breaker].beds += 1;
-            self.broadcasts.push(format!(
-                "{} BED DESTROYED by {}!",
-                victim.name(),
-                self.players[breaker].name
-            ));
+            let by = self.players[breaker].name.clone();
+            self.broadcasts
+                .push(format!("{} BED DESTROYED by {by}!", victim.name()));
+            self.log.push(MatchLog {
+                tick: self.tick,
+                kind: LogKind::BedDestroyed { team: victim, by },
+            });
         }
         result
     }
@@ -499,19 +534,27 @@ impl BwMatch {
         if !self.players[idx].is_alive() {
             return false;
         }
-        self.arena.set_player_block(pos, block)
+        let ok = self.arena.set_player_block(pos, block);
+        if ok {
+            self.players[idx].blocks_placed += 1;
+        }
+        ok
     }
 
     pub fn buy(&mut self, idx: usize, item: ShopItem) -> BuyResult {
         let team = self.players[idx].team;
-        shop::buy(&mut self.players[idx].inv, item, team)
+        let result = shop::buy(&mut self.players[idx].inv, item, team);
+        if result == BuyResult::Bought {
+            self.players[idx].shop_buys += 1;
+        }
+        result
     }
 
     pub fn buy_upgrade(&mut self, idx: usize, kind: UpgradeKind) -> UpgradeBuy {
         let team = self.players[idx].team.id() as usize;
         let inv = &mut self.players[idx].inv;
         let up = &mut self.teams[team].upgrades;
-        match kind {
+        let result = match kind {
             UpgradeKind::Sharpness => up.buy_sharpness(inv),
             UpgradeKind::Protection => up.buy_protection(inv),
             UpgradeKind::ManiacMiner => up.buy_maniac(inv),
@@ -519,7 +562,18 @@ impl BwMatch {
             UpgradeKind::HealPool => up.buy_heal_pool(inv),
             UpgradeKind::DragonBuff => up.buy_dragon_buff(inv),
             UpgradeKind::Trap(t) => up.buy_trap(inv, t),
+        };
+        if result == UpgradeBuy::Bought {
+            let team_color = self.players[idx].team;
+            self.log.push(MatchLog {
+                tick: self.tick,
+                kind: LogKind::Upgrade {
+                    team: team_color,
+                    kind,
+                },
+            });
         }
+        result
     }
 
     pub fn melee(&mut self, attacker: usize, victim: usize) {
@@ -583,6 +637,10 @@ impl BwMatch {
             self.phase = MatchPhase::Ended;
             if let Some(w) = self.winner {
                 self.broadcasts.push(format!("{} wins!", w.name()));
+                self.log.push(MatchLog {
+                    tick: self.tick,
+                    kind: LogKind::Win { team: w },
+                });
             }
         }
     }
@@ -666,6 +724,36 @@ impl BwMatch {
     pub fn player_by_name(&self, name: &str) -> Option<usize> {
         self.players.iter().position(|p| p.name == name)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchLog {
+    pub tick: u64,
+    pub kind: LogKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum LogKind {
+    BedDestroyed {
+        team: TeamColor,
+        by: String,
+    },
+    FinalKill {
+        name: String,
+        team: TeamColor,
+        reason: String,
+    },
+    TeamEliminated {
+        team: TeamColor,
+    },
+    Timeline(GameEvent),
+    Upgrade {
+        team: TeamColor,
+        kind: UpgradeKind,
+    },
+    Win {
+        team: TeamColor,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -56,6 +56,16 @@ LTO=off cargo run --manifest-path /path/to/Pumpkin/Cargo.toml -p pumpkin-bedwars
 
 That extracts `4v4v4v4 and 3v3v3v3/` maps (Dreamgrove, Eastwood, Lectus, Aquarium, and others) into `bedwars-maps/<name>/` with a `map.toml` beside each world. Offline, bundled layouts for Dreamgrove, Eastwood, Lectus, and Aquarium are used, plus a compact builtin arena for tests (`/bw map builtin`).
 
+## Headless bot matches
+
+`bedwars-sim` runs a full 16-bot 4v4v4v4 match to a winner or the 50:00 Game End timer:
+
+```bash
+LTO=off cargo run --manifest-path /path/to/Pumpkin/Cargo.toml -p pumpkin-bedwars --bin bedwars-sim -- --map dreamgrove --maps-dir bedwars-maps --seed 1 --difficulty normal
+```
+
+Flags: `--map`, `--maps-dir`, `--seed`, `--difficulty`, `--max-ticks`.
+
 ## Tests
 
 ```bash

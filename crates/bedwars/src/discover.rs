@@ -47,10 +47,11 @@ pub fn discover(mut map: MapConfig, arena: &Arena) -> MapConfig {
         if let Some(bed) = beds.get(&color) {
             let spot = map_team_mut(&mut map, color);
             spot.bed = pos_vec(bed);
+            // Stand on the bed. Offset spawns often hang over the 1.8.9 void.
             spot.spawn = Vec3::new(
                 f64::from(bed.0) + 0.5,
                 f64::from(bed.1 + 1),
-                f64::from(bed.2) - 3.5,
+                f64::from(bed.2) + 0.5,
             );
         } else if let Some(cluster) = wool_clusters.get(&color)
             && let Some(center) = centroid(cluster)
@@ -63,12 +64,20 @@ pub fn discover(mut map: MapConfig, arena: &Arena) -> MapConfig {
                 f64::from(center.2 + 4),
             );
         }
+        let spawn = map.team(color).spawn.block();
         if let Some(forge) =
             nearest_to_team(&iron, &map, color).or_else(|| nearest_to_team(&gold, &map, color))
         {
-            map_team_mut(&mut map, color).forge = pos_vec(&forge);
+            let dx = forge.0 - spawn.0;
+            let dz = forge.2 - spawn.2;
+            if dx * dx + dz * dz <= 20 * 20 {
+                map_team_mut(&mut map, color).forge = pos_vec(&forge);
+            } else {
+                map_team_mut(&mut map, color).forge = map.team(color).spawn;
+            }
+        } else {
+            map_team_mut(&mut map, color).forge = map.team(color).spawn;
         }
-        let spawn = map.team(color).spawn.block();
         map_team_mut(&mut map, color).shop = Vec3::new(
             f64::from(spawn.0 + 3),
             f64::from(spawn.1),

@@ -32,12 +32,12 @@ fn tick_defender(m: &mut BwMatch, i: usize) {
     let forge = m.map.team(team).forge;
     let bed = m.map.team(team).bed.block();
     if m.players[i].inv.wool < 8 {
-        walk_towards(m, i, forge.xyz(), 0.22);
+        move_towards(m, i, forge.xyz(), 0.22);
         return;
     }
     let layer = defense_target(&m.players[i], bed);
     if m.arena.get(layer).is_air() {
-        walk_towards(
+        move_towards(
             m,
             i,
             (f64::from(layer.0), f64::from(layer.1), f64::from(layer.2)),
@@ -53,40 +53,53 @@ fn tick_defender(m: &mut BwMatch, i: usize) {
         }
         return;
     }
+    if !m.teams[team.id() as usize].bed_alive {
+        hunt_survivor(m, i);
+        return;
+    }
     if let Some(j) = nearest_enemy(m, i, 16.0) {
         chase(m, i, j);
     } else {
-        walk_towards(m, i, forge.xyz(), 0.15);
+        move_towards(m, i, forge.xyz(), 0.15);
     }
 }
 
 fn tick_rusher(m: &mut BwMatch, i: usize) {
     shop_rush(m, i);
-    if !m.players[i].inv.has_blocks() {
-        let forge = m.map.team(m.players[i].team).forge;
-        walk_towards(m, i, forge.xyz(), 0.22);
+    let forge = m.map.team(m.players[i].team).forge;
+    let at_forge = m.players[i].distance_to_point(forge.x, forge.y, forge.z) < 3.0;
+    if m.players[i].inv.wool < 16 {
+        move_towards(m, i, forge.xyz(), 0.22);
+        return;
+    }
+    if at_forge && m.players[i].inv.wool < 48 {
         return;
     }
     if let Some(j) = nearest_enemy(m, i, 8.0) {
         chase(m, i, j);
         return;
     }
-    let Some(target) = nearest_enemy_bed(m, i) else {
+    if let Some(target) = nearest_enemy_bed(m, i) {
+        let dest = (
+            f64::from(target.0),
+            f64::from(target.1) + 1.0,
+            f64::from(target.2),
+        );
+        let speed = m.players[i].difficulty.bridge_speed();
+        move_towards(m, i, dest, speed);
+        let reach = m.players[i].distance_to_point(dest.0, dest.1, dest.2);
+        if reach < 8.0 {
+            let _ = m.break_bed(i, target);
+            if m.players[i].inv.tnt > 0 {
+                let _ = m.place_tnt(i, target);
+            }
+        }
+        if m.players[i].inv.fireball > 0 && m.tick.is_multiple_of(40) {
+            let _ = m.launch_fireball(i);
+        }
         return;
-    };
-    let dest = (
-        f64::from(target.0),
-        f64::from(target.1) + 1.0,
-        f64::from(target.2),
-    );
-    bridge_towards(m, i, dest);
-    let _ = m.break_bed(i, target);
-    if m.players[i].inv.tnt > 0 {
-        let _ = m.place_tnt(i, target);
     }
-    if m.players[i].inv.fireball > 0 && m.tick.is_multiple_of(40) {
-        let _ = m.launch_fireball(i);
-    }
+    hunt_survivor(m, i);
 }
 
 fn tick_gatherer(m: &mut BwMatch, i: usize) {
@@ -94,7 +107,7 @@ fn tick_gatherer(m: &mut BwMatch, i: usize) {
     let team = m.players[i].team;
     let base = m.map.team(team).upgrades;
     if m.players[i].inv.diamond >= 4 {
-        walk_towards(m, i, base.xyz(), 0.28);
+        move_towards(m, i, base.xyz(), 0.28);
         if m.players[i].distance_to_point(base.x, base.y, base.z) < 3.0 {
             spend_diamonds(m, i);
         }
@@ -102,14 +115,19 @@ fn tick_gatherer(m: &mut BwMatch, i: usize) {
     }
     if !m.players[i].inv.has_blocks() {
         let forge = m.map.team(team).forge;
-        walk_towards(m, i, forge.xyz(), 0.22);
+        move_towards(m, i, forge.xyz(), 0.22);
+        return;
+    }
+    if nearest_enemy_bed(m, i).is_none() {
+        hunt_survivor(m, i);
         return;
     }
     if let Some(spot) = nearest_shared_gen(m, i) {
-        bridge_towards(m, i, spot);
+        let speed = m.players[i].difficulty.bridge_speed();
+        move_towards(m, i, spot, speed);
     } else {
         let forge = m.map.team(team).forge;
-        walk_towards(m, i, forge.xyz(), 0.22);
+        move_towards(m, i, forge.xyz(), 0.22);
     }
 }
 
@@ -127,6 +145,9 @@ fn shop_basics(m: &mut BwMatch, i: usize) {
 
 fn shop_rush(m: &mut BwMatch, i: usize) {
     shop_basics(m, i);
+    if m.players[i].inv.wool < 96 {
+        let _ = m.buy(i, ShopItem::Wool);
+    }
     if m.players[i].inv.iron_sword == 0 && m.players[i].inv.gold >= 7 {
         let _ = m.buy(i, ShopItem::IronSword);
     }
@@ -163,13 +184,23 @@ fn try_fight(m: &mut BwMatch, i: usize) {
     let Some(j) = nearest_enemy(m, i, range) else {
         return;
     };
-    if rand_hit(m.players[i].id.0.as_u128(), m.tick, chance) {
+    if rand_hit(m.seed, m.players[i].id.0.as_u128(), m.tick, chance) {
         m.melee(i, j);
     }
 }
 
-fn rand_hit(seed: u128, tick: u64, chance: f32) -> bool {
-    let mixed = seed
+fn hunt_survivor(m: &mut BwMatch, i: usize) {
+    let Some(j) = nearest_enemy(m, i, 512.0) else {
+        return;
+    };
+    let dest = m.players[j].pos();
+    let speed = m.players[i].difficulty.bridge_speed();
+    move_towards(m, i, dest, speed);
+}
+
+fn rand_hit(match_seed: u64, player: u128, tick: u64, chance: f32) -> bool {
+    let mixed = player
+        .wrapping_add(u128::from(match_seed))
         .wrapping_add(u128::from(tick))
         .wrapping_mul(6364136223846793005);
     let unit = ((mixed >> 33) as f32) / (u32::MAX as f32);
@@ -182,6 +213,10 @@ fn nearest_enemy(m: &BwMatch, i: usize, range: f64) -> Option<usize> {
     let mut best_d = range;
     for (j, p) in m.players.iter().enumerate() {
         if j == i || p.team == team || !p.is_alive() {
+            continue;
+        }
+        // Falling players sit in the void; chasing them walks the hunter in too.
+        if p.y + 8.0 < m.players[i].y {
             continue;
         }
         let d = m.players[i].distance_to(p);
@@ -230,34 +265,44 @@ fn nearest_shared_gen(m: &BwMatch, i: usize) -> Option<(f64, f64, f64)> {
 
 fn chase(m: &mut BwMatch, i: usize, j: usize) {
     let dest = m.players[j].pos();
-    walk_towards(m, i, dest, 0.32);
+    let speed = m.players[i].difficulty.bridge_speed();
+    move_towards(m, i, dest, speed);
 }
 
-fn walk_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
-    let p = &mut m.players[i];
-    let dx = dest.0 - p.x;
-    let dz = dest.2 - p.z;
+fn move_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64), speed: f64) {
+    let (x, z, spawn_y, step) = {
+        let p = &m.players[i];
+        let step = speed.max(p.difficulty.bridge_speed() * 0.5);
+        (p.x, p.z, p.spawn_y, step)
+    };
+    let dx = dest.0 - x;
+    let dz = dest.2 - z;
     let dist = dx.hypot(dz);
     if dist < 0.2 {
         return;
     }
-    let step = speed.max(p.difficulty.bridge_speed() * 0.5);
-    p.x += dx / dist * step;
-    p.z += dz / dist * step;
-    p.y = dest.1;
+    let nx = x + dx / dist * step;
+    let nz = z + dz / dist * step;
+    let feet = (
+        nx.round() as i32,
+        spawn_y.round() as i32 - 1,
+        nz.round() as i32,
+    );
+    if m.arena.get(feet).is_air() {
+        place_block_at(m, i, feet);
+    }
+    if m.arena.get(feet).is_air() {
+        return;
+    }
+    let p = &mut m.players[i];
+    p.x = nx;
+    p.z = nz;
+    p.y = spawn_y;
+    p.vy = 0.0;
     p.yaw = dx.atan2(dz).to_degrees() as f32;
 }
 
-fn bridge_towards(m: &mut BwMatch, i: usize, dest: (f64, f64, f64)) {
-    let speed = m.players[i].difficulty.bridge_speed();
-    place_underfoot(m, i);
-    walk_towards(m, i, dest, speed);
-    place_underfoot(m, i);
-}
-
-fn place_underfoot(m: &mut BwMatch, i: usize) {
-    let (x, y, z) = m.players[i].pos();
-    let pos = (x.round() as i32, y.round() as i32 - 1, z.round() as i32);
+fn place_block_at(m: &mut BwMatch, i: usize, pos: (i32, i32, i32)) {
     if !m.arena.get(pos).is_air() {
         return;
     }

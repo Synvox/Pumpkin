@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "bedwars-fetch-maps"
 path = "src/bin/fetch_maps.rs"
 
+[[bin]]
+name = "bedwars-sim"
+path = "src/bin/sim.rs"
+
 [dependencies]
 pumpkin-core.workspace = true
 pumpkin-config.workspace = true
@@ -29,6 +33,7 @@ flate2.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rustc-hash.workspace = true
+rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "io-util", "sync", "time"] }

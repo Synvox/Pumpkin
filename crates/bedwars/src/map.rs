@@ -267,18 +267,24 @@ pub fn resolve_map(name: &str, maps_dir: &Path) -> (MapConfig, Arena) {
     let dir = maps_dir.join(&key);
     if let Ok(cfg) = MapConfig::load_path(&dir.join("map.toml")) {
         if let Some(arena) = crate::anvil::try_load_arena(&dir, &cfg) {
-            return (cfg, arena);
+            return finish_anvil(cfg, arena);
         }
         let arena = generate_arena(&cfg);
         return (cfg, arena);
     }
     if let Some(cfg) = MapConfig::bundled(&key) {
         if let Some(arena) = crate::anvil::try_load_arena(&dir, &cfg) {
-            return (cfg, arena);
+            return finish_anvil(cfg, arena);
         }
         return (cfg.clone(), generate_arena(&cfg));
     }
     builtin_map(&key)
+}
+
+fn finish_anvil(cfg: MapConfig, mut arena: Arena) -> (MapConfig, Arena) {
+    let cfg = crate::discover::discover(cfg, &arena);
+    arena.void_y = cfg.void_y;
+    (cfg, arena)
 }
 
 #[cfg(test)]

@@ -54,7 +54,41 @@ pub fn try_load_arena(dir: &Path, map: &MapConfig) -> Option<Arena> {
     if !any {
         return None;
     }
-    Some(Arena::new(blocks, map.void_y))
+    let mut arena = Arena::new(blocks, map.void_y);
+    paint_team_beds(&mut arena, map);
+    Some(arena)
+}
+
+/// 1.8.9 beds have no team colour. Assign each bed to the nearest configured island.
+pub fn paint_team_beds(arena: &mut Arena, map: &MapConfig) {
+    let beds: Vec<_> = arena
+        .original
+        .iter()
+        .filter(|(_, block)| block.is_bed())
+        .map(|(pos, block)| (*pos, *block))
+        .collect();
+    for (pos, block) in beds {
+        let color = nearest_island(map, pos);
+        let painted = match block {
+            BwBlock::Bed(_) => BwBlock::Bed(color),
+            BwBlock::BedHead(_) => BwBlock::BedHead(color),
+            other => other,
+        };
+        arena.original.insert(pos, painted);
+        arena.live.insert(pos, painted);
+    }
+}
+
+fn nearest_island(map: &MapConfig, pos: BlockPos3) -> crate::team::TeamColor {
+    crate::team::TeamColor::ALL
+        .into_iter()
+        .min_by_key(|color| {
+            let bed = map.team(*color).bed.block();
+            let dx = bed.0 - pos.0;
+            let dz = bed.2 - pos.2;
+            dx.saturating_mul(dx) + dz.saturating_mul(dz)
+        })
+        .unwrap_or(crate::team::TeamColor::Red)
 }
 
 pub fn read_region(path: &Path) -> Result<FxHashMap<BlockPos3, BwBlock>, AnvilError> {

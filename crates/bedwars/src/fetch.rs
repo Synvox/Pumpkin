@@ -68,6 +68,7 @@ pub fn fetch_maps(dest: &Path) -> Result<FetchReport, String> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
