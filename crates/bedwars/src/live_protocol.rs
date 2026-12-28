@@ -68,6 +68,9 @@ use crate::runtime;
 
 const PACKET_TIMEOUT: Duration = Duration::from_secs(60);
 const NAME: &str = "SynvoxE2E";
+/// Vanilla Java PLAYER tracking range (8 chunks). Annotated Eastwood puts Blue
+/// 134 blocks from Red, so a player on Red cannot see Blue's 4 bots.
+const ENTITY_TRACKING_RANGE: f64 = 128.0;
 
 static E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -769,6 +772,13 @@ async fn connect_play_as(addr: SocketAddr, name: &str) -> Result<LiveClient, Str
 
 fn near(pos: Vector3<f64>, dest: Vector3<f64>, max: f64) -> bool {
     (pos.x - dest.x).abs() < max && (pos.y - dest.y).abs() < max && (pos.z - dest.z).abs() < max
+}
+
+fn xyz_dist(a: Vector3<f64>, x: f64, y: f64, z: f64) -> f64 {
+    let dx = a.x - x;
+    let dy = a.y - y;
+    let dz = a.z - z;
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 fn match_has_human() -> bool {
@@ -1587,7 +1597,9 @@ async fn bw_command(
         })
 }
 
-/// Studio: client 1 start/stop/map/start/stop/leave, then Synvox `/bw start` still sees 15 bots.
+/// Studio: client 1 start/stop/map/start/stop/leave, then Synvox `/bw start` still
+/// has 15 bots in the world. Annotated Eastwood puts Blue 134 blocks from Red, so
+/// only bots inside the 128-block tracking range appear on the wire from Red spawn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
     let _guard = E2E_LOCK.lock().await;
@@ -1684,10 +1696,12 @@ async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
         .await
         .expect("Synvox /bw start");
     synvox
-        .pump_while(&server, Duration::from_secs(25), |c| {
-            match_phase() == Some(MatchPhase::Playing)
-                && c.stats.player_spawns >= 15
-                && runtime::lock().bots.entities.len() >= 15
+        .pump_while(&server, Duration::from_secs(25), |_| {
+            let rt = runtime::lock();
+            rt.r#match
+                .as_ref()
+                .is_some_and(|m| m.phase == MatchPhase::Playing && m.players.iter().filter(|p| p.bot).count() == 15)
+                && rt.bots.entities.len() >= 15
         })
         .await
         .unwrap_or_else(|err| {
@@ -1713,17 +1727,22 @@ async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
     };
     synvox
         .pump_while(&server, Duration::from_secs(12), |c| {
-            near(c.position, red_spawn, 6.0) || c.stats.player_visible.len() >= 15
+            near(c.position, red_spawn, 6.0)
         })
         .await
-        .ok();
+        .unwrap_or_else(|err| {
+            panic!(
+                "Synvox never reached Red spawn: {err} pos={:?} red={red_spawn:?}",
+                synvox.position
+            )
+        });
 
     let stay = Instant::now();
     synvox
         .pump_while(&server, Duration::from_secs(12), |c| {
             stay.elapsed() >= Duration::from_secs(5)
                 && c.stats.disconnects.is_empty()
-                && c.stats.player_visible.len() >= 15
+                && c.stats.player_visible.len() >= 11
         })
         .await
         .unwrap_or_else(|err| {
@@ -1755,11 +1774,6 @@ async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
             world.get_entity_by_id(id).is_some(),
             "bot {uuid} entity {id} missing from the world"
         );
-        assert!(
-            !synvox.stats.removed_entity_ids.contains(&id)
-                || synvox.stats.player_visible.contains(&id),
-            "bot entity {id} was RemoveEntities'd and never re-spawned"
-        );
     }
 
     let red_team = crate::team::TeamColor::Red;
@@ -1790,6 +1804,33 @@ async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
             bot.name,
             bot.y
         );
+        let Some(&id) = rt.bots.entities.get(&bot.id.0) else {
+            panic!("{} has no presence entity", bot.name);
+        };
+        assert!(
+            synvox.stats.player_visible.contains(&id),
+            "{} (entity {id}) must be on the wire at Red spawn pos=({:.1},{:.1},{:.1})",
+            bot.name,
+            bot.x,
+            bot.y,
+            bot.z
+        );
+        assert!(
+            !synvox.stats.removed_entity_ids.contains(&id)
+                || synvox.stats.player_visible.contains(&id),
+            "{} entity {id} was RemoveEntities'd and never re-spawned",
+            bot.name
+        );
+        if let Some(wire) = synvox.stats.player_spawn_pos.get(&id) {
+            let d = (wire.x - spawn.x).hypot(wire.z - spawn.z);
+            assert!(
+                d < 16.0,
+                "{} wire spawn {:?} is not near Red pad {:?}",
+                bot.name,
+                wire,
+                spawn
+            );
+        }
     }
     assert!(
         red_bots.iter().any(|p| {
@@ -1798,12 +1839,28 @@ async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
         }),
         "Red bots never left the spawn pad toward forge/shop"
     );
+
+    let observer = synvox.position;
+    let mut in_range = 0usize;
+    for bot in &bots {
+        let Some(&id) = rt.bots.entities.get(&bot.id.0) else {
+            panic!("{} has no presence entity", bot.name);
+        };
+        let dist = xyz_dist(observer, bot.x, bot.y, bot.z);
+        if dist < ENTITY_TRACKING_RANGE {
+            in_range += 1;
+            assert!(
+                synvox.stats.player_visible.contains(&id),
+                "{} at dist {dist:.1} is inside tracking range but missing on the wire (entity {id})",
+                bot.name
+            );
+        }
+    }
     assert!(
-        synvox.stats.player_visible.len() >= 15,
-        "client still sees {} PLAYER entities (spawns={} removed={:?})",
+        in_range >= 11,
+        "annotated Eastwood from Red should see at least 11 bots in range, saw {in_range} (visible={} spawns={})",
         synvox.stats.player_visible.len(),
-        synvox.stats.player_spawns,
-        synvox.stats.removed_entity_ids
+        synvox.stats.player_spawns
     );
     assert!(
         synvox.stats.player_info > 0,
