@@ -68,6 +68,7 @@ pub mod gui;
 pub mod hologram;
 pub mod inventory;
 pub mod legacy;
+pub mod live_world;
 pub mod map;
 pub mod npc;
 pub mod player;
@@ -120,6 +121,9 @@ pub fn prepare_server_config(
     config.basic.force_gamemode = true;
     config.advanced.pvp.enabled = true;
     config.advanced.pvp.knockback = true;
+    let maps = cfg.maps_path();
+    let (map, _) = map::resolve_map(&cfg.map, &maps);
+    live_world::prepare_world_folder(&config.basic.get_world_path(), config.basic.seed, map.lobby);
     true
 }
 
@@ -136,6 +140,16 @@ pub fn install(server: &Server) {
     });
     events::register(server);
     register_world_init_handler(server);
+    let lobby = runtime::lock().r#match.as_ref().map(|m| m.map.lobby);
+    if let Some(lobby) = lobby {
+        server.level_info.rcu(|current| {
+            let mut next = (**current).clone();
+            next.spawn_x = lobby.x.floor() as i32;
+            next.spawn_y = lobby.y.floor() as i32;
+            next.spawn_z = lobby.z.floor() as i32;
+            Arc::new(next)
+        });
+    }
     for world in server.worlds.load().iter() {
         runtime::lock().attach_world(world);
     }

@@ -53,7 +53,7 @@ pub fn sync_bots(world: &World, m: &BwMatch, presence: &mut BotPresence) {
             continue;
         };
         let pos = Vector3::new(bot.x, bot.y, bot.z);
-        entity.get_entity().set_pos(pos);
+        entity.get_entity().teleport(pos, None, None, world);
         if bot.swinging {
             world.broadcast_packet_all(&CSwingArm::new(VarInt(id), false));
         }

@@ -158,9 +158,10 @@ impl BwMatch {
         if self.phase != MatchPhase::Waiting {
             return;
         }
+        crate::live_world::ensure_spawn_footing(&mut self.arena, &self.map);
         self.fill_bots();
         for p in &mut self.players {
-            let spawn = self.map.team(p.team).spawn;
+            let spawn = crate::live_world::safe_spawn(&self.arena, self.map.team(p.team).spawn);
             p.set_pos(spawn.x, spawn.y, spawn.z);
             p.spawn_x = spawn.x;
             p.spawn_y = spawn.y;
@@ -883,6 +884,49 @@ mod tests {
         let mut m = BwMatch::new(map, arena, cfg);
         m.start();
         m
+    }
+
+    #[test]
+    fn start_moves_humans_and_bots_to_safe_team_spawns() {
+        let (map, arena) = builtin_map("start");
+        let mut cfg = BedwarsConfig::default();
+        cfg.bot_fill = BotFillMode::Fill;
+        let mut m = BwMatch::new(map, arena, cfg);
+        m.add_player(Combatant::new(
+            "Synvox".to_string(),
+            TeamColor::Red,
+            false,
+            BotRole::Rusher,
+            BotDifficulty::Normal,
+            (0.0, 0.0, 0.0),
+        ));
+        assert_eq!(m.phase, MatchPhase::Waiting);
+        m.start();
+        assert_eq!(m.phase, MatchPhase::Playing);
+        assert_eq!(m.players.len(), 16);
+        assert_eq!(m.players.iter().filter(|p| p.bot).count(), 15);
+        for p in &m.players {
+            let feet = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+            assert!(
+                crate::live_world::is_safe_standing(&m.arena, feet.0, feet.1, feet.2),
+                "{} suffocates at {feet:?}",
+                p.name
+            );
+            let island = m.map.team(p.team).spawn;
+            let dx = p.x - island.x;
+            let dz = p.z - island.z;
+            assert!(
+                dx * dx + dz * dz < 64.0,
+                "{} should be on {} island, at {},{}",
+                p.name,
+                p.team.name(),
+                p.x,
+                p.z
+            );
+        }
+        let human = m.players.iter().find(|p| !p.bot).unwrap();
+        assert_eq!(human.team, TeamColor::Red);
+        assert_ne!(human.y, 0.0);
     }
 
     #[test]

@@ -7,18 +7,17 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use pumpkin_core::entity::player::Player;
 use pumpkin_core::world::World;
 use pumpkin_data::attributes::Attributes;
-use pumpkin_data::{Block, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
-use pumpkin_world::world::BlockFlags;
+use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
-use crate::arena::BreakResult;
+use crate::arena::{BlockPos3, BreakResult};
 use crate::catalog::{BwBlock, ShopItem};
 use crate::combat::ATTACK_SPEED_18;
 use crate::config::{BedwarsConfig, BotDifficulty, BotFillMode};
 use crate::game::{BwMatch, MatchPhase, UpgradeKind};
 use crate::gui::OpenGui;
+use crate::live_world;
 use crate::map::{self, MapConfig};
 use crate::player::{BotRole, Combatant, PlayerId};
 use crate::presence::{self, BotPresence};
@@ -40,6 +39,7 @@ pub struct Runtime {
     pub bots: BotPresence,
     pub guis: HashMap<Uuid, OpenGui>,
     pub holograms: Vec<i32>,
+    applied: FxHashMap<BlockPos3, BwBlock>,
 }
 
 impl Runtime {
@@ -51,6 +51,7 @@ impl Runtime {
             bots: BotPresence::default(),
             guis: HashMap::new(),
             holograms: Vec::new(),
+            applied: FxHashMap::default(),
         }
     }
 
@@ -61,9 +62,20 @@ impl Runtime {
 
     pub fn attach_world(&mut self, world: &Arc<World>) {
         self.world = Some(world.clone());
+        live_world::install_void_generator(world);
         self.ensure_match();
-        if let Some(m) = &self.r#match {
-            apply_arena(world, &m.arena);
+        if let Some(m) = self.r#match.as_mut() {
+            live_world::ensure_spawn_footing(&mut m.arena, &m.map);
+            self.applied.clear();
+            live_world::stamp_into_world(
+                world,
+                &m.arena
+                    .live
+                    .iter()
+                    .map(|(p, b)| (*p, *b))
+                    .collect::<Vec<_>>(),
+            );
+            self.applied.clone_from(&m.arena.live);
         }
     }
 
@@ -83,9 +95,29 @@ impl Runtime {
         };
         m.start();
         if let Some(world) = &self.world {
+            live_world::stamp_into_world(
+                world,
+                &m.arena
+                    .live
+                    .iter()
+                    .map(|(p, b)| (*p, *b))
+                    .collect::<Vec<_>>(),
+            );
+            self.applied.clone_from(&m.arena.live);
+            for player in world.players.load().iter() {
+                let Some(idx) = m.player_by_id(PlayerId(player.gameprofile.id)) else {
+                    continue;
+                };
+                let team = m.players[idx].team;
+                let pos = live_world::safe_spawn(&m.arena, m.map.team(team).spawn);
+                live_world::teleport_player(player, pos);
+                live_world::equip_starter(player, team);
+                crate::hologram::send_scoreboard(player, m);
+            }
             presence::spawn_bots(world, m, &mut self.bots);
             crate::npc::spawn_shopkeepers(world, &m.map);
             self.holograms = crate::hologram::spawn_generators(world, m);
+            live_world::spawn_generator_drops(world, &m.map);
         }
         format!("Started {} ({} players)", m.map.name, m.players.len())
     }
@@ -96,7 +128,16 @@ impl Runtime {
             m.reset_arena();
             if let Some(world) = &self.world {
                 presence::despawn_bots(world, &mut self.bots);
-                apply_arena(world, &m.arena);
+                live_world::ensure_spawn_footing(&mut m.arena, &m.map);
+                live_world::stamp_into_world(
+                    world,
+                    &m.arena
+                        .live
+                        .iter()
+                        .map(|(p, b)| (*p, *b))
+                        .collect::<Vec<_>>(),
+                );
+                self.applied.clone_from(&m.arena.live);
             }
             return "Stopped".to_string();
         }
@@ -120,7 +161,18 @@ impl Runtime {
             next.players = old.players;
         }
         if let Some(world) = &self.world {
-            apply_arena(world, &next.arena);
+            live_world::install_void_generator(world);
+            live_world::ensure_spawn_footing(&mut next.arena, &next.map);
+            live_world::stamp_into_world(
+                world,
+                &next
+                    .arena
+                    .live
+                    .iter()
+                    .map(|(p, b)| (*p, *b))
+                    .collect::<Vec<_>>(),
+            );
+            self.applied.clone_from(&next.arena.live);
         }
         self.r#match = Some(next);
         format!("Map set to {map_name}")
@@ -189,13 +241,17 @@ impl Runtime {
             c.id = PlayerId(uuid);
             m.add_player(c);
         }
-        if let Some(idx) = m.player_by_id(PlayerId(uuid)) {
-            let spawn = m.map.team(m.players[idx].team).spawn;
-            player
-                .living_entity
-                .entity
-                .set_pos(Vector3::new(spawn.x, spawn.y, spawn.z));
-        }
+        let dest = match m.phase {
+            MatchPhase::Playing | MatchPhase::SuddenDeath => {
+                let idx = m.player_by_id(PlayerId(uuid));
+                let team = idx.map(|i| m.players[i].team).unwrap_or(TeamColor::Red);
+                live_world::safe_spawn(&m.arena, m.map.team(team).spawn)
+            }
+            MatchPhase::Waiting | MatchPhase::Ended => {
+                live_world::safe_spawn(&m.arena, m.map.lobby)
+            }
+        };
+        live_world::teleport_player(player, dest);
         crate::hologram::send_scoreboard(player, m);
     }
 
@@ -227,6 +283,7 @@ impl Runtime {
         }
         m.tick_once();
         if let Some(world) = &self.world {
+            live_world::sync_live_blocks(world, &m.arena, &mut self.applied);
             presence::sync_bots(world, m, &mut self.bots);
             crate::hologram::sync(world, m);
         }
@@ -258,7 +315,7 @@ impl Runtime {
         };
         m.place_tnt(idx, block_pos3(pos));
         if let Some(world) = &self.world {
-            apply_arena(world, &m.arena);
+            live_world::sync_live_blocks(world, &m.arena, &mut self.applied);
         }
     }
 
@@ -271,7 +328,7 @@ impl Runtime {
         };
         let _ = m.launch_fireball(idx);
         if let Some(world) = &self.world {
-            apply_arena(world, &m.arena);
+            live_world::sync_live_blocks(world, &m.arena, &mut self.applied);
         }
     }
 
@@ -362,22 +419,6 @@ fn apply_18_pvp(player: &Player) {
     player
         .living_entity
         .set_attribute_base(&Attributes::ATTACK_SPEED, ATTACK_SPEED_18);
-}
-
-fn apply_arena(world: &Arc<World>, arena: &crate::arena::Arena) {
-    for (pos, block) in &arena.live {
-        let state = match block {
-            BwBlock::Map(id) => BlockStateId::new_or_air(*id),
-            other => Block::from_name(other.modern_name())
-                .map(|b| b.default_state.id)
-                .unwrap_or(Block::AIR.default_state.id),
-        };
-        world.set_block_state(
-            &BlockPos(Vector3::new(pos.0, pos.1, pos.2)),
-            state,
-            BlockFlags::NOTIFY_LISTENERS,
-        );
-    }
 }
 
 /// Lookup helper used by events.

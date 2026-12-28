@@ -35,6 +35,7 @@ reqwest = { workspace = true, features = ["json"] }
 rustc-hash.workspace = true
 rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "io-util", "sync", "time"] }
 toml.workspace = true
