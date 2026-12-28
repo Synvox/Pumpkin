@@ -799,17 +799,23 @@ fn human_island() -> Option<Vector3<f64>> {
     Some(live_world::exact_spawn(m.map.team(human.team).spawn))
 }
 
+/// Air, carpet, or any other non-full non-suffocating pad. Annotated Eastwood
+/// keeps 1.8 carpet on the team spawn instead of carving it to air.
+fn is_passable_standing(state: &BlockState) -> bool {
+    state.is_air() || (!state.is_full_cube() && !state.is_suffocating())
+}
+
 fn assert_footing(state_below: &BlockState, at_feet: &BlockState, at_head: &BlockState) {
     assert!(
         !state_below.is_air(),
         "expected solid block under the player, found air"
     );
     assert!(
-        at_feet.is_air(),
-        "expected air at feet, found a solid block"
+        is_passable_standing(at_feet),
+        "expected air or a passable pad at feet, found a solid block"
     );
     assert!(
-        at_head.is_air(),
+        is_passable_standing(at_head),
         "expected air at head, found a solid block"
     );
 }
