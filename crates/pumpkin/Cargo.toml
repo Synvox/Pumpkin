@@ -20,6 +20,7 @@ pumpkin-data = { workspace = true, features = ["default"] }
 pumpkin-util.workspace = true
 pumpkin-world.workspace = true
 pumpkin-kingdoms.workspace = true
+pumpkin-bedwars.workspace = true
 
 rayon.workspace = true
 rustls.workspace = true

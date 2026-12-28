@@ -1,0 +1,77 @@
+name = "Eastwood"
+author = "Hypixel"
+void_y = 0
+fast_iron = true
+
+[lobby]
+x = 0.0
+y = 95.0
+z = 0.0
+
+[build_min]
+x = -120.0
+y = 50.0
+z = -120.0
+
+[build_max]
+x = 120.0
+y = 120.0
+z = 120.0
+
+[red]
+spawn = { x = 0.0, y = 73.0, z = 80.0 }
+bed = { x = 0.0, y = 73.0, z = 84.0 }
+forge = { x = 0.0, y = 73.0, z = 77.0 }
+shop = { x = 4.0, y = 73.0, z = 80.0 }
+upgrades = { x = -4.0, y = 73.0, z = 80.0 }
+
+[blue]
+spawn = { x = 0.0, y = 73.0, z = -80.0 }
+bed = { x = 0.0, y = 73.0, z = -76.0 }
+forge = { x = 0.0, y = 73.0, z = -83.0 }
+shop = { x = 4.0, y = 73.0, z = -80.0 }
+upgrades = { x = -4.0, y = 73.0, z = -80.0 }
+
+[green]
+spawn = { x = 80.0, y = 73.0, z = 0.0 }
+bed = { x = 84.0, y = 73.0, z = 0.0 }
+forge = { x = 77.0, y = 73.0, z = 0.0 }
+shop = { x = 80.0, y = 73.0, z = 4.0 }
+upgrades = { x = 80.0, y = 73.0, z = -4.0 }
+
+[yellow]
+spawn = { x = -80.0, y = 73.0, z = 0.0 }
+bed = { x = -76.0, y = 73.0, z = 0.0 }
+forge = { x = -83.0, y = 73.0, z = 0.0 }
+shop = { x = -80.0, y = 73.0, z = 4.0 }
+upgrades = { x = -80.0, y = 73.0, z = -4.0 }
+
+[[diamonds]]
+x = 36.0
+y = 72.0
+z = 36.0
+
+[[diamonds]]
+x = -36.0
+y = 72.0
+z = 36.0
+
+[[diamonds]]
+x = 36.0
+y = 72.0
+z = -36.0
+
+[[diamonds]]
+x = -36.0
+y = 72.0
+z = -36.0
+
+[[emeralds]]
+x = 3.0
+y = 72.0
+z = 3.0
+
+[[emeralds]]
+x = -3.0
+y = 72.0
+z = -3.0

@@ -1,0 +1,813 @@
+//! 4v4v4v4 match: beds, generators, shops, win conditions.
+
+use crate::ai;
+use crate::arena::{Arena, BreakResult};
+use crate::catalog::{BwBlock, Currency, ShopItem};
+use crate::combat::{fireball_knockback, heal_tick, melee_hit};
+use crate::config::{BedwarsConfig, BotFillMode};
+use crate::generators::{
+    DiamondTier, EmeraldTier, FORGE_SPLIT_RADIUS, ForgeClock, GenKind, Generator, SharedGenClock,
+    split_or_ground,
+};
+use crate::map::MapConfig;
+use crate::player::{BotRole, Combatant, LifeState, PlayerId};
+use crate::shop::{self, BuyResult};
+use crate::team::TeamColor;
+use crate::timeline::{self, GameEvent};
+use crate::traps::{TrapKind, TrapTrigger};
+use crate::upgrades::{TeamUpgrades, UpgradeBuy};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchPhase {
+    Waiting,
+    Playing,
+    SuddenDeath,
+    Ended,
+}
+
+#[derive(Debug, Clone)]
+pub struct TeamRuntime {
+    pub color: TeamColor,
+    pub bed_alive: bool,
+    pub upgrades: TeamUpgrades,
+    pub forge: ForgeClock,
+}
+
+impl TeamRuntime {
+    fn new(color: TeamColor) -> Self {
+        Self {
+            color,
+            bed_alive: true,
+            upgrades: TeamUpgrades::default(),
+            forge: ForgeClock::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BwMatch {
+    pub map: MapConfig,
+    pub arena: Arena,
+    pub teams: [TeamRuntime; 4],
+    pub players: Vec<Combatant>,
+    pub generators: Vec<Generator>,
+    pub diamond_clocks: Vec<SharedGenClock>,
+    pub emerald_clocks: Vec<SharedGenClock>,
+    pub phase: MatchPhase,
+    pub tick: u64,
+    pub winner: Option<TeamColor>,
+    pub config: BedwarsConfig,
+    pub broadcasts: Vec<String>,
+    pub iron_spawned: u32,
+}
+
+impl BwMatch {
+    #[must_use]
+    pub fn new(map: MapConfig, arena: Arena, config: BedwarsConfig) -> Self {
+        let generators = map.generators();
+        let diamond_clocks = generators
+            .iter()
+            .filter(|g| matches!(g.kind, GenKind::Diamond))
+            .map(|_| SharedGenClock::default())
+            .collect();
+        let emerald_clocks = generators
+            .iter()
+            .filter(|g| matches!(g.kind, GenKind::Emerald))
+            .map(|_| SharedGenClock::default())
+            .collect();
+        Self {
+            map,
+            arena,
+            teams: TeamColor::ALL.map(TeamRuntime::new),
+            players: Vec::new(),
+            generators,
+            diamond_clocks,
+            emerald_clocks,
+            phase: MatchPhase::Waiting,
+            tick: 0,
+            winner: None,
+            config,
+            broadcasts: Vec::new(),
+            iron_spawned: 0,
+        }
+    }
+
+    pub fn add_player(&mut self, player: Combatant) {
+        self.players.push(player);
+    }
+
+    pub fn fill_bots(&mut self) {
+        match self.config.bot_fill {
+            BotFillMode::Off => return,
+            BotFillMode::Fill => {
+                for team in TeamColor::ALL {
+                    while self.team_size(team) < TeamColor::MAX_PLAYERS {
+                        self.spawn_bot(team);
+                    }
+                }
+            }
+            BotFillMode::Count => {
+                let want = self.config.bot_count as usize;
+                let mut i = 0;
+                while self.players.iter().filter(|p| p.bot).count() < want
+                    && self.players.len() < 16
+                {
+                    self.spawn_bot(TeamColor::ALL[i % 4]);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn spawn_bot(&mut self, team: TeamColor) {
+        let slot = self.team_size(team);
+        let spawn = self.map.team(team).spawn;
+        let name = format!("{}{}", team.name(), slot + 1);
+        let bot = Combatant::new(
+            name,
+            team,
+            true,
+            BotRole::for_slot(slot),
+            self.config.bot_difficulty,
+            spawn.xyz(),
+        );
+        self.players.push(bot);
+    }
+
+    #[must_use]
+    pub fn team_size(&self, team: TeamColor) -> usize {
+        self.players.iter().filter(|p| p.team == team).count()
+    }
+
+    #[must_use]
+    pub fn team_alive(&self, team: TeamColor) -> usize {
+        self.players
+            .iter()
+            .filter(|p| p.team == team && !p.is_eliminated())
+            .count()
+    }
+
+    pub fn start(&mut self) {
+        if self.phase != MatchPhase::Waiting {
+            return;
+        }
+        self.fill_bots();
+        for p in &mut self.players {
+            let spawn = self.map.team(p.team).spawn;
+            p.set_pos(spawn.x, spawn.y, spawn.z);
+            p.spawn_x = spawn.x;
+            p.spawn_y = spawn.y;
+            p.spawn_z = spawn.z;
+            p.life = LifeState::Alive;
+            p.health = crate::player::MAX_HEALTH;
+        }
+        self.phase = MatchPhase::Playing;
+        self.broadcasts
+            .push(format!("Bedwars started on {}", self.map.name));
+    }
+
+    pub fn stop(&mut self) {
+        self.phase = MatchPhase::Ended;
+        self.broadcasts.push("Match stopped".to_string());
+    }
+
+    pub fn assign_team(&mut self, id: PlayerId, team: TeamColor) -> bool {
+        if self.team_size(team) >= TeamColor::MAX_PLAYERS {
+            return false;
+        }
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == id) {
+            p.team = team;
+            let spawn = self.map.team(team).spawn;
+            p.spawn_x = spawn.x;
+            p.spawn_y = spawn.y;
+            p.spawn_z = spawn.z;
+            return true;
+        }
+        false
+    }
+
+    pub fn tick_once(&mut self) {
+        if !matches!(self.phase, MatchPhase::Playing | MatchPhase::SuddenDeath) {
+            return;
+        }
+        let prev = self.tick;
+        self.tick += 1;
+        self.handle_timeline(prev);
+        self.tick_generators();
+        self.tick_players();
+        self.tick_traps();
+        ai::tick_bots(self);
+        self.check_win();
+    }
+
+    fn handle_timeline(&mut self, prev: u64) {
+        for event in timeline::events_due(prev, self.tick) {
+            self.broadcasts.push(format!("{}!", event.name()));
+            match event {
+                GameEvent::BedDestruction => {
+                    for team in &mut self.teams {
+                        team.bed_alive = false;
+                    }
+                    self.destroy_all_beds();
+                }
+                GameEvent::SuddenDeath => self.phase = MatchPhase::SuddenDeath,
+                GameEvent::GameEnd => {
+                    self.phase = MatchPhase::Ended;
+                    self.winner = self.leading_team();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn destroy_all_beds(&mut self) {
+        let beds: Vec<_> = self
+            .arena
+            .live
+            .iter()
+            .filter(|(_, b)| b.is_bed())
+            .map(|(p, _)| *p)
+            .collect();
+        for pos in beds {
+            self.arena.live.insert(pos, BwBlock::Air);
+        }
+    }
+
+    fn tick_generators(&mut self) {
+        let diamond_tier = DiamondTier::from_tick(self.tick);
+        let emerald_tier = EmeraldTier::from_tick(self.tick);
+        let mut d_i = 0;
+        let mut e_i = 0;
+        for i in 0..self.generators.len() {
+            match self.generators[i].kind {
+                GenKind::Forge(team) => {
+                    let forge = self.teams[team.id() as usize].upgrades.forge;
+                    let drops = self.teams[team.id() as usize].forge.tick(forge);
+                    let in_range: Vec<usize> = self
+                        .players
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            p.is_alive()
+                                && p.team == team
+                                && p.distance_to_point(
+                                    self.generators[i].x,
+                                    self.generators[i].y,
+                                    self.generators[i].z,
+                                ) <= FORGE_SPLIT_RADIUS
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let mut ground_iron = self.generators[i].ground_iron;
+                    let mut ground_gold = self.generators[i].ground_gold;
+                    let mut ground_emerald = self.generators[i].ground_emerald;
+                    let grants = split_or_ground(
+                        &drops,
+                        in_range.len(),
+                        &mut ground_iron,
+                        &mut ground_gold,
+                        &mut ground_emerald,
+                    );
+                    self.generators[i].ground_iron = ground_iron;
+                    self.generators[i].ground_gold = ground_gold;
+                    self.generators[i].ground_emerald = ground_emerald;
+                    for (player_idx, grant) in in_range.into_iter().zip(grants) {
+                        for drop in grant {
+                            if drop.currency == Currency::Iron {
+                                self.iron_spawned =
+                                    self.iron_spawned.saturating_add(u32::from(drop.amount));
+                            }
+                            self.players[player_idx]
+                                .inv
+                                .add_currency(drop.currency, drop.amount);
+                        }
+                    }
+                    self.pickup_ground(i);
+                }
+                GenKind::Diamond => {
+                    self.diamond_clocks[d_i]
+                        .tick_diamond(diamond_tier, &mut self.generators[i].ground_diamond);
+                    d_i += 1;
+                    self.pickup_ground(i);
+                }
+                GenKind::Emerald => {
+                    self.emerald_clocks[e_i]
+                        .tick_emerald(emerald_tier, &mut self.generators[i].ground_emerald);
+                    e_i += 1;
+                    self.pickup_ground(i);
+                }
+            }
+        }
+    }
+
+    fn pickup_ground(&mut self, gen_idx: usize) {
+        let (gx, gy, gz) = (
+            self.generators[gen_idx].x,
+            self.generators[gen_idx].y,
+            self.generators[gen_idx].z,
+        );
+        let team_filter = match self.generators[gen_idx].kind {
+            GenKind::Forge(t) => Some(t),
+            _ => None,
+        };
+        for p in &mut self.players {
+            if !p.is_alive() {
+                continue;
+            }
+            if let Some(team) = team_filter
+                && p.team != team
+            {
+                continue;
+            }
+            if p.distance_to_point(gx, gy, gz) > FORGE_SPLIT_RADIUS {
+                continue;
+            }
+            let mut iron = self.generators[gen_idx].ground_iron;
+            let mut gold = self.generators[gen_idx].ground_gold;
+            let mut diamond = self.generators[gen_idx].ground_diamond;
+            let mut emerald = self.generators[gen_idx].ground_emerald;
+            if iron > 0 {
+                self.iron_spawned = self.iron_spawned.saturating_add(u32::from(iron));
+                p.inv.add_currency(Currency::Iron, iron);
+                iron = 0;
+            }
+            if gold > 0 {
+                p.inv.add_currency(Currency::Gold, gold);
+                gold = 0;
+            }
+            if diamond > 0 {
+                p.inv.add_currency(Currency::Diamond, diamond);
+                diamond = 0;
+            }
+            if emerald > 0 {
+                p.inv.add_currency(Currency::Emerald, emerald);
+                emerald = 0;
+            }
+            self.generators[gen_idx].ground_iron = iron;
+            self.generators[gen_idx].ground_gold = gold;
+            self.generators[gen_idx].ground_diamond = diamond;
+            self.generators[gen_idx].ground_emerald = emerald;
+        }
+    }
+
+    fn tick_players(&mut self) {
+        let void_y = self.arena.void_y;
+        let n = self.players.len();
+        for i in 0..n {
+            if !self.players[i].is_alive() {
+                self.players[i].tick_effects();
+                continue;
+            }
+            self.players[i].x += self.players[i].vx;
+            self.players[i].y += self.players[i].vy;
+            self.players[i].z += self.players[i].vz;
+            self.players[i].vx *= 0.6;
+            self.players[i].vz *= 0.6;
+            self.players[i].vy = (self.players[i].vy - 0.08).max(-3.9);
+            self.stand_on_ground(i);
+            let at_base = self.near_own_base(i);
+            let heal = self.teams[self.players[i].team.id() as usize]
+                .upgrades
+                .heal_pool;
+            heal_tick(&mut self.players[i], heal, at_base);
+            if self.arena.is_void(self.players[i].y) || self.players[i].y < f64::from(void_y) {
+                self.kill(i, None, "void");
+            }
+            self.players[i].tick_effects();
+        }
+    }
+
+    fn stand_on_ground(&mut self, idx: usize) {
+        let p = &mut self.players[idx];
+        let bx = p.x.floor() as i32;
+        let bz = p.z.floor() as i32;
+        let by = p.y.floor() as i32;
+        for y in (by.saturating_sub(3)..=by).rev() {
+            if self.arena.get((bx, y, bz)).is_air() {
+                continue;
+            }
+            let top = f64::from(y + 1);
+            if p.y <= top + 0.35 && p.vy <= 0.0 {
+                p.y = top;
+                p.vy = 0.0;
+            }
+            return;
+        }
+    }
+
+    fn near_own_base(&self, idx: usize) -> bool {
+        let p = &self.players[idx];
+        let spawn = self.map.team(p.team).spawn;
+        p.distance_to_point(spawn.x, spawn.y, spawn.z) < 12.0
+    }
+
+    fn tick_traps(&mut self) {
+        let n = self.players.len();
+        for i in 0..n {
+            if !self.players[i].is_alive() || self.players[i].magic_milk > 0 {
+                continue;
+            }
+            let team = self.players[i].team;
+            for other in TeamColor::ALL {
+                if other == team {
+                    continue;
+                }
+                let spawn = self.map.team(other).spawn;
+                if self.players[i].distance_to_point(spawn.x, spawn.y, spawn.z) > 8.0 {
+                    continue;
+                }
+                if let Some(trigger) = self.teams[other.id() as usize]
+                    .upgrades
+                    .traps
+                    .trigger_next()
+                {
+                    self.apply_trap(i, other, trigger);
+                }
+            }
+        }
+    }
+
+    fn apply_trap(&mut self, idx: usize, owner: TeamColor, trigger: TrapTrigger) {
+        self.broadcasts
+            .push(format!("{} trap triggered!", owner.name()));
+        match trigger {
+            TrapTrigger::ItsATrap {
+                blindness_slowness_ticks,
+            } => {
+                self.players[idx].blindness = blindness_slowness_ticks;
+            }
+            TrapTrigger::Alarm { .. } => {
+                self.players[idx].invis = 0;
+            }
+            TrapTrigger::MinerFatigue { ticks } => {
+                self.players[idx].mining_fatigue = ticks;
+            }
+            TrapTrigger::CounterOffensive { speed_jump_ticks } => {
+                for p in &mut self.players {
+                    if p.team == owner && p.is_alive() {
+                        p.speed = speed_jump_ticks;
+                        p.jump = speed_jump_ticks;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn kill(&mut self, victim: usize, killer: Option<usize>, reason: &str) {
+        let team = self.players[victim].team;
+        let bed = self.teams[team.id() as usize].bed_alive;
+        if let Some(k) = killer
+            && k != victim
+        {
+            {
+                let (vic, kil) = two_players(&mut self.players, victim, k);
+                vic.inv.steal_resources_into(&mut kil.inv);
+            }
+            self.players[k].kills += 1;
+        }
+        let final_kill = self.players[victim].die(bed);
+        if final_kill {
+            if let Some(k) = killer {
+                self.players[k].final_kills += 1;
+            }
+            self.broadcasts.push(format!(
+                "{} was FINAL KILLED ({reason})",
+                self.players[victim].name
+            ));
+        } else {
+            self.broadcasts
+                .push(format!("{} died ({reason})", self.players[victim].name));
+        }
+    }
+
+    pub fn break_bed(&mut self, breaker: usize, pos: (i32, i32, i32)) -> BreakResult {
+        let team = self.players[breaker].team;
+        let result = self.arena.try_break(pos, Some(team), false);
+        if let BreakResult::Bed(victim) = result {
+            self.teams[victim.id() as usize].bed_alive = false;
+            self.players[breaker].beds += 1;
+            self.broadcasts.push(format!(
+                "{} BED DESTROYED by {}!",
+                victim.name(),
+                self.players[breaker].name
+            ));
+        }
+        result
+    }
+
+    pub fn place_block(&mut self, idx: usize, pos: (i32, i32, i32), block: BwBlock) -> bool {
+        if !self.players[idx].is_alive() {
+            return false;
+        }
+        self.arena.set_player_block(pos, block)
+    }
+
+    pub fn buy(&mut self, idx: usize, item: ShopItem) -> BuyResult {
+        let team = self.players[idx].team;
+        shop::buy(&mut self.players[idx].inv, item, team)
+    }
+
+    pub fn buy_upgrade(&mut self, idx: usize, kind: UpgradeKind) -> UpgradeBuy {
+        let team = self.players[idx].team.id() as usize;
+        let inv = &mut self.players[idx].inv;
+        let up = &mut self.teams[team].upgrades;
+        match kind {
+            UpgradeKind::Sharpness => up.buy_sharpness(inv),
+            UpgradeKind::Protection => up.buy_protection(inv),
+            UpgradeKind::ManiacMiner => up.buy_maniac(inv),
+            UpgradeKind::Forge => up.buy_forge(inv),
+            UpgradeKind::HealPool => up.buy_heal_pool(inv),
+            UpgradeKind::DragonBuff => up.buy_dragon_buff(inv),
+            UpgradeKind::Trap(t) => up.buy_trap(inv, t),
+        }
+    }
+
+    pub fn melee(&mut self, attacker: usize, victim: usize) {
+        if attacker == victim {
+            return;
+        }
+        let atk_team = self.players[attacker].team.id() as usize;
+        let def_team = self.players[victim].team.id() as usize;
+        let atk_up = self.teams[atk_team].upgrades.clone();
+        let def_up = self.teams[def_team].upgrades.clone();
+        let dmg = {
+            let (atk, vic) = two_players(&mut self.players, attacker, victim);
+            melee_hit(atk, vic, &atk_up, &def_up)
+        };
+        if dmg > 0.0 && self.players[victim].health <= 0.0 {
+            self.kill(victim, Some(attacker), "melee");
+        }
+    }
+
+    pub fn launch_fireball(&mut self, idx: usize) -> bool {
+        if self.players[idx].inv.fireball == 0 {
+            return false;
+        }
+        self.players[idx].inv.fireball -= 1;
+        let (x, y, z) = self.players[idx].pos();
+        let yaw = f64::from(self.players[idx].yaw).to_radians();
+        let tx = (x - yaw.sin() * 3.0).round() as i32;
+        let ty = y.round() as i32;
+        let tz = (z + yaw.cos() * 3.0).round() as i32;
+        self.arena.explode((tx, ty, tz), 2);
+        let n = self.players.len();
+        for j in 0..n {
+            if self.players[j].distance_to_point(f64::from(tx), f64::from(ty), f64::from(tz)) < 4.0
+            {
+                fireball_knockback(&self.players[idx].clone(), &mut self.players[j]);
+            }
+        }
+        true
+    }
+
+    pub fn place_tnt(&mut self, idx: usize, pos: (i32, i32, i32)) -> bool {
+        if self.players[idx].inv.tnt == 0 {
+            return false;
+        }
+        self.players[idx].inv.tnt -= 1;
+        self.arena.explode(pos, 3);
+        true
+    }
+
+    fn check_win(&mut self) {
+        if self.phase == MatchPhase::Ended {
+            return;
+        }
+        let standing: Vec<_> = TeamColor::ALL
+            .iter()
+            .copied()
+            .filter(|t| self.team_alive(*t) > 0)
+            .collect();
+        if standing.len() == 1 {
+            self.winner = standing.first().copied();
+            self.phase = MatchPhase::Ended;
+            if let Some(w) = self.winner {
+                self.broadcasts.push(format!("{} wins!", w.name()));
+            }
+        }
+    }
+
+    fn leading_team(&self) -> Option<TeamColor> {
+        TeamColor::ALL
+            .iter()
+            .copied()
+            .max_by_key(|t| self.team_alive(*t))
+    }
+
+    pub fn reset_arena(&mut self) {
+        self.arena.reset();
+        for team in &mut self.teams {
+            *team = TeamRuntime::new(team.color);
+        }
+        self.tick = 0;
+        self.phase = MatchPhase::Waiting;
+        self.winner = None;
+        self.generators = self.map.generators();
+        self.diamond_clocks = self
+            .generators
+            .iter()
+            .filter(|g| matches!(g.kind, GenKind::Diamond))
+            .map(|_| SharedGenClock::default())
+            .collect();
+        self.emerald_clocks = self
+            .generators
+            .iter()
+            .filter(|g| matches!(g.kind, GenKind::Emerald))
+            .map(|_| SharedGenClock::default())
+            .collect();
+    }
+
+    #[must_use]
+    pub fn status_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Map: {}", self.map.name),
+            format!("Phase: {:?}", self.phase),
+        ];
+        if let Some(next) = timeline::next_event(self.tick) {
+            lines.push(format!(
+                "Next: {} in {}s",
+                next.event.name(),
+                next.ticks_left / 20
+            ));
+        }
+        for team in TeamColor::ALL {
+            let bed = if self.teams[team.id() as usize].bed_alive {
+                "BED"
+            } else {
+                "X"
+            };
+            lines.push(format!(
+                "{} {} alive {}",
+                team.name(),
+                bed,
+                self.team_alive(team)
+            ));
+        }
+        lines
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> MatchSnapshot {
+        MatchSnapshot {
+            tick: self.tick,
+            phase: self.phase,
+            winner: self.winner,
+            players: self.players.len(),
+            bots: self.players.iter().filter(|p| p.bot).count(),
+            beds: TeamColor::ALL.map(|t| self.teams[t.id() as usize].bed_alive),
+            placed_blocks: self.arena.player_placed.len(),
+        }
+    }
+
+    pub fn player_by_id(&self, id: PlayerId) -> Option<usize> {
+        self.players.iter().position(|p| p.id == id)
+    }
+
+    pub fn player_by_name(&self, name: &str) -> Option<usize> {
+        self.players.iter().position(|p| p.name == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeKind {
+    Sharpness,
+    Protection,
+    ManiacMiner,
+    Forge,
+    HealPool,
+    DragonBuff,
+    Trap(TrapKind),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MatchSnapshot {
+    pub tick: u64,
+    pub phase: MatchPhase,
+    pub winner: Option<TeamColor>,
+    pub players: usize,
+    pub bots: usize,
+    pub beds: [bool; 4],
+    pub placed_blocks: usize,
+}
+
+/// Scoreboard rows: map, next event, four teams, player stats.
+#[must_use]
+pub fn scoreboard_rows(m: &BwMatch, viewer: Option<usize>) -> Vec<String> {
+    let mut rows = Vec::new();
+    rows.push(m.map.name.clone());
+    if let Some(next) = timeline::next_event(m.tick) {
+        rows.push(format!(
+            "{} {}",
+            next.event.name(),
+            fmt_mmss(next.ticks_left)
+        ));
+    }
+    for team in TeamColor::ALL {
+        let marker = if m.teams[team.id() as usize].bed_alive {
+            "\u{2714}"
+        } else {
+            "\u{2718}"
+        };
+        rows.push(format!("{marker} {} {}", team.name(), m.team_alive(team)));
+    }
+    if let Some(i) = viewer {
+        let p = &m.players[i];
+        rows.push(format!("K {} F {}", p.kills, p.final_kills));
+    }
+    rows
+}
+
+fn fmt_mmss(ticks: u64) -> String {
+    let s = ticks / 20;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn two_players(players: &mut [Combatant], a: usize, b: usize) -> (&mut Combatant, &mut Combatant) {
+    if a < b {
+        let (left, right) = players.split_at_mut(b);
+        (&mut left[a], &mut right[0])
+    } else {
+        let (left, right) = players.split_at_mut(a);
+        (&mut right[0], &mut left[b])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BotDifficulty;
+    use crate::map::builtin_map;
+
+    fn first_of(m: &BwMatch, team: TeamColor) -> usize {
+        m.players.iter().position(|p| p.team == team).unwrap_or(0)
+    }
+
+    fn started() -> BwMatch {
+        let (map, arena) = builtin_map("test");
+        let mut cfg = BedwarsConfig::default();
+        cfg.bot_fill = BotFillMode::Fill;
+        cfg.bot_difficulty = BotDifficulty::Hard;
+        let mut m = BwMatch::new(map, arena, cfg);
+        m.start();
+        m
+    }
+
+    #[test]
+    fn fill_is_four_v_four() {
+        let m = started();
+        assert_eq!(m.players.len(), 16);
+        for t in TeamColor::ALL {
+            assert_eq!(m.team_size(t), 4);
+            assert!(m.teams[t.id() as usize].bed_alive);
+        }
+    }
+
+    #[test]
+    fn own_bed_protected_enemy_breaks() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        let bed = m.map.team(TeamColor::Red).bed.block();
+        assert_eq!(m.break_bed(red, bed), BreakResult::OwnBed);
+        let blue = first_of(&m, TeamColor::Blue);
+        assert_eq!(m.break_bed(blue, bed), BreakResult::Bed(TeamColor::Red));
+        assert!(!m.teams[TeamColor::Red.id() as usize].bed_alive);
+        m.kill(red, Some(blue), "test");
+        assert!(m.players[red].is_eliminated());
+        assert!(m.players[blue].final_kills >= 1);
+    }
+
+    #[test]
+    fn player_blocks_only() {
+        let mut m = started();
+        let i = 0;
+        let pos = (
+            m.players[i].x as i32,
+            m.players[i].y as i32,
+            m.players[i].z as i32 + 2,
+        );
+        m.players[i].inv.wool = 16;
+        assert!(m.place_block(i, pos, BwBlock::Wool(m.players[i].team)));
+        let island = m.map.team(m.players[i].team).spawn;
+        let map_pos = (island.x as i32, island.y as i32 - 1, island.z as i32);
+        assert_eq!(
+            m.arena.try_break(map_pos, Some(m.players[i].team), false),
+            BreakResult::MapProtected
+        );
+        m.reset_arena();
+        assert_eq!(m.arena.get(pos), BwBlock::Air);
+        assert!(m.arena.player_placed.is_empty());
+    }
+
+    #[test]
+    fn forge_gives_iron() {
+        let mut m = started();
+        let i = 0;
+        let team = m.players[i].team;
+        let forge = m.map.team(team).forge;
+        m.players[i].set_pos(forge.x, forge.y, forge.z);
+        for _ in 0..20 {
+            m.tick_once();
+        }
+        assert!(m.players[i].inv.iron >= 2);
+    }
+}

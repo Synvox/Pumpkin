@@ -1,0 +1,41 @@
+[package]
+name = "pumpkin-bedwars"
+version.workspace = true
+description = "Hypixel-faithful 4v4v4v4 Bedwars minigame for this Pumpkin fork."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "pumpkin_bedwars"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bedwars-fetch-maps"
+path = "src/bin/fetch_maps.rs"
+
+[dependencies]
+pumpkin-core.workspace = true
+pumpkin-config.workspace = true
+pumpkin-data = { workspace = true, features = ["default"] }
+pumpkin-inventory.workspace = true
+pumpkin-nbt.workspace = true
+pumpkin-protocol.workspace = true
+pumpkin-util.workspace = true
+pumpkin-world.workspace = true
+
+bytes.workspace = true
+flate2.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "io-util", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true
