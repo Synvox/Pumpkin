@@ -114,6 +114,7 @@ impl Runtime {
             for player in world.players.load().iter() {
                 self.ensure_combatant(player);
             }
+            self.clear_live_entities(world);
         }
         let Some(m) = self.r#match.as_mut() else {
             return "No match".to_string();
@@ -164,6 +165,7 @@ impl Runtime {
             return "No match".to_string();
         };
         m.stop();
+        m.clear_bots();
         m.reset_arena();
         if let Some(world) = &world {
             live_world::ensure_spawn_footing(&mut m.arena, &m.map);
@@ -333,7 +335,7 @@ impl Runtime {
         let map_name = map.name.clone();
         let mut next = BwMatch::new(map, arena, self.config.clone());
         if let Some(old) = self.r#match.take() {
-            next.players = old.players;
+            next.players = old.players.into_iter().filter(|p| !p.bot).collect();
         }
         let world = self.world.clone();
         if let Some(world) = &world {

@@ -2,7 +2,7 @@
 //!
 //! Confirms every `SynchronizePlayerPosition` in order, the way vanilla 26.3 does.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -75,6 +75,10 @@ struct WireStats {
     teleports: Vec<(i32, Vector3<f64>)>,
     chunks: Vec<(i32, i32)>,
     player_spawns: u32,
+    player_visible: HashSet<i32>,
+    player_spawn_pos: HashMap<i32, Vector3<f64>>,
+    player_last_pos: HashMap<i32, Vector3<f64>>,
+    removed_entity_ids: HashSet<i32>,
     villager_spawns: u32,
     item_spawns: u32,
     spawn_ok: u32,
@@ -108,6 +112,10 @@ impl WireStats {
             teleports: Vec::new(),
             chunks: Vec::new(),
             player_spawns: 0,
+            player_visible: HashSet::new(),
+            player_spawn_pos: HashMap::new(),
+            player_last_pos: HashMap::new(),
+            removed_entity_ids: HashSet::new(),
             villager_spawns: 0,
             item_spawns: 0,
             spawn_ok: 0,
@@ -177,6 +185,7 @@ impl LiveClient {
         let batch_id = CChunkBatchEnd::to_id(version);
         let chunk_id = CChunkData::to_id(version);
         let spawn_id = CSpawnEntity::to_id(version);
+        let remove_id = pumpkin_data::packet::clientbound::play::REMOVE_ENTITIES.to_id(version);
         let info_id = CPlayerInfoUpdate::to_id(version);
         let equip_id = CSetEquipment::to_id(version);
         let health_id = CSetHealth::to_id(version);
@@ -264,6 +273,13 @@ impl LiveClient {
                     }
                     if ty == i32::from(EntityType::PLAYER.id) {
                         self.stats.player_spawns += 1;
+                        self.stats.player_visible.insert(spawn.entity_id.0);
+                        self.stats
+                            .player_spawn_pos
+                            .insert(spawn.entity_id.0, spawn.position);
+                        self.stats
+                            .player_last_pos
+                            .insert(spawn.entity_id.0, spawn.position);
                     } else if ty == i32::from(EntityType::VILLAGER.id) {
                         self.stats.villager_spawns += 1;
                         self.stats
@@ -274,6 +290,18 @@ impl LiveClient {
                     }
                 }
                 Err(_) => self.stats.spawn_fail += 1,
+            }
+            return Ok(());
+        }
+        if pkt.id == remove_id {
+            let mut slice = &pkt.payload[..];
+            if let Ok(count) = slice.get_var_int() {
+                for _ in 0..count.0.max(0) {
+                    if let Ok(id) = slice.get_var_int() {
+                        self.stats.removed_entity_ids.insert(id.0);
+                        self.stats.player_visible.remove(&id.0);
+                    }
+                }
             }
             return Ok(());
         }
@@ -360,6 +388,10 @@ impl LiveClient {
                 && let (Ok(x), Ok(y), Ok(z)) =
                     (slice.get_f64_be(), slice.get_f64_be(), slice.get_f64_be())
             {
+                let pos = Vector3::new(x, y, z);
+                if self.stats.player_spawn_pos.contains_key(&id.0) {
+                    self.stats.player_last_pos.insert(id.0, pos);
+                }
                 for (vid, origin) in &self.stats.villager_pos {
                     if *vid == id.0 {
                         let d = (x - origin.x)
@@ -598,6 +630,10 @@ async fn boot_server() -> Result<(Arc<Server>, SocketAddr, tempfile::TempDir, Ve
 }
 
 async fn connect_play(addr: SocketAddr) -> Result<LiveClient, String> {
+    connect_play_as(addr, NAME).await
+}
+
+async fn connect_play_as(addr: SocketAddr, name: &str) -> Result<LiveClient, String> {
     let stream = TcpStream::connect(addr)
         .await
         .map_err(|err| format!("connect {addr}: {err}"))?;
@@ -642,7 +678,7 @@ async fn connect_play(addr: SocketAddr) -> Result<LiveClient, String> {
         .await?;
     client
         .send_packet(&SLoginStart {
-            name: NAME.into(),
+            name: name.into(),
             uuid: Uuid::new_v4(),
         })
         .await?;
@@ -1507,4 +1543,216 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         client.stats.min_health
     );
     let _ = addr;
+}
+
+async fn wait_player_count(server: &Arc<Server>, n: usize) {
+    let start = Instant::now();
+    while server.get_player_count() > n && start.elapsed() < Duration::from_secs(5) {
+        live_tick(server);
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Studio: client 1 start/stop/map/start/stop/leave, then Synvox `/bw start` still sees 15 bots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
+    let _guard = E2E_LOCK.lock().await;
+    let (server, addr, _temp, lobby) = boot_server().await.expect("boot Bedwars server");
+
+    let mut smoke = connect_play_as(addr, "BedwarsSmoke")
+        .await
+        .expect("BedwarsSmoke join");
+    smoke
+        .pump_while(&server, Duration::from_secs(20), |c| {
+            near(c.position, lobby, 2.5) && match_has_human()
+        })
+        .await
+        .expect("BedwarsSmoke lobby");
+
+    for cmd in [
+        "bw start",
+        "bw stop",
+        "bw map eastwood",
+        "bw start",
+        "bw stop",
+    ] {
+        smoke
+            .send_packet(&SChatCommand { command: cmd })
+            .await
+            .unwrap_or_else(|err| panic!("send /{cmd}: {err}"));
+        let playing = cmd.contains("start");
+        let mapping = cmd.contains("map");
+        smoke
+            .pump_while(&server, Duration::from_secs(20), |_| {
+                let rt = runtime::lock();
+                let Some(m) = rt.r#match.as_ref() else {
+                    return false;
+                };
+                if mapping {
+                    return m.map.name.eq_ignore_ascii_case("eastwood")
+                        && m.phase != MatchPhase::Playing;
+                }
+                (m.phase == MatchPhase::Playing) == playing
+            })
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "/{cmd}: {err} phase={:?} bots={}",
+                    match_phase(),
+                    runtime::lock()
+                        .r#match
+                        .as_ref()
+                        .map(|m| m.players.iter().filter(|p| p.bot).count())
+                        .unwrap_or(0)
+                )
+            });
+    }
+    drop(smoke);
+    wait_player_count(&server, 0).await;
+
+    let mut synvox = connect_play_as(addr, "Synvox").await.expect("Synvox join");
+    synvox
+        .pump_while(&server, Duration::from_secs(20), |c| {
+            near(c.position, lobby, 2.5)
+                && runtime::lock()
+                    .r#match
+                    .as_ref()
+                    .is_some_and(|m| m.players.iter().any(|p| p.name == "Synvox"))
+        })
+        .await
+        .expect("Synvox lobby");
+
+    synvox
+        .send_packet(&SChatCommand {
+            command: "bw start",
+        })
+        .await
+        .expect("Synvox /bw start");
+    synvox
+        .pump_while(&server, Duration::from_secs(25), |c| {
+            match_phase() == Some(MatchPhase::Playing)
+                && c.stats.player_spawns >= 15
+                && runtime::lock().bots.entities.len() >= 15
+        })
+        .await
+        .unwrap_or_else(|err| {
+            let rt = runtime::lock();
+            panic!(
+                "Synvox /bw start bots missing: {err} phase={:?} wire_spawns={} visible={} presence={} roster_bots={} kinds_fail={}",
+                rt.r#match.as_ref().map(|m| m.phase),
+                synvox.stats.player_spawns,
+                synvox.stats.player_visible.len(),
+                rt.bots.entities.len(),
+                rt.r#match
+                    .as_ref()
+                    .map(|m| m.players.iter().filter(|p| p.bot).count())
+                    .unwrap_or(0),
+                synvox.stats.spawn_fail
+            )
+        });
+
+    let red_spawn = {
+        let rt = runtime::lock();
+        let m = rt.r#match.as_ref().expect("playing");
+        live_world::exact_spawn(m.map.red.spawn)
+    };
+    synvox
+        .pump_while(&server, Duration::from_secs(12), |c| {
+            near(c.position, red_spawn, 6.0) || c.stats.player_visible.len() >= 15
+        })
+        .await
+        .ok();
+
+    let stay = Instant::now();
+    synvox
+        .pump_while(&server, Duration::from_secs(12), |c| {
+            stay.elapsed() >= Duration::from_secs(5)
+                && c.stats.disconnects.is_empty()
+                && c.stats.player_visible.len() >= 15
+        })
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "stay after Synvox start: {err} visible={} spawns={} removed={} moves={}",
+                synvox.stats.player_visible.len(),
+                synvox.stats.player_spawns,
+                synvox.stats.removed_entity_ids.len(),
+                synvox.stats.entity_moves
+            )
+        });
+
+    let rt = runtime::lock();
+    let m = rt.r#match.as_ref().expect("match");
+    assert_eq!(m.phase, MatchPhase::Playing);
+    let bots: Vec<_> = m.players.iter().filter(|p| p.bot).collect();
+    assert_eq!(bots.len(), 15, "roster bots");
+    assert!(
+        bots.iter().all(|p| p.is_alive()),
+        "all 15 bots must be alive, void_deaths={:?}",
+        bots.iter()
+            .map(|p| (p.name.as_str(), p.void_deaths, p.y))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rt.bots.entities.len(), 15, "presence puppets");
+    let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+    for (&uuid, &id) in &rt.bots.entities {
+        assert!(
+            world.get_entity_by_id(id).is_some(),
+            "bot {uuid} entity {id} missing from the world"
+        );
+        assert!(
+            !synvox.stats.removed_entity_ids.contains(&id)
+                || synvox.stats.player_visible.contains(&id),
+            "bot entity {id} was RemoveEntities'd and never re-spawned"
+        );
+    }
+
+    let red_team = crate::team::TeamColor::Red;
+    let red_bots: Vec<_> = m
+        .players
+        .iter()
+        .filter(|p| p.bot && p.team == red_team)
+        .collect();
+    assert_eq!(red_bots.len(), 3, "three Red teammates");
+    let spawn = m.map.red.spawn;
+    let forge = m.map.red.forge;
+    let shop = m.map.red.shop;
+    for bot in &red_bots {
+        let to_spawn = (bot.x - spawn.x).hypot(bot.z - spawn.z);
+        let to_forge = (bot.x - forge.x).hypot(bot.z - forge.z);
+        let to_shop = (bot.x - shop.x).hypot(bot.z - shop.z);
+        assert!(
+            to_spawn < 14.0 || to_forge < 10.0 || to_shop < 10.0,
+            "{} left Red island: spawn_d={to_spawn:.1} pos=({:.1},{:.1},{:.1})",
+            bot.name,
+            bot.x,
+            bot.y,
+            bot.z
+        );
+        assert!(
+            bot.y > f64::from(m.arena.void_y) + 8.0,
+            "{} fell toward the void y={}",
+            bot.name,
+            bot.y
+        );
+    }
+    assert!(
+        red_bots.iter().any(|p| {
+            let start = (p.x - spawn.x).hypot(p.z - spawn.z);
+            start > 0.4 || p.visited_forge || p.shop_ticks > 0
+        }),
+        "Red bots never left the spawn pad toward forge/shop"
+    );
+    assert!(
+        synvox.stats.player_visible.len() >= 15,
+        "client still sees {} PLAYER entities (spawns={} removed={:?})",
+        synvox.stats.player_visible.len(),
+        synvox.stats.player_spawns,
+        synvox.stats.removed_entity_ids
+    );
+    assert!(
+        synvox.stats.player_info > 0,
+        "tab list never received bot adds"
+    );
+    drop(rt);
 }

@@ -233,10 +233,26 @@ pub fn block_state_id(block: BwBlock) -> BlockStateId {
     }
 }
 
-/// Glass under feet, two air blocks for body and head.
+/// Carpet is a walkable pad, not a body that needs carving out of the island.
+#[must_use]
+fn is_passable_feet(block: BwBlock) -> bool {
+    if block.is_air() {
+        return true;
+    }
+    if let BwBlock::Map(id) = block {
+        return Block::from_state_id(BlockStateId::new_or_air(id))
+            .name
+            .contains("carpet");
+    }
+    false
+}
+
+/// Solid floor, passable feet (air or carpet), air at head.
 #[must_use]
 pub fn is_safe_standing(arena: &Arena, x: i32, y: i32, z: i32) -> bool {
-    arena.solid((x, y - 1, z)) && !arena.solid((x, y, z)) && !arena.solid((x, y + 1, z))
+    arena.solid((x, y - 1, z))
+        && is_passable_feet(arena.get((x, y, z)))
+        && !arena.solid((x, y + 1, z))
 }
 
 /// Exact `map.toml` pad. Match start and respawn use this, not a nearby search.
@@ -845,6 +861,30 @@ mod tests {
             chunk.get_block_state(&Vector3::new(8, 64, 8)),
             Block::AIR.default_state.id
         );
+    }
+
+    #[test]
+    fn spawn_pad_keeps_carpet_171() {
+        let mut map = MapConfig::builtin();
+        map.red.spawn = crate::map::Vec3::new(0.5, 66.0, 67.5);
+        let carpet = BwBlock::Map(
+            Block::from_name("red_carpet")
+                .expect("red_carpet")
+                .default_state
+                .id
+                .as_u16(),
+        );
+        let mut blocks = FxHashMap::default();
+        blocks.insert((0, 65, 67), BwBlock::Wool(crate::team::TeamColor::Red));
+        blocks.insert((0, 66, 67), carpet);
+        let mut arena = Arena::new(blocks, 40);
+        ensure_spawn_footing(&mut arena, &map);
+        assert_eq!(
+            arena.get((0, 66, 67)),
+            carpet,
+            "exact spawn must not carve 1.8 carpet into air"
+        );
+        assert!(is_safe_standing(&arena, 0, 66, 67));
     }
 
     #[test]

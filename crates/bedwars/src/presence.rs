@@ -28,22 +28,47 @@ pub struct BotPresence {
 }
 
 pub fn spawn_bots(world: &Arc<World>, m: &BwMatch, presence: &mut BotPresence) {
+    // A second `/bw start` (or a start after `/bw map`) used to keep leftover PLAYER
+    // puppets. `World::add_entity_silent` then dropped the new spawn as a duplicate UUID
+    // while `spawn_entity` still returned true, so the tab list filled and the models did not.
+    despawn_bots(world, presence);
     for bot in m.players.iter().filter(|p| p.bot) {
         announce_tab(world, bot);
         let pos = Vector3::new(bot.x, bot.y, bot.z);
-        let entity = Entity::from_uuid(bot.id.0, world.clone(), pos, &EntityType::PLAYER);
-        entity.set_custom_name(
-            TextComponent::text(bot.name.clone()).color_named(bot.team.chat_color()),
-        );
-        entity.set_custom_name_visible(true);
-        lock_puppet(&entity);
-        let living = LivingEntity::new(entity);
-        let id = living.entity.entity_id;
-        let base: Arc<dyn EntityBase> = Arc::new(living);
-        if world.spawn_entity(base) {
+        if let Some(id) = spawn_one(world, bot, pos) {
             presence.entities.insert(bot.id.0, id);
         }
     }
+}
+
+fn spawn_one(world: &Arc<World>, bot: &Combatant, pos: Vector3<f64>) -> Option<i32> {
+    if let Some(old) = world.get_entity_by_uuid(bot.id.0) {
+        old.get_entity().remove();
+    }
+    let living = puppet(world, bot, pos);
+    let id = living.entity.entity_id;
+    let base: Arc<dyn EntityBase> = Arc::new(living);
+    let _ = world.spawn_entity(base);
+    if world.get_entity_by_id(id).is_some() {
+        return Some(id);
+    }
+    if let Some(old) = world.get_entity_by_uuid(bot.id.0) {
+        old.get_entity().remove();
+    }
+    let living = puppet(world, bot, pos);
+    let id = living.entity.entity_id;
+    let base: Arc<dyn EntityBase> = Arc::new(living);
+    let _ = world.spawn_entity(base);
+    world.get_entity_by_id(id).map(|_| id)
+}
+
+fn puppet(world: &Arc<World>, bot: &Combatant, pos: Vector3<f64>) -> LivingEntity {
+    let entity = Entity::from_uuid(bot.id.0, world.clone(), pos, &EntityType::PLAYER);
+    entity
+        .set_custom_name(TextComponent::text(bot.name.clone()).color_named(bot.team.chat_color()));
+    entity.set_custom_name_visible(true);
+    lock_puppet(&entity);
+    LivingEntity::new(entity)
 }
 
 pub fn sync_bots(world: &World, m: &BwMatch, presence: &mut BotPresence) {
@@ -82,8 +107,13 @@ fn lock_puppet(entity: &Entity) {
 }
 
 pub fn despawn_bots(world: &World, presence: &mut BotPresence) {
-    let ids: Vec<i32> = presence.entities.values().copied().collect();
-    let uuids: Vec<Uuid> = presence.entities.keys().copied().collect();
+    let mut ids: Vec<i32> = presence.entities.values().copied().collect();
+    let mut uuids: Vec<Uuid> = presence.entities.keys().copied().collect();
+    collect_orphan_player_puppets(world, &mut ids, &mut uuids);
+    ids.sort_unstable();
+    ids.dedup();
+    uuids.sort_unstable();
+    uuids.dedup();
     if !ids.is_empty() {
         world.broadcast_packet_all(&CRemoveEntities::new(
             &ids.iter().map(|&id| VarInt(id)).collect::<Vec<_>>(),
@@ -94,10 +124,36 @@ pub fn despawn_bots(world: &World, presence: &mut BotPresence) {
             }
         }
     }
+    for uuid in &uuids {
+        if let Some(entity) = world.get_entity_by_uuid(*uuid) {
+            entity.get_entity().remove();
+        }
+    }
     if !uuids.is_empty() {
         world.broadcast_packet_all(&CRemovePlayerInfo::new(&uuids));
     }
     presence.entities.clear();
+}
+
+/// PLAYER living entities that are not a connected Java client. Leftover match puppets.
+fn collect_orphan_player_puppets(world: &World, ids: &mut Vec<i32>, uuids: &mut Vec<Uuid>) {
+    let humans: Vec<Uuid> = world
+        .players
+        .load()
+        .iter()
+        .map(|p| p.gameprofile.id)
+        .collect();
+    for entity in world.entities.load().iter() {
+        let base = entity.get_entity();
+        if base.entity_type != &EntityType::PLAYER {
+            continue;
+        }
+        if humans.contains(&base.entity_uuid) {
+            continue;
+        }
+        ids.push(base.entity_id);
+        uuids.push(base.entity_uuid);
+    }
 }
 
 fn announce_tab(world: &World, bot: &Combatant) {

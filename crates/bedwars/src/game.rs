@@ -106,6 +106,11 @@ impl BwMatch {
         self.players.push(player);
     }
 
+    /// Drop leftover match puppets so `/bw start` always fills a fresh 15-bot roster.
+    pub fn clear_bots(&mut self) {
+        self.players.retain(|p| !p.bot);
+    }
+
     pub fn fill_bots(&mut self) {
         match self.config.bot_fill {
             BotFillMode::Off => return,
@@ -164,6 +169,8 @@ impl BwMatch {
         if self.phase != MatchPhase::Waiting {
             return;
         }
+        self.clear_bots();
+        self.seed = self.seed.wrapping_add(1);
         crate::live_world::ensure_spawn_footing(&mut self.arena, &self.map);
         self.fill_bots();
         for p in &mut self.players {
@@ -1149,6 +1156,45 @@ mod tests {
         let human = m.players.iter().find(|p| !p.bot).unwrap();
         assert_eq!(human.team, TeamColor::Red);
         assert_ne!(human.y, 0.0);
+    }
+
+    #[test]
+    fn start_after_stop_replaces_leftover_bots_with_fresh_uuids() {
+        let (map, arena) = builtin_map("restart");
+        let mut cfg = BedwarsConfig::default();
+        cfg.bot_fill = BotFillMode::Fill;
+        let mut m = BwMatch::new(map, arena, cfg);
+        m.add_player(Combatant::new(
+            "BedwarsSmoke".to_string(),
+            TeamColor::Red,
+            false,
+            BotRole::Bridger,
+            BotDifficulty::Normal,
+            (0.0, 0.0, 0.0),
+        ));
+        m.start();
+        let first: Vec<_> = m.players.iter().filter(|p| p.bot).map(|p| p.id).collect();
+        assert_eq!(first.len(), 15);
+        m.stop();
+        m.reset_arena();
+        assert_eq!(m.phase, MatchPhase::Waiting);
+        m.start();
+        let second: Vec<_> = m.players.iter().filter(|p| p.bot).map(|p| p.id).collect();
+        assert_eq!(second.len(), 15);
+        assert_eq!(m.players.iter().filter(|p| !p.bot).count(), 1);
+        assert!(
+            first.iter().all(|id| !second.contains(id)),
+            "bot UUIDs must be unique each /bw start so live PLAYER puppets can spawn"
+        );
+        for p in m
+            .players
+            .iter()
+            .filter(|p| p.bot && p.team == TeamColor::Red)
+        {
+            let spawn = m.map.team(TeamColor::Red).spawn;
+            assert_eq!((p.x, p.y, p.z), (spawn.x, spawn.y, spawn.z));
+            assert!(p.is_alive());
+        }
     }
 
     #[test]
