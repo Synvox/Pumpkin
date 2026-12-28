@@ -51,6 +51,8 @@ pub struct Runtime {
     pub npc_anchors: Vec<NpcAnchor>,
     pub holograms: Vec<i32>,
     pub edit: Option<EditSession>,
+    /// Bumped when a `/bw` command finishes so tests can wait for the spawn-task.
+    pub command_seq: u64,
     applied: FxHashMap<BlockPos3, BwBlock>,
 }
 
@@ -66,6 +68,7 @@ impl Runtime {
             npc_anchors: Vec::new(),
             holograms: Vec::new(),
             edit: None,
+            command_seq: 0,
             applied: FxHashMap::default(),
         }
     }
@@ -117,7 +120,7 @@ impl Runtime {
             self.clear_live_entities(world);
         }
         let Some(m) = self.r#match.as_mut() else {
-            return "No match".to_string();
+            return self.finish_cmd("No match".to_string());
         };
         m.start();
         if let Some(world) = &world {
@@ -150,19 +153,25 @@ impl Runtime {
             live_world::spawn_generator_drops(world, &m.map);
             live_world::reveal_entities_to_players(world);
         }
+        self.command_seq = self.command_seq.wrapping_add(1);
         format!("Started {} ({} players)", m.map.name, m.players.len())
+    }
+
+    fn finish_cmd(&mut self, msg: String) -> String {
+        self.command_seq = self.command_seq.wrapping_add(1);
+        msg
     }
 
     pub fn stop(&mut self) -> String {
         if self.r#match.is_none() {
-            return "No match".to_string();
+            return self.finish_cmd("No match".to_string());
         }
         let world = self.world.clone();
         if let Some(world) = &world {
             self.clear_live_entities(world);
         }
         let Some(m) = self.r#match.as_mut() else {
-            return "No match".to_string();
+            return self.finish_cmd("No match".to_string());
         };
         m.stop();
         m.clear_bots();
@@ -188,6 +197,7 @@ impl Runtime {
                 }
             }
         }
+        self.command_seq = self.command_seq.wrapping_add(1);
         "Stopped".to_string()
     }
 
@@ -360,7 +370,7 @@ impl Runtime {
             }
         }
         self.r#match = Some(next);
-        format!("Map set to {map_name}")
+        self.finish_cmd(format!("Map set to {map_name}"))
     }
 
     fn clear_live_entities(&mut self, world: &World) {

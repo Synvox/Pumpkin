@@ -425,12 +425,24 @@ impl LiveClient {
     {
         let start = Instant::now();
         while start.elapsed() < deadline {
+            if ready(self) {
+                return Ok(());
+            }
+            // Drain a large snapshot, then tick. Eastwood floods chunks, so a
+            // 48-packet cap can miss the island respawn; an uncapped drain never
+            // returns while the live server keeps enqueueing.
             let mut drained = 0;
-            while drained < 48 {
+            while drained < 512 && start.elapsed() < deadline {
                 match self.rx.try_recv() {
                     Ok(Ok(pkt)) => {
                         self.handle_play(pkt).await?;
                         drained += 1;
+                        // Void death queues an island respawn on the same tick.
+                        // Check after every packet so the low-y teleport is not
+                        // overwritten before `ready` runs.
+                        if ready(self) {
+                            return Ok(());
+                        }
                     }
                     Ok(Err(err)) => return Err(err),
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
@@ -439,14 +451,16 @@ impl LiveClient {
                     }
                 }
             }
-            if ready(self) {
-                return Ok(());
-            }
             self.send_packet(&SClientTickEnd).await?;
             live_tick(server);
             if drained == 0 {
                 match timeout(Duration::from_millis(20), self.rx.recv()).await {
-                    Ok(Some(Ok(pkt))) => self.handle_play(pkt).await?,
+                    Ok(Some(Ok(pkt))) => {
+                        self.handle_play(pkt).await?;
+                        if ready(self) {
+                            return Ok(());
+                        }
+                    }
                     Ok(Some(Err(err))) => return Err(err),
                     Ok(None) => return Err("live client reader closed".to_string()),
                     Err(_) => {}
@@ -548,6 +562,7 @@ async fn boot_server() -> Result<(Arc<Server>, SocketAddr, tempfile::TempDir, Ve
     advanced_config.networking.java.encryption = false;
     advanced_config.networking.java.compression.enabled = false;
     advanced_config.networking.java.keep_alive_time = 600;
+    advanced_config.chat.anti_spam.enabled = false;
     advanced_config.networking.bedrock.enabled = false;
     advanced_config.networking.bedrock.online_mode = false;
     advanced_config.networking.bedrock.authentication.enabled = false;
@@ -1032,24 +1047,16 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         assert_eq!(player.gamemode.load(), GameMode::Survival);
     }
 
-    client
-        .send_packet(&SChatCommand {
-            command: "bw start",
-        })
+    bw_command(&mut client, &server, "bw start")
         .await
-        .expect("send /bw start");
-    client
-        .pump_while(&server, Duration::from_secs(15), |_| {
-            match_phase() == Some(MatchPhase::Playing) && match_has_human()
-        })
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "/bw start command: {err} phase={:?} human={}",
-                match_phase(),
-                match_has_human()
-            )
-        });
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        match_phase(),
+        Some(MatchPhase::Playing),
+        "/bw start left phase={:?} human={}",
+        match_phase(),
+        match_has_human()
+    );
 
     let island = human_island().expect("human combatant after /bw start");
     {
@@ -1395,8 +1402,12 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         );
     }
     client
-        .pump_while(&server, Duration::from_secs(8), |c| {
+        .pump_while(&server, Duration::from_secs(20), |c| {
             c.position.y < island.y - 8.0
+                || c.stats
+                    .teleports
+                    .iter()
+                    .any(|(_, pos)| pos.y < island.y - 8.0)
         })
         .await
         .expect("fall below void_y");
@@ -1432,19 +1443,15 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         );
     }
 
-    client
-        .send_packet(&SChatCommand { command: "bw stop" })
-        .await
-        .expect("send /bw stop");
-    client
-        .pump_while(&server, Duration::from_secs(10), |_| {
-            runtime::lock()
-                .r#match
-                .as_ref()
-                .is_some_and(|m| m.phase != MatchPhase::Playing)
-        })
+    bw_command(&mut client, &server, "bw stop")
         .await
         .expect("/bw stop");
+    assert_ne!(
+        match_phase(),
+        Some(MatchPhase::Playing),
+        "/bw stop left phase={:?}",
+        match_phase()
+    );
     client
         .pump_while(&server, Duration::from_secs(12), |c| {
             near(c.position, lobby, 3.0)
@@ -1463,10 +1470,7 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         client.position
     );
 
-    client
-        .send_packet(&SChatCommand {
-            command: "bw start",
-        })
+    bw_command(&mut client, &server, "bw start")
         .await
         .expect("second /bw start");
     client
@@ -1553,18 +1557,63 @@ async fn wait_player_count(server: &Arc<Server>, n: usize) {
     }
 }
 
+/// Chat commands run on a Tokio spawn-task. Wait until THIS command finishes
+/// before sending the next, or `/bw map eastwood` (already the default map)
+/// returns immediately while Anvil reload still races `/bw start`.
+async fn bw_command(
+    client: &mut LiveClient,
+    server: &Arc<Server>,
+    cmd: &str,
+) -> Result<(), String> {
+    let seq = runtime::lock().command_seq;
+    client.send_packet(&SChatCommand { command: cmd }).await?;
+    client
+        .pump_while(server, Duration::from_secs(60), |_| {
+            runtime::lock().command_seq != seq
+        })
+        .await
+        .map_err(|err| {
+            format!(
+                "/{cmd}: {err} phase={:?} bots={} seq={}->{}",
+                match_phase(),
+                runtime::lock()
+                    .r#match
+                    .as_ref()
+                    .map(|m| m.players.iter().filter(|p| p.bot).count())
+                    .unwrap_or(0),
+                seq,
+                runtime::lock().command_seq
+            )
+        })
+}
+
 /// Studio: client 1 start/stop/map/start/stop/leave, then Synvox `/bw start` still sees 15 bots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
     let _guard = E2E_LOCK.lock().await;
     let (server, addr, _temp, lobby) = boot_server().await.expect("boot Bedwars server");
 
+    let maps = maps_dir();
+    assert!(
+        maps.join("eastwood/region").is_dir(),
+        "Studio sequence needs the fetched Eastwood Anvil world at {}/eastwood/region",
+        maps.display()
+    );
+    {
+        let rt = runtime::lock();
+        let n = rt.r#match.as_ref().map(|m| m.arena.live.len()).unwrap_or(0);
+        assert!(
+            n > 1_000,
+            "boot must load the real Eastwood Anvil stamp, arena cells={n}"
+        );
+    }
+
     let mut smoke = connect_play_as(addr, "BedwarsSmoke")
         .await
         .expect("BedwarsSmoke join");
     smoke
         .pump_while(&server, Duration::from_secs(20), |c| {
-            near(c.position, lobby, 2.5) && match_has_human()
+            near(c.position, lobby, 2.5) && match_has_human() && !c.stats.chunks.is_empty()
         })
         .await
         .expect("BedwarsSmoke lobby");
@@ -1576,36 +1625,45 @@ async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
         "bw start",
         "bw stop",
     ] {
-        smoke
-            .send_packet(&SChatCommand { command: cmd })
+        bw_command(&mut smoke, &server, cmd)
             .await
-            .unwrap_or_else(|err| panic!("send /{cmd}: {err}"));
-        let playing = cmd.contains("start");
-        let mapping = cmd.contains("map");
-        smoke
-            .pump_while(&server, Duration::from_secs(20), |_| {
-                let rt = runtime::lock();
-                let Some(m) = rt.r#match.as_ref() else {
-                    return false;
-                };
-                if mapping {
-                    return m.map.name.eq_ignore_ascii_case("eastwood")
-                        && m.phase != MatchPhase::Playing;
-                }
-                (m.phase == MatchPhase::Playing) == playing
-            })
-            .await
-            .unwrap_or_else(|err| {
-                panic!(
-                    "/{cmd}: {err} phase={:?} bots={}",
-                    match_phase(),
-                    runtime::lock()
-                        .r#match
-                        .as_ref()
-                        .map(|m| m.players.iter().filter(|p| p.bot).count())
-                        .unwrap_or(0)
-                )
-            });
+            .unwrap_or_else(|err| panic!("{err}"));
+        let rt = runtime::lock();
+        let m = rt.r#match.as_ref().expect("match after /{cmd}");
+        if cmd.contains("start") {
+            assert_eq!(
+                m.phase,
+                MatchPhase::Playing,
+                "/{cmd} left phase={:?} bots={}",
+                m.phase,
+                m.players.iter().filter(|p| p.bot).count()
+            );
+            assert_eq!(
+                m.players.iter().filter(|p| p.bot).count(),
+                15,
+                "/{cmd} should fill 15 bots"
+            );
+        } else {
+            assert_ne!(
+                m.phase,
+                MatchPhase::Playing,
+                "/{cmd} should leave the match idle, phase={:?}",
+                m.phase
+            );
+        }
+        if cmd.contains("map") {
+            assert!(
+                m.map.name.eq_ignore_ascii_case("eastwood"),
+                "map name {}",
+                m.map.name
+            );
+            assert!(
+                m.arena.live.len() > 1_000,
+                "/bw map eastwood must keep the Anvil stamp, cells={}",
+                m.arena.live.len()
+            );
+        }
+        drop(rt);
     }
     drop(smoke);
     wait_player_count(&server, 0).await;
@@ -1622,10 +1680,7 @@ async fn java_26_3_bots_survive_stop_map_and_fresh_session() {
         .await
         .expect("Synvox lobby");
 
-    synvox
-        .send_packet(&SChatCommand {
-            command: "bw start",
-        })
+    bw_command(&mut synvox, &server, "bw start")
         .await
         .expect("Synvox /bw start");
     synvox
