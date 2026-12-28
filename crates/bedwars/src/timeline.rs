@@ -26,6 +26,15 @@ impl GameEvent {
         }
     }
 
+    /// Sidebar label (Hypixel uses "Bed Gone" instead of "Bed Destruction").
+    #[must_use]
+    pub const fn sidebar_name(self) -> &'static str {
+        match self {
+            Self::BedDestruction => "Bed Gone",
+            other => other.name(),
+        }
+    }
+
     /// Tick at which the event fires (20 TPS).
     #[must_use]
     pub const fn tick(self) -> u64 {

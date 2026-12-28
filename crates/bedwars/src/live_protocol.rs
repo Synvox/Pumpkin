@@ -2,6 +2,7 @@
 //!
 //! Confirms every `SynchronizePlayerPosition` in order, the way vanilla 26.3 does.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -84,6 +85,7 @@ struct WireStats {
     wooden_sword: bool,
     leather_armor: u32,
     scoreboard: bool,
+    score_names: HashSet<String>,
     min_health: f32,
     min_food: i32,
     last_food: i32,
@@ -116,6 +118,7 @@ impl WireStats {
             wooden_sword: false,
             leather_armor: 0,
             scoreboard: false,
+            score_names: HashSet::new(),
             min_health: 20.0,
             min_food: 20,
             last_food: 20,
@@ -336,7 +339,15 @@ impl LiveClient {
             self.stats.swings += 1;
             return Ok(());
         }
-        if pkt.id == score_id || pkt.id == display_id {
+        if pkt.id == score_id {
+            self.stats.scoreboard = true;
+            let mut slice = &pkt.payload[..];
+            if let Ok(name) = slice.get_str() {
+                self.stats.score_names.insert(name.to_string());
+            }
+            return Ok(());
+        }
+        if pkt.id == display_id {
             self.stats.scoreboard = true;
             return Ok(());
         }
@@ -455,7 +466,7 @@ fn maps_dir() -> PathBuf {
         PathBuf::from("bedwars-maps"),
         PathBuf::from("crates/bedwars/bedwars-maps"),
     ] {
-        if candidate.join("dreamgrove").is_dir() {
+        if candidate.join("dreamgrove").is_dir() || candidate.join("eastwood").is_dir() {
             return candidate;
         }
     }
@@ -469,7 +480,7 @@ async fn boot_server() -> Result<(Arc<Server>, SocketAddr, tempfile::TempDir, Ve
     let cfg = BedwarsConfig {
         enabled: true,
         port: 0,
-        map: "dreamgrove".to_string(),
+        map: crate::DEFAULT_MAP.to_string(),
         maps_dir: maps.to_string_lossy().into_owned(),
         auto_fill_bots: true,
         bot_count: 16,
@@ -834,6 +845,39 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
     );
     assert_hunger_full(&server, &client, "waiting lobby");
 
+    let wall = BlockPos(Vector3::new(
+        feet.0.x + live_world::LOBBY_PAD_RADIUS,
+        feet.0.y,
+        feet.0.z,
+    ));
+    let ceiling = BlockPos(Vector3::new(
+        feet.0.x,
+        feet.0.y + live_world::LOBBY_WALL_HEIGHT,
+        feet.0.z,
+    ));
+    assert_eq!(
+        world.get_block_state(&wall).id,
+        Block::BARRIER.default_state.id,
+        "waiting lobby must be enclosed in barrier walls"
+    );
+    assert_eq!(
+        world.get_block_state(&ceiling).id,
+        Block::BARRIER.default_state.id,
+        "waiting lobby must have a barrier ceiling"
+    );
+    for dy in 0..live_world::LOBBY_WALL_HEIGHT {
+        let col = world.get_block_state(&BlockPos(Vector3::new(
+            feet.0.x + live_world::LOBBY_PAD_RADIUS,
+            feet.0.y + dy,
+            feet.0.z,
+        )));
+        assert_eq!(
+            col.id,
+            Block::BARRIER.default_state.id,
+            "barrier wall height {dy}"
+        );
+    }
+
     client
         .send_packet(&SChatCommand {
             command: "bw start",
@@ -951,17 +995,56 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
     );
     assert_hunger_full(&server, &client, "active match");
     assert!(
+        client.stats.score_names.contains("bw00"),
+        "sidebar dummy ids, got {:?}",
+        client.stats.score_names
+    );
+    assert!(
+        client.stats.score_names.contains("bw13"),
+        "footer dummy id missing: {:?}",
+        client.stats.score_names
+    );
+    assert!(
+        !client
+            .stats
+            .score_names
+            .iter()
+            .any(|n| n.contains(" in ") || n.contains("Diamond II")),
+        "countdown text must not be a score entity name: {:?}",
+        client.stats.score_names
+    );
+    let lobby_in_play = runtime::lock()
+        .r#match
+        .as_ref()
+        .is_some_and(|m| m.map.lobby.y <= m.map.build_max.y + 0.5);
+    if lobby_in_play {
+        assert!(
+            world.get_block_state(&wall).is_air(),
+            "lobby cage in the play volume must clear on /bw start"
+        );
+        assert!(
+            world.get_block_state(&ceiling).is_air(),
+            "lobby cage ceiling must clear on /bw start"
+        );
+    }
+    assert!(
         client.stats.max_villager_drift < 0.01,
         "shopkeepers drifted {:.4} blocks",
         client.stats.max_villager_drift
     );
 
     let screens_before_shop = client.stats.open_screens;
-    if let Some(player) = server.get_player_by_name(NAME) {
+    let shop_team = runtime::lock()
+        .r#match
+        .as_ref()
+        .and_then(|m| m.players.iter().find(|p| !p.bot).map(|p| p.team))
+        .unwrap_or(crate::team::TeamColor::Red);
+    let iron_after_insert = server.get_player_by_name(NAME).map_or(4, |player| {
         let mut iron = ItemStack::new(4, &Item::IRON_INGOT);
         player.inventory.insert_stack_anywhere(&mut iron);
         runtime::lock().open_item_shop(&player);
-    }
+        player.inventory.count_item(&Item::IRON_INGOT)
+    });
     client
         .pump_while(&server, Duration::from_secs(5), |c| {
             c.stats.open_screens > screens_before_shop
@@ -983,23 +1066,33 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         .await
         .expect("click wool");
     client
-        .pump_while(&server, Duration::from_secs(4), |c| {
+        .pump_while(&server, Duration::from_secs(2), |_| {
+            server
+                .get_player_by_name(NAME)
+                .is_some_and(|player| player.inventory.count_item(shop_team.wool_item()) >= 16)
+        })
+        .await
+        .expect("wool grant after shop click");
+    if let Some(player) = server.get_player_by_name(NAME) {
+        let iron = player.inventory.count_item(&Item::IRON_INGOT);
+        let wool = player.inventory.count_item(shop_team.wool_item());
+        assert_eq!(wool, 16, "wool grant is 16 team wool");
+        assert!(
+            iron < iron_after_insert,
+            "wool costs 4 iron (had {iron_after_insert}, now {iron})"
+        );
+    }
+    let screens_after_click = client.stats.open_screens;
+    client
+        .pump_while(&server, Duration::from_secs(2), |c| {
             c.stats.open_screens > screens_after_open
         })
         .await
         .ok();
     assert_eq!(
-        client.stats.open_screens, screens_after_open,
+        client.stats.open_screens, screens_after_click,
         "shop click must not send another OpenScreen (cursor reset)"
     );
-    if let Some(player) = server.get_player_by_name(NAME) {
-        let iron = player.inventory.count_item(&Item::IRON_INGOT);
-        let wool = player
-            .inventory
-            .count_item(crate::team::TeamColor::Red.wool_item());
-        assert_eq!(iron, 0, "wool costs 4 iron");
-        assert_eq!(wool, 16, "wool grant is 16 team wool");
-    }
     assert!(
         near(client.position, island, 3.0),
         "after /bw start at {:?} not island {:?}",
@@ -1062,6 +1155,55 @@ async fn java_26_3_protocol_777_join_start_stop_rejoin() {
         assert_eq!(
             player.inventory.held_item().item.registry_key,
             "wooden_sword"
+        );
+    }
+
+    let void_y = runtime::lock()
+        .r#match
+        .as_ref()
+        .map(|m| m.arena.void_y)
+        .unwrap_or(0);
+    if let Some(player) = server.get_player_by_name(NAME) {
+        live_world::teleport_player(
+            &player,
+            Vector3::new(island.x, f64::from(void_y) - 4.0, island.z),
+        );
+    }
+    client
+        .pump_while(&server, Duration::from_secs(8), |c| {
+            c.position.y < island.y - 8.0
+        })
+        .await
+        .expect("fall below void_y");
+    client
+        .pump_while(&server, Duration::from_secs(20), |c| {
+            near(c.position, island, 3.5) && c.position.y > island.y - 2.0
+        })
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "void respawn: {err} pos={:?} island={:?} lobby={lobby:?}",
+                client.position, island
+            )
+        });
+    assert!(
+        near(client.position, island, 3.5),
+        "void death must respawn on the team island {:?}, not lobby {:?}; got {:?}",
+        island,
+        lobby,
+        client.position
+    );
+    assert!(
+        !near(client.position, lobby, 4.0) || near(island, lobby, 4.0),
+        "void respawn landed in the lobby {:?}",
+        client.position
+    );
+    assert_hunger_full(&server, &client, "after void respawn");
+    if let Some(player) = server.get_player_by_name(NAME) {
+        assert!(
+            (player.living_entity.health.load() - 20.0).abs() < 0.1,
+            "void respawn health {}",
+            player.living_entity.health.load()
         );
     }
 

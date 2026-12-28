@@ -29,6 +29,16 @@ impl TeamColor {
     }
 
     #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            Self::Red => 'R',
+            Self::Blue => 'B',
+            Self::Green => 'G',
+            Self::Yellow => 'Y',
+        }
+    }
+
+    #[must_use]
     pub const fn id(self) -> u8 {
         match self {
             Self::Red => 0,

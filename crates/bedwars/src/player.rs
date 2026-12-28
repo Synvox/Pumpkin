@@ -113,6 +113,8 @@ pub struct Combatant {
     pub mining: Option<((i32, i32, i32), u32)>,
     /// Entity id on the live server, if spawned.
     pub entity_id: Option<i32>,
+    /// Set when the combatant snaps to island spawn so the live client is teleported once.
+    pub pending_live_spawn: bool,
 }
 
 impl Combatant {
@@ -169,6 +171,7 @@ impl Combatant {
             on_ground: true,
             mining: None,
             entity_id: None,
+            pending_live_spawn: false,
         }
     }
 
@@ -203,6 +206,7 @@ impl Combatant {
                 self.vz = 0.0;
                 self.on_ground = true;
                 self.mining = None;
+                self.pending_live_spawn = true;
             } else {
                 self.life = LifeState::Respawning { ticks: ticks - 1 };
             }
@@ -271,13 +275,47 @@ impl Combatant {
         self.z = z;
     }
 
+    /// Minecraft body/head yaw: 0 looks +Z, -90 looks +X.
+    #[must_use]
+    pub fn minecraft_yaw(dx: f64, dz: f64) -> f32 {
+        (-dx).atan2(dz).to_degrees() as f32
+    }
+
     pub fn look_at(&mut self, x: f64, y: f64, z: f64) {
         let dx = x - self.x;
         let dy = y - (self.y + 1.62);
         let dz = z - self.z;
-        self.yaw = dx.atan2(dz).to_degrees() as f32;
+        self.yaw = Self::minecraft_yaw(dx, dz);
         let dist = dx.hypot(dz).max(0.001);
         self.pitch = ((-dy).atan2(dist).to_degrees() as f32).clamp(-90.0, 90.0);
+    }
+
+    /// Face a horizontal direction at natural eye level (never straight up/down).
+    pub fn face_walk(&mut self, dx: f64, dz: f64) {
+        if dx.hypot(dz) < 0.01 {
+            self.pitch = self.pitch.clamp(-20.0, 20.0);
+            return;
+        }
+        self.yaw = Self::minecraft_yaw(dx, dz);
+        self.pitch = self.pitch.clamp(-20.0, 20.0);
+    }
+
+    /// Hypixel shift-bridge: look back at the block just placed, pitch ~75° down.
+    pub fn face_bridge_back(&mut self, travel_dx: f64, travel_dz: f64) {
+        if travel_dx.hypot(travel_dz) < 0.01 {
+            self.pitch = 75.0;
+            return;
+        }
+        let walk = Self::minecraft_yaw(travel_dx, travel_dz);
+        self.yaw = (walk + 180.0).rem_euclid(360.0);
+        if self.yaw > 180.0 {
+            self.yaw -= 360.0;
+        }
+        self.pitch = 75.0;
+    }
+
+    pub fn clamp_idle_pitch(&mut self) {
+        self.pitch = self.pitch.clamp(-20.0, 20.0);
     }
 
     #[must_use]
@@ -323,6 +361,35 @@ mod tests {
         assert_eq!(p.health, MAX_HEALTH);
         assert!(p.die(false));
         assert!(p.is_eliminated());
+    }
+
+    #[test]
+    fn look_at_uses_minecraft_yaw() {
+        let mut p = Combatant::new(
+            "Bot",
+            TeamColor::Red,
+            true,
+            BotRole::Rusher,
+            BotDifficulty::Normal,
+            (0.0, 70.0, 0.0),
+        );
+        p.look_at(0.0, 70.0, 4.0);
+        assert!(
+            p.yaw.abs() < 2.0,
+            "looking +Z should be yaw 0, got {}",
+            p.yaw
+        );
+        p.look_at(4.0, 70.0, 0.0);
+        assert!(
+            (p.yaw + 90.0).abs() < 2.0,
+            "looking +X should be yaw -90, got {}",
+            p.yaw
+        );
+        assert!(
+            p.pitch.abs() < 25.0,
+            "same-height look should be eye-level, pitch {}",
+            p.pitch
+        );
     }
 
     #[test]

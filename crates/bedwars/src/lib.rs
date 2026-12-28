@@ -89,6 +89,9 @@ pub use team::TeamColor;
 /// Default Java port when Bedwars mode is enabled and the config still uses 25565.
 pub const DEFAULT_PORT: u16 = 25566;
 
+/// Default 4v4v4v4 map (Eastwood: open forge pits and clear shop flanks).
+pub const DEFAULT_MAP: &str = "eastwood";
+
 /// GitHub archive used by `bedwars-fetch-maps`.
 pub const MAPS_ARCHIVE_URL: &str =
     "https://github.com/Odsodium/Hypixel-Bedwars-Maps/archive/refs/heads/main.zip";

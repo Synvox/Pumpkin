@@ -106,9 +106,7 @@ pub fn tick_lock(world: &World, anchors: &[NpcAnchor]) {
 
 #[must_use]
 pub fn yaw_towards(from_x: f64, from_z: f64, to_x: f64, to_z: f64) -> f32 {
-    let dx = to_x - from_x;
-    let dz = to_z - from_z;
-    dx.atan2(dz).to_degrees() as f32
+    crate::player::Combatant::minecraft_yaw(to_x - from_x, to_z - from_z)
 }
 
 pub fn is_shop(entity: &pumpkin_core::entity::Entity) -> bool {
@@ -135,5 +133,10 @@ mod tests {
     fn yaw_faces_the_target() {
         let yaw = yaw_towards(0.0, 0.0, 0.0, 1.0);
         assert!(yaw.abs() < 1.0, "looking +Z, got {yaw}");
+        let yaw = yaw_towards(0.0, 0.0, 1.0, 0.0);
+        assert!(
+            (yaw + 90.0).abs() < 1.0,
+            "looking +X should be -90, got {yaw}"
+        );
     }
 }

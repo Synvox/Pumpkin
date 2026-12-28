@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use pumpkin_core::entity::player::Player;
+use pumpkin_core::entity::player::{Player, TitleMode};
 use pumpkin_core::plugin::gui::PluginInventory;
 use pumpkin_core::world::World;
 use pumpkin_data::attributes::Attributes;
+use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::NamedColor;
 use rustc_hash::FxHashMap;
@@ -23,7 +25,7 @@ use crate::gui::{self, OpenGui};
 use crate::live_world;
 use crate::map::{self, MapConfig};
 use crate::npc::{self, NpcAnchor};
-use crate::player::{BotRole, Combatant, PlayerId};
+use crate::player::{BotRole, Combatant, LifeState, MAX_HEALTH, PlayerId};
 use crate::presence::{self, BotPresence};
 use crate::shop::BuyResult;
 use crate::team::TeamColor;
@@ -114,6 +116,8 @@ impl Runtime {
         };
         m.start();
         if let Some(world) = &world {
+            live_world::clear_lobby_cage(&mut m.arena, &m.map);
+            live_world::unstamp_lobby_cage(world, &m.map);
             live_world::stamp_into_world(
                 world,
                 &m.arena
@@ -132,6 +136,7 @@ impl Runtime {
                 let pos = live_world::safe_spawn(&m.arena, m.map.team(team).spawn);
                 live_world::teleport_player(player, pos);
                 live_world::equip_starter(player, team);
+                set_island_respawn(player, pos);
                 crate::hologram::send_scoreboard(player, m);
             }
             presence::spawn_bots(world, m, &mut self.bots);
@@ -297,6 +302,7 @@ impl Runtime {
             }
         };
         live_world::teleport_player(player, dest);
+        set_island_respawn(player, dest);
         if matches!(m.phase, MatchPhase::Playing | MatchPhase::SuddenDeath) {
             live_world::equip_starter(player, team);
         }
@@ -329,6 +335,9 @@ impl Runtime {
         if let Some(world) = &self.world {
             for p in world.players.load().iter() {
                 if let Some(idx) = m.player_by_id(PlayerId(p.gameprofile.id)) {
+                    if !m.players[idx].is_alive() || m.players[idx].pending_live_spawn {
+                        continue;
+                    }
                     let pos = p.living_entity.entity.pos.load();
                     m.players[idx].x = pos.x;
                     m.players[idx].y = pos.y;
@@ -338,6 +347,7 @@ impl Runtime {
         }
         m.tick_once();
         if let Some(world) = &self.world {
+            apply_human_lives(world, m);
             live_world::sync_live_blocks(world, &m.arena, &mut self.applied);
             presence::sync_bots(world, m, &mut self.bots);
             crate::hologram::sync(world, m);
@@ -434,6 +444,34 @@ impl Runtime {
         {
             m.kill(idx, None, "combat");
         }
+    }
+
+    #[must_use]
+    pub fn cancel_void_damage(&self, entity_id: i32) -> bool {
+        let Some(m) = self.r#match.as_ref() else {
+            return false;
+        };
+        if !matches!(m.phase, MatchPhase::Playing | MatchPhase::SuddenDeath) {
+            return false;
+        }
+        self.team_of_entity(m, entity_id).is_some()
+    }
+
+    pub fn handle_player_death(&mut self, player: &Player) -> bool {
+        let Some(m) = self.r#match.as_mut() else {
+            return false;
+        };
+        if !matches!(m.phase, MatchPhase::Playing | MatchPhase::SuddenDeath) {
+            return false;
+        }
+        let Some(idx) = m.player_by_id(PlayerId(player.gameprofile.id)) else {
+            return false;
+        };
+        if m.players[idx].is_alive() {
+            m.kill(idx, None, "combat");
+        }
+        player.set_health(MAX_HEALTH);
+        true
     }
 
     pub fn set_gui(&mut self, uuid: Uuid, gui: OpenGui) {
@@ -622,6 +660,67 @@ impl Runtime {
             hunger.set_exhaustion(0.0);
             if dirty {
                 player.send_health();
+            }
+        }
+    }
+}
+
+fn set_island_respawn(player: &Player, pos: Vector3<f64>) {
+    let _ = player.set_respawn_point(
+        player.world().dimension.clone(),
+        BlockPos::new(
+            pos.x.floor() as i32,
+            pos.y.floor() as i32,
+            pos.z.floor() as i32,
+        ),
+        0.0,
+        0.0,
+        true,
+    );
+}
+
+fn apply_human_lives(world: &World, m: &mut BwMatch) {
+    let void_y = m.arena.void_y;
+    let overview = Vector3::new(
+        f64::midpoint(m.map.build_min.x, m.map.build_max.x),
+        m.map.build_max.y + 8.0,
+        f64::midpoint(m.map.build_min.z, m.map.build_max.z),
+    );
+    for player in world.players.load().iter() {
+        let Some(idx) = m.player_by_id(PlayerId(player.gameprofile.id)) else {
+            continue;
+        };
+        match m.players[idx].life {
+            LifeState::Respawning { ticks } => {
+                let secs = ticks.div_ceil(20).max(1);
+                player.show_title(
+                    &TextComponent::text(format!("{secs}")).color_named(NamedColor::Red),
+                    &TitleMode::Title,
+                );
+                player.show_title(
+                    &TextComponent::text("RESPAWNING").color_named(NamedColor::Yellow),
+                    &TitleMode::SubTitle,
+                );
+            }
+            LifeState::Alive => {
+                let world_pos = player.living_entity.entity.pos.load();
+                let spawn = live_world::safe_spawn(&m.arena, m.map.team(m.players[idx].team).spawn);
+                if m.players[idx].pending_live_spawn || world_pos.y < f64::from(void_y + 8) {
+                    live_world::teleport_player(player, spawn);
+                    live_world::equip_starter(player, m.players[idx].team);
+                    set_island_respawn(player, spawn);
+                    player.set_health(MAX_HEALTH);
+                    m.players[idx].pending_live_spawn = false;
+                    if player.gamemode.load() != GameMode::Survival {
+                        player.set_gamemode(GameMode::Survival);
+                    }
+                }
+            }
+            LifeState::Eliminated => {
+                if player.gamemode.load() != GameMode::Spectator {
+                    player.set_gamemode(GameMode::Spectator);
+                    live_world::teleport_player(player, overview);
+                }
             }
         }
     }

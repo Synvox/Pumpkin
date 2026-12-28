@@ -47,12 +47,33 @@ impl BotDifficulty {
         }
     }
 
+    /// Ground walk/sprint step per tick (4.3–5.6 blocks/sec).
+    #[must_use]
+    pub const fn walk_speed(self) -> f64 {
+        match self {
+            Self::Easy => 0.215,
+            Self::Normal => 0.25,
+            Self::Hard => 0.28,
+        }
+    }
+
+    /// Shift-bridge step per tick (~1.2 / 1.7 / 2.4 blocks/sec).
     #[must_use]
     pub const fn bridge_speed(self) -> f64 {
         match self {
-            Self::Easy => 0.18,
-            Self::Normal => 0.28,
-            Self::Hard => 0.38,
+            Self::Easy => 0.06,
+            Self::Normal => 0.085,
+            Self::Hard => 0.12,
+        }
+    }
+
+    /// Chance per placed bridge block to un-crouch and slip into the void.
+    #[must_use]
+    pub const fn bridge_slip(self) -> f32 {
+        match self {
+            Self::Easy => 0.015,
+            Self::Normal => 0.01,
+            Self::Hard => 0.004,
         }
     }
 
@@ -115,7 +136,7 @@ impl Default for BedwarsConfig {
         Self {
             enabled: false,
             port: DEFAULT_PORT,
-            map: "dreamgrove".to_string(),
+            map: crate::DEFAULT_MAP.to_string(),
             maps_dir: "bedwars-maps".to_string(),
             auto_fill_bots: true,
             bot_count: 16,

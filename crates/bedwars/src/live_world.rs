@@ -259,9 +259,119 @@ pub fn stamp_safe_pad(arena: &mut Arena, feet: Vec3, radius: i32) {
     }
 }
 
+pub const LOBBY_PAD_RADIUS: i32 = 3;
+pub const LOBBY_WALL_HEIGHT: i32 = 3;
+
+fn barrier_block() -> BwBlock {
+    BwBlock::Map(Block::BARRIER.default_state.id.as_u16())
+}
+
+#[must_use]
+pub fn is_barrier(block: BwBlock) -> bool {
+    block_state_id(block) == Block::BARRIER.default_state.id
+}
+
+/// Glass floor, 3-tall barrier walls, and a barrier ceiling so nobody walks off.
+pub fn stamp_lobby_cage(arena: &mut Arena, map: &MapConfig) {
+    let r = LOBBY_PAD_RADIUS;
+    let h = LOBBY_WALL_HEIGHT;
+    let bx = map.lobby.x.floor() as i32;
+    let by = map.lobby.y.floor() as i32;
+    let bz = map.lobby.z.floor() as i32;
+    let glass = BwBlock::Map(Block::GLASS.default_state.id.as_u16());
+    let barrier = barrier_block();
+    for dx in -r..=r {
+        for dz in -r..=r {
+            arena.insert_original((bx + dx, by - 1, bz + dz), glass);
+            let edge = dx.abs() == r || dz.abs() == r;
+            if edge {
+                for dy in 0..h {
+                    arena.insert_original((bx + dx, by + dy, bz + dz), barrier);
+                }
+            } else {
+                arena.insert_original((bx + dx, by, bz + dz), BwBlock::Air);
+                arena.insert_original((bx + dx, by + 1, bz + dz), BwBlock::Air);
+            }
+            arena.insert_original((bx + dx, by + h, bz + dz), barrier);
+        }
+    }
+}
+
+fn lobby_cage_cells(map: &MapConfig) -> Vec<BlockPos3> {
+    let r = LOBBY_PAD_RADIUS;
+    let h = LOBBY_WALL_HEIGHT;
+    let bx = map.lobby.x.floor() as i32;
+    let by = map.lobby.y.floor() as i32;
+    let bz = map.lobby.z.floor() as i32;
+    let mut cells = Vec::new();
+    for dx in -r..=r {
+        for dz in -r..=r {
+            let edge = dx.abs() == r || dz.abs() == r;
+            if edge {
+                for dy in 0..h {
+                    cells.push((bx + dx, by + dy, bz + dz));
+                }
+            }
+            cells.push((bx + dx, by + h, bz + dz));
+        }
+    }
+    cells
+}
+
+/// Drop walls and ceiling when the lobby sits inside the playable build volume.
+pub fn clear_lobby_cage(arena: &mut Arena, map: &MapConfig) {
+    if map.lobby.y > map.build_max.y + 0.5 {
+        return;
+    }
+    for pos in lobby_cage_cells(map) {
+        arena.insert_original(pos, BwBlock::Air);
+    }
+}
+
+/// Air out a previously stamped lobby cage in the live world.
+pub fn unstamp_lobby_cage(world: &Arc<World>, map: &MapConfig) {
+    if map.lobby.y > map.build_max.y + 0.5 {
+        return;
+    }
+    let air = Block::AIR.default_state.id;
+    for pos in lobby_cage_cells(map) {
+        world.set_block_state(
+            &BlockPos(Vector3::new(pos.0, pos.1, pos.2)),
+            air,
+            stamp_flags(),
+        );
+    }
+}
+
+/// True when every perimeter column is a 3-tall barrier wall plus ceiling.
+#[must_use]
+pub fn lobby_cage_closed(arena: &Arena, map: &MapConfig) -> bool {
+    let r = LOBBY_PAD_RADIUS;
+    let h = LOBBY_WALL_HEIGHT;
+    let bx = map.lobby.x.floor() as i32;
+    let by = map.lobby.y.floor() as i32;
+    let bz = map.lobby.z.floor() as i32;
+    for dx in -r..=r {
+        for dz in -r..=r {
+            let edge = dx.abs() == r || dz.abs() == r;
+            if edge {
+                for dy in 0..h {
+                    if !is_barrier(arena.get((bx + dx, by + dy, bz + dz))) {
+                        return false;
+                    }
+                }
+            }
+            if !is_barrier(arena.get((bx + dx, by + h, bz + dz))) {
+                return false;
+            }
+        }
+    }
+    is_safe_standing(arena, bx, by, bz)
+}
+
 /// Lobby platform plus a pad at every team island spawn.
 pub fn ensure_spawn_footing(arena: &mut Arena, map: &MapConfig) {
-    stamp_safe_pad(arena, map.lobby, 2);
+    stamp_lobby_cage(arena, map);
     for color in TeamColor::ALL {
         stamp_safe_pad(arena, map.team(color).spawn, 1);
     }
@@ -721,6 +831,39 @@ mod tests {
         assert!(!arena.solid(feet));
         assert!(!arena.solid((feet.0, feet.1 + 1, feet.2)));
         assert!(spawn_footing_ok(&arena, &map));
+    }
+
+    #[test]
+    fn waiting_lobby_is_enclosed_in_barrier() {
+        let mut map = MapConfig::builtin();
+        map.lobby = Vec3::new(0.5, 100.0, 0.5);
+        let mut arena = Arena::new(FxHashMap::default(), 0);
+        ensure_spawn_footing(&mut arena, &map);
+        assert!(
+            lobby_cage_closed(&arena, &map),
+            "waiting lobby must have a 3-tall barrier wall and ceiling"
+        );
+        let y = map.lobby.y;
+        let mut x = map.lobby.x;
+        let z = map.lobby.z;
+        let mut hit = false;
+        for _ in 0..40 {
+            x += 0.25;
+            if crate::ai::aabb_blocked(&arena, x, y, z) {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "walking off the pad should hit the barrier wall");
+        assert!(
+            (x - map.lobby.x).abs() <= f64::from(LOBBY_PAD_RADIUS) + 0.6,
+            "barrier should stop the player on the pad rim, x={x}"
+        );
+        clear_lobby_cage(&mut arena, &map);
+        assert!(
+            !lobby_cage_closed(&arena, &map),
+            "cage in the play volume is cleared on start"
+        );
     }
 
     #[test]

@@ -833,31 +833,76 @@ pub struct MatchSnapshot {
     pub placed_blocks: usize,
 }
 
-/// Scoreboard rows: map, next event, four teams, player stats.
+/// Hypixel sidebar: date, one event countdown, four teams, personal stats, footer.
 #[must_use]
 pub fn scoreboard_rows(m: &BwMatch, viewer: Option<usize>) -> Vec<String> {
+    scoreboard_rows_at(m, viewer, &sidebar_date())
+}
+
+#[must_use]
+pub fn scoreboard_rows_at(m: &BwMatch, viewer: Option<usize>, date: &str) -> Vec<String> {
     let mut rows = Vec::new();
-    rows.push(m.map.name.clone());
+    rows.push(format!("{date} bw01"));
+    rows.push(String::new());
     if let Some(next) = timeline::next_event(m.tick) {
         rows.push(format!(
-            "{} {}",
-            next.event.name(),
+            "{} in {}",
+            next.event.sidebar_name(),
             fmt_mmss(next.ticks_left)
         ));
     }
+    rows.push(String::new());
+    let you = viewer.map(|i| m.players[i].team);
     for team in TeamColor::ALL {
-        let marker = if m.teams[team.id() as usize].bed_alive {
-            "\u{2714}"
+        let alive = m.team_alive(team);
+        let status = if m.teams[team.id() as usize].bed_alive {
+            "\u{2713}".to_string()
+        } else if alive > 0 {
+            alive.to_string()
         } else {
-            "\u{2718}"
+            "\u{2717}".to_string()
         };
-        rows.push(format!("{marker} {} {}", team.name(), m.team_alive(team)));
+        let mut line = format!("{} {}: {status}", team.letter(), team.name());
+        if you == Some(team) {
+            line.push_str(" YOU");
+        }
+        rows.push(line);
     }
-    if let Some(i) = viewer {
-        let p = &m.players[i];
-        rows.push(format!("K {} F {}", p.kills, p.final_kills));
-    }
+    rows.push(String::new());
+    let (kills, finals, beds) = viewer
+        .and_then(|i| m.players.get(i))
+        .map(|p| (p.kills, p.final_kills, p.beds))
+        .unwrap_or((0, 0, 0));
+    rows.push(format!("Kills: {kills}"));
+    rows.push(format!("Final Kills: {finals}"));
+    rows.push(format!("Beds Broken: {beds}"));
+    rows.push(String::new());
+    rows.push("pumpkin.bedwars".to_string());
     rows
+}
+
+#[must_use]
+pub fn sidebar_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (y, mo, d) = civil_from_unix_days((secs / 86_400) as i64);
+    format!("{mo:02}/{d:02}/{}", y.rem_euclid(100))
+}
+
+fn civil_from_unix_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_097) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m as u32, d as u32)
 }
 
 fn fmt_mmss(ticks: u64) -> String {
@@ -893,6 +938,24 @@ mod tests {
         let mut m = BwMatch::new(map, arena, cfg);
         m.start();
         m
+    }
+
+    #[test]
+    fn eastwood_is_the_default_map_with_four_bases() {
+        assert_eq!(crate::DEFAULT_MAP, "eastwood");
+        let map = crate::map::MapConfig::bundled("eastwood").expect("bundled eastwood");
+        for color in TeamColor::ALL {
+            let t = map.team(color);
+            assert!(t.bed.y > 50.0, "{color:?} bed {:?}", t.bed);
+            assert!(t.spawn.y > 50.0, "{color:?} spawn {:?}", t.spawn);
+            assert!(t.forge.y > 50.0, "{color:?} forge {:?}", t.forge);
+            assert!(t.shop.y > 50.0, "{color:?} shop {:?}", t.shop);
+            assert!(t.upgrades.y > 50.0, "{color:?} upgrades {:?}", t.upgrades);
+            assert!(
+                (t.spawn.x - t.bed.x).abs() + (t.spawn.z - t.bed.z).abs() < 8.0,
+                "{color:?} bed should sit on the island with spawn"
+            );
+        }
     }
 
     #[test]

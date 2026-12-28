@@ -6,8 +6,9 @@ use pumpkin_core::entity::player::TitleMode;
 use pumpkin_core::plugin::api::events::Cancellable;
 use pumpkin_core::plugin::api::events::block::block_break::BlockBreakEvent;
 use pumpkin_core::plugin::api::events::block::block_place::BlockPlaceEvent;
+use pumpkin_core::plugin::api::events::entity::entity_damage::EntityDamageEvent;
 use pumpkin_core::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent;
-use pumpkin_core::plugin::api::events::entity::entity_death::EntityDeathEvent;
+use pumpkin_core::plugin::api::events::entity::entity_death::{EntityDeathEvent, PlayerDeathEvent};
 use pumpkin_core::plugin::api::events::entity::entity_exhaustion::EntityExhaustionEvent;
 use pumpkin_core::plugin::api::events::player::inventory_close::InventoryCloseEvent;
 use pumpkin_core::plugin::api::events::player::inventory_interact::InventoryClickEvent;
@@ -20,6 +21,7 @@ use pumpkin_core::plugin::api::events::server::ServerTickStartEvent;
 use pumpkin_core::plugin::{EventHandler, EventPriority, Payload, PluginFuture, TypedEventHandler};
 use pumpkin_core::server::Server;
 use pumpkin_data::Block;
+use pumpkin_data::damage::DamageType;
 use pumpkin_data::item::Item;
 use pumpkin_protocol::java::server::play::ActionType;
 use pumpkin_util::math::position::BlockPos;
@@ -128,8 +130,28 @@ pub fn register(server: &Server) {
     push(
         server,
         Arc::new(TypedEventHandler {
+            handler: Arc::new(VoidDamageHandler),
+            priority: EventPriority::High,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
             handler: Arc::new(DeathHandler),
             priority: EventPriority::Normal,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(PlayerDeathHandler),
+            priority: EventPriority::High,
             blocking: true,
             source: Some("bedwars".to_owned()),
             _phantom: std::marker::PhantomData,
@@ -344,6 +366,26 @@ impl EventHandler<EntityDamageByEntityEvent> for DamageHandler {
     }
 }
 
+struct VoidDamageHandler;
+impl EventHandler<EntityDamageEvent> for VoidDamageHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut EntityDamageEvent,
+    ) -> PluginFuture<'a, ()> {
+        if event.damage_type != DamageType::OUT_OF_WORLD {
+            return Box::pin(async {});
+        }
+        let id = event.entity_id;
+        Box::pin(async move {
+            if runtime::lock().cancel_void_damage(id) {
+                event.set_cancelled(true);
+                event.damage = 0.0;
+            }
+        })
+    }
+}
+
 struct DeathHandler;
 impl EventHandler<EntityDeathEvent> for DeathHandler {
     fn handle_blocking<'a>(
@@ -354,6 +396,22 @@ impl EventHandler<EntityDeathEvent> for DeathHandler {
         let id = event.entity_id;
         Box::pin(async move {
             runtime::lock().note_death(id);
+        })
+    }
+}
+
+struct PlayerDeathHandler;
+impl EventHandler<PlayerDeathEvent> for PlayerDeathHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut PlayerDeathEvent,
+    ) -> PluginFuture<'a, ()> {
+        let player = Arc::clone(&event.player);
+        Box::pin(async move {
+            if runtime::lock().handle_player_death(&player) {
+                event.set_cancelled(true);
+            }
         })
     }
 }
