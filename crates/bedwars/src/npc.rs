@@ -92,6 +92,36 @@ fn spawn_named(
     }
 }
 
+pub fn despawn_shopkeepers(world: &World, anchors: &mut Vec<NpcAnchor>) {
+    let mut ids: Vec<i32> = anchors.iter().map(|a| a.entity_id).collect();
+    for entity in world.entities.load().iter() {
+        let base = entity.get_entity();
+        if is_shop(base) || is_upgrades(base) {
+            ids.push(base.entity_id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    remove_entity_ids(world, &ids);
+    anchors.clear();
+}
+
+fn remove_entity_ids(world: &World, ids: &[i32]) {
+    if ids.is_empty() {
+        return;
+    }
+    world.broadcast_packet_all(&pumpkin_protocol::java::client::play::CRemoveEntities::new(
+        &ids.iter()
+            .map(|&id| pumpkin_protocol::codec::var_int::VarInt(id))
+            .collect::<Vec<_>>(),
+    ));
+    for id in ids {
+        if let Some(entity) = world.get_entity_by_id(*id) {
+            entity.get_entity().remove();
+        }
+    }
+}
+
 /// Snap every shopkeeper back to its pad: no wander, no velocity, face inward.
 pub fn tick_lock(world: &World, anchors: &[NpcAnchor]) {
     for anchor in anchors {

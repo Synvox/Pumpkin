@@ -98,6 +98,9 @@ pub struct MapConfig {
     pub emeralds: Vec<Vec3>,
     #[serde(default)]
     pub fast_iron: bool,
+    /// When true, Anvil load keeps `map.toml` pads as written (no discover snap).
+    #[serde(default)]
+    pub annotated: bool,
 }
 
 impl MapConfig {
@@ -186,6 +189,7 @@ pub fn classic_layout(name: &str, y: f64, radius: f64) -> MapConfig {
         ],
         emeralds: vec![Vec3::new(2.0, y, 2.0), Vec3::new(-2.0, y, -2.0)],
         fast_iron: true,
+        annotated: false,
     }
 }
 
@@ -305,6 +309,11 @@ pub fn resolve_map(name: &str, maps_dir: &Path) -> (MapConfig, Arena) {
 }
 
 fn finish_anvil(cfg: MapConfig, mut arena: Arena) -> (MapConfig, Arena) {
+    if cfg.annotated {
+        crate::anvil::paint_team_beds(&mut arena, &cfg);
+        arena.void_y = cfg.void_y;
+        return (cfg, arena);
+    }
     let mut cfg = crate::discover::discover(cfg, &arena);
     crate::discover::snap_shared_gens(&mut cfg, &mut arena);
     arena.void_y = cfg.void_y;
@@ -333,5 +342,62 @@ mod tests {
             assert_eq!(cfg.name.to_ascii_lowercase(), name);
             assert_eq!(cfg.diamonds.len(), 4);
         }
+    }
+
+    #[test]
+    fn bundled_eastwood_keeps_ryan_pads() {
+        let cfg = MapConfig::bundled("eastwood").expect("eastwood");
+        assert!(cfg.annotated);
+        assert_eq!(cfg.void_y, 40);
+        assert!((cfg.lobby.y - 118.0).abs() < 0.01);
+        assert!((cfg.red.shop.x + 5.5).abs() < 0.01);
+        assert!((cfg.red.shop.z - 70.5).abs() < 0.01);
+        assert!((cfg.red.shop_yaw.unwrap() + 116.565).abs() < 0.02);
+        assert!((cfg.blue.upgrades.x + 5.5).abs() < 0.01);
+        assert_eq!(cfg.diamonds.len(), 4);
+        assert_eq!(cfg.emeralds.len(), 4);
+        assert!((cfg.diamonds[0].x - 40.5).abs() < 0.01);
+        assert!((cfg.emeralds[2].y - 77.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn annotated_anvil_map_toml_is_kept_verbatim() {
+        let src = Path::new("/tmp/bedwars-maps/eastwood");
+        if !src.join("region").is_dir() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("temp");
+        let dest = tmp.path().join("eastwood");
+        std::fs::create_dir_all(&dest).expect("dir");
+        std::os::unix::fs::symlink(src.join("region"), dest.join("region")).expect("region link");
+        let mut cfg = MapConfig::bundled("eastwood").expect("eastwood");
+        cfg.annotated = true;
+        cfg.void_y = 40;
+        cfg.red.spawn = Vec3::new(0.5, 66.0, 77.5);
+        cfg.red.forge = Vec3::new(0.5, 66.0, 88.5);
+        cfg.red.shop = Vec3::new(12.5, 66.0, 99.5);
+        cfg.red.shop_yaw = Some(-116.565);
+        cfg.red.upgrades = Vec3::new(8.5, 66.0, 99.5);
+        cfg.red.upgrades_yaw = Some(116.565);
+        cfg.diamonds = vec![Vec3::new(11.5, 65.0, 11.5)];
+        cfg.emeralds = vec![Vec3::new(7.5, 77.0, 7.5)];
+        std::fs::write(
+            dest.join("map.toml"),
+            toml::to_string_pretty(&cfg).expect("toml"),
+        )
+        .expect("write");
+        let (loaded, arena) = resolve_map("eastwood", tmp.path());
+        assert!(loaded.annotated);
+        assert_eq!(arena.void_y, 40);
+        assert!((loaded.red.shop.x - 12.5).abs() < 1e-9);
+        assert!((loaded.red.shop.z - 99.5).abs() < 1e-9);
+        assert!((loaded.red.shop_yaw.unwrap() + 116.565).abs() < 0.02);
+        assert!((loaded.red.upgrades.x - 8.5).abs() < 1e-9);
+        assert!((loaded.red.upgrades_yaw.unwrap() - 116.565).abs() < 0.02);
+        assert!((loaded.red.forge.z - 88.5).abs() < 1e-9);
+        assert!((loaded.red.spawn.z - 77.5).abs() < 1e-9);
+        assert_eq!(loaded.diamonds.len(), 1);
+        assert!((loaded.diamonds[0].x - 11.5).abs() < 1e-9);
+        assert!((loaded.emeralds[0].y - 77.0).abs() < 1e-9);
     }
 }

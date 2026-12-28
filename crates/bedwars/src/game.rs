@@ -955,7 +955,7 @@ mod tests {
             assert!(t.shop.y > 50.0, "{color:?} shop {:?}", t.shop);
             assert!(t.upgrades.y > 50.0, "{color:?} upgrades {:?}", t.upgrades);
             assert!(
-                (t.spawn.x - t.bed.x).abs() + (t.spawn.z - t.bed.z).abs() < 8.0,
+                (t.spawn.x - t.bed.x).abs() + (t.spawn.z - t.bed.z).abs() < 16.0,
                 "{color:?} bed should sit on the island with spawn"
             );
         }

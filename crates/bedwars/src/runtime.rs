@@ -153,34 +153,40 @@ impl Runtime {
     }
 
     pub fn stop(&mut self) -> String {
-        if let Some(m) = self.r#match.as_mut() {
-            m.stop();
-            m.reset_arena();
-            if let Some(world) = &self.world {
-                presence::despawn_bots(world, &mut self.bots);
-                live_world::ensure_spawn_footing(&mut m.arena, &m.map);
-                live_world::stamp_into_world(
-                    world,
-                    &m.arena
-                        .live
-                        .iter()
-                        .map(|(p, b)| (*p, *b))
-                        .collect::<Vec<_>>(),
-                );
-                live_world::request_playable_chunks(world, &m.map);
-                self.applied.clone_from(&m.arena.live);
-                let lobby = live_world::safe_spawn(&m.arena, m.map.lobby);
-                for player in world.players.load().iter() {
-                    live_world::teleport_player(player, lobby);
-                    set_island_respawn(player, lobby);
-                    if player.gamemode.load() == GameMode::Spectator {
-                        player.set_gamemode(GameMode::Survival);
-                    }
+        if self.r#match.is_none() {
+            return "No match".to_string();
+        }
+        let world = self.world.clone();
+        if let Some(world) = &world {
+            self.clear_live_entities(world);
+        }
+        let Some(m) = self.r#match.as_mut() else {
+            return "No match".to_string();
+        };
+        m.stop();
+        m.reset_arena();
+        if let Some(world) = &world {
+            live_world::ensure_spawn_footing(&mut m.arena, &m.map);
+            live_world::stamp_into_world(
+                world,
+                &m.arena
+                    .live
+                    .iter()
+                    .map(|(p, b)| (*p, *b))
+                    .collect::<Vec<_>>(),
+            );
+            live_world::request_playable_chunks(world, &m.map);
+            self.applied.clone_from(&m.arena.live);
+            let lobby = live_world::safe_spawn(&m.arena, m.map.lobby);
+            for player in world.players.load().iter() {
+                live_world::teleport_player(player, lobby);
+                set_island_respawn(player, lobby);
+                if player.gamemode.load() == GameMode::Spectator {
+                    player.set_gamemode(GameMode::Survival);
                 }
             }
-            return "Stopped".to_string();
         }
-        "No match".to_string()
+        "Stopped".to_string()
     }
 
     pub fn status(&self) -> String {
@@ -221,10 +227,11 @@ impl Runtime {
     }
 
     pub fn save_edit(&mut self) -> String {
-        let Some(session) = self.edit.take() else {
+        let Some(mut session) = self.edit.take() else {
             return "Not in edit mode".to_string();
         };
         let maps = self.config.maps_path();
+        session.working.annotated = true;
         match edit::save_map_toml(&session.working, &maps) {
             Ok(path) => {
                 if let Some(m) = self.r#match.as_mut() {
@@ -328,7 +335,9 @@ impl Runtime {
         if let Some(old) = self.r#match.take() {
             next.players = old.players;
         }
-        if let Some(world) = &self.world {
+        let world = self.world.clone();
+        if let Some(world) = &world {
+            self.clear_live_entities(world);
             live_world::install_void_generator(world);
             live_world::ensure_spawn_footing(&mut next.arena, &next.map);
             live_world::stamp_into_world(
@@ -342,9 +351,20 @@ impl Runtime {
             );
             live_world::request_playable_chunks(world, &next.map);
             self.applied.clone_from(&next.arena.live);
+            let lobby = live_world::safe_spawn(&next.arena, next.map.lobby);
+            for player in world.players.load().iter() {
+                live_world::teleport_player(player, lobby);
+                set_island_respawn(player, lobby);
+            }
         }
         self.r#match = Some(next);
         format!("Map set to {map_name}")
+    }
+
+    fn clear_live_entities(&mut self, world: &World) {
+        presence::despawn_bots(world, &mut self.bots);
+        npc::despawn_shopkeepers(world, &mut self.npc_anchors);
+        crate::hologram::despawn(world, &mut self.holograms);
     }
 
     pub fn set_bots(&mut self, fill: BotFillMode, count: u8, diff: BotDifficulty) -> String {

@@ -300,10 +300,12 @@ pub fn is_sign_block(block: &pumpkin_data::Block) -> bool {
 }
 
 pub fn save_map_toml(map: &MapConfig, maps_dir: &std::path::Path) -> Result<PathBuf, String> {
+    let mut map = map.clone();
+    map.annotated = true;
     let dir = maps_dir.join(map.name.to_ascii_lowercase());
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let path = dir.join("map.toml");
-    let text = toml::to_string_pretty(map).map_err(|err| err.to_string())?;
+    let text = toml::to_string_pretty(&map).map_err(|err| err.to_string())?;
     std::fs::write(&path, text).map_err(|err| err.to_string())?;
     Ok(path)
 }
@@ -411,5 +413,6 @@ mod tests {
         );
         assert_eq!(loaded.red.bed.y, session.original.red.bed.y);
         assert_eq!(loaded.build_max.y, session.original.build_max.y);
+        assert!(loaded.annotated, "/bw save must set annotated = true");
     }
 }

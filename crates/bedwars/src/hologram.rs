@@ -141,6 +141,20 @@ fn ensure_sidebar(world: &World) {
     sb.set_display_objective(world, ScoreboardDisplaySlot::Sidebar, Some(SIDEBAR));
 }
 
+pub fn despawn(world: &World, ids: &mut Vec<i32>) {
+    if ids.is_empty() {
+        return;
+    }
+    world.broadcast_packet_all(&pumpkin_protocol::java::client::play::CRemoveEntities::new(
+        &ids.iter().map(|&id| VarInt(id)).collect::<Vec<_>>(),
+    ));
+    for id in ids.drain(..) {
+        if let Some(entity) = world.get_entity_by_id(id) {
+            entity.get_entity().remove();
+        }
+    }
+}
+
 pub fn spawn_generators(world: &Arc<World>, m: &BwMatch) -> Vec<i32> {
     let mut ids = Vec::new();
     for generator in &m.generators {
