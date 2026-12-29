@@ -123,13 +123,13 @@ pub fn snap_shared_gens(map: &mut MapConfig, arena: &mut Arena) {
     }
 }
 
-/// Solid floor, two air blocks of headroom, and not trapped in a 1-wide hole.
+/// Solid floor, passable feet (air, carpet, slab, sign), air at head, not a 1-wide hole.
 #[must_use]
 pub fn is_standing_pad(arena: &Arena, x: i32, y: i32, z: i32) -> bool {
     if !arena.solid((x, y - 1, z)) {
         return false;
     }
-    if !arena.get((x, y, z)).is_air() || !arena.get((x, y + 1, z)).is_air() {
+    if !is_passable_cover(arena.get((x, y, z))) || !arena.get((x, y + 1, z)).is_air() {
         return false;
     }
     if arena.get((x, y - 1, z)).is_bed() {
@@ -137,7 +137,25 @@ pub fn is_standing_pad(arena: &Arena, x: i32, y: i32, z: i32) -> bool {
     }
     [(1, 0), (-1, 0), (0, 1), (0, -1)]
         .iter()
-        .any(|(dx, dz)| arena.get((x + dx, y, z + dz)).is_air())
+        .any(|(dx, dz)| is_passable_cover(arena.get((x + dx, y, z + dz))))
+}
+
+/// Air or a non-solid covering you can stand in (carpet, slab, sign, and similar).
+fn is_passable_cover(block: BwBlock) -> bool {
+    if block.is_air() {
+        return true;
+    }
+    let id = match block {
+        BwBlock::Map(id) => BlockStateId::new_or_air(id),
+        other => {
+            let Some(named) = Block::from_name(other.modern_name()) else {
+                return false;
+            };
+            named.default_state.id
+        }
+    };
+    let state = id.to_state();
+    !state.is_full_cube() && !state.is_suffocating()
 }
 
 /// Feet of a standing NPC or player at this world position.
@@ -232,7 +250,12 @@ fn best_forge_from_markers(
                 if !is_standing_pad(arena, x, y, z) && !is_drop_column(arena, x, y, z) {
                     continue;
                 }
-                let along = (x - bed.0) * inward.0 + (z - bed.2) * inward.1;
+                let bdx = x - bed.0;
+                let bdz = z - bed.2;
+                if bdx * bdx + bdz * bdz < 4 {
+                    continue;
+                }
+                let along = bdx * inward.0 + bdz * inward.1;
                 if along < 2 {
                     continue;
                 }
@@ -566,7 +589,39 @@ fn nearest_to(points: &[BlockPos3], origin: BlockPos3) -> BlockPos3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::Arena;
     use crate::map::{BUNDLED, builtin_map, resolve_map};
+    use rustc_hash::FxHashMap;
+
+    fn map_block(name: &str) -> BwBlock {
+        BwBlock::Map(
+            Block::from_name(name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .default_state
+                .id
+                .as_u16(),
+        )
+    }
+
+    #[test]
+    fn standing_pad_allows_carpet_at_feet() {
+        let mut blocks = FxHashMap::default();
+        blocks.insert((6, 65, 70), BwBlock::Sandstone);
+        blocks.insert((6, 66, 70), map_block("red_carpet"));
+        let arena = Arena::new(blocks, 40);
+        assert!(
+            is_standing_pad(&arena, 6, 66, 70),
+            "annotated Eastwood upgrades sit on carpet, not carved air"
+        );
+        let mut wool = FxHashMap::default();
+        wool.insert((6, 65, 70), BwBlock::Sandstone);
+        wool.insert((6, 66, 70), BwBlock::Wool(TeamColor::Red));
+        let blocked = Arena::new(wool, 40);
+        assert!(
+            !is_standing_pad(&blocked, 6, 66, 70),
+            "full cubes at feet are still not a standing pad"
+        );
+    }
 
     #[test]
     fn finds_four_beds() {
