@@ -17,7 +17,7 @@ use pumpkin_data::{Block, BlockStateId};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_protocol::java::client::play::CSetPlayerInventory;
+use pumpkin_protocol::java::client::play::{CRemoveEntities, CSetPlayerInventory};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
@@ -29,7 +29,7 @@ use pumpkin_world::generation::hooks::{ChunkDecorationContext, ChunkDecorator};
 use pumpkin_world::world::BlockFlags;
 use pumpkin_world::world_info::data_files::write_world_gen_settings;
 use pumpkin_world::world_info::{BiomeSource, GeneratorSettings, WorldGenSettings};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -202,23 +202,10 @@ impl ChunkDecorator for ArenaDecorator {
     }
 }
 
-/// Rebuild the generation stamp from the live arena.
+/// Rebuild the generation stamp from the live arena, airing leftover cells.
 pub fn publish_stamp(arena: &Arena) {
-    let mut by_chunk: FxHashMap<(i32, i32), Vec<(i32, i32, i32, BlockStateId)>> =
-        FxHashMap::default();
-    for (pos, block) in &arena.live {
-        let state = block_state_id(*block);
-        if state == Block::AIR.default_state.id {
-            continue;
-        }
-        by_chunk
-            .entry((pos.0 >> 4, pos.2 >> 4))
-            .or_default()
-            .push((pos.0, pos.1, pos.2, state));
-    }
-    *stamp_index()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = StampIndex { by_chunk };
+    let blocks: Vec<(BlockPos3, BwBlock)> = arena.live.iter().map(|(p, b)| (*p, *b)).collect();
+    let _ = replace_stamp(&blocks, &[]);
 }
 
 /// Convert a Bedwars block into a modern state id.
@@ -436,34 +423,102 @@ pub fn ensure_spawn_footing(arena: &mut Arena, map: &MapConfig) {
 
 /// Fetch chunks then write `blocks` into the live Pumpkin world.
 pub fn stamp_into_world(world: &Arc<World>, blocks: &[(BlockPos3, BwBlock)]) {
-    publish_stamp_from(blocks);
+    stamp_replacing(world, blocks, &[]);
+}
+
+/// Stamp `blocks`, airing every previously stamped or `extra_clear` cell that is not in the new map.
+pub fn stamp_replacing(
+    world: &Arc<World>,
+    blocks: &[(BlockPos3, BwBlock)],
+    extra_clear: &[BlockPos3],
+) {
+    let owned = replace_stamp(blocks, extra_clear);
     let world = world.clone();
-    let owned: Vec<(BlockPos3, BlockStateId)> = blocks
-        .iter()
-        .map(|(pos, block)| (*pos, block_state_id(*block)))
-        .collect();
     let level = world.level.clone();
     let _ = level.spawn_task(async move {
         write_blocks(&world, &owned).await;
     });
 }
 
-fn publish_stamp_from(blocks: &[(BlockPos3, BwBlock)]) {
+/// Positions currently in the published stamp (solids and leftover air).
+#[must_use]
+pub fn stamped_positions() -> Vec<BlockPos3> {
+    let guard = stamp_index()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .by_chunk
+        .values()
+        .flat_map(|cells| cells.iter().map(|(x, y, z, _)| (*x, *y, *z)))
+        .collect()
+}
+
+/// Replace the chunk-decorator stamp. Leftover previous-map cells become air.
+pub fn replace_stamp(
+    blocks: &[(BlockPos3, BwBlock)],
+    extra_clear: &[BlockPos3],
+) -> Vec<(BlockPos3, BlockStateId)> {
+    let air = Block::AIR.default_state.id;
+    let mut leftover: FxHashSet<BlockPos3> = extra_clear.iter().copied().collect();
+    {
+        let guard = stamp_index()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for cells in guard.by_chunk.values() {
+            for (x, y, z, _) in cells {
+                leftover.insert((*x, *y, *z));
+            }
+        }
+    }
+    let mut next: FxHashMap<BlockPos3, BlockStateId> = FxHashMap::default();
+    for (pos, block) in blocks {
+        leftover.remove(pos);
+        next.insert(*pos, block_state_id(*block));
+    }
+    let mut out = Vec::with_capacity(leftover.len() + next.len());
+    for pos in leftover {
+        out.push((pos, air));
+    }
+    for (pos, state) in next {
+        out.push((pos, state));
+    }
     let mut by_chunk: FxHashMap<(i32, i32), Vec<(i32, i32, i32, BlockStateId)>> =
         FxHashMap::default();
-    for (pos, block) in blocks {
-        let state = block_state_id(*block);
-        if state == Block::AIR.default_state.id {
-            continue;
-        }
+    for (pos, state) in &out {
         by_chunk
             .entry((pos.0 >> 4, pos.2 >> 4))
             .or_default()
-            .push((pos.0, pos.1, pos.2, state));
+            .push((pos.0, pos.1, pos.2, *state));
     }
     *stamp_index()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = StampIndex { by_chunk };
+    out
+}
+
+/// Remove every non-player entity (drops, villagers, holograms, leftover bots).
+pub fn despawn_non_players(world: &World) {
+    let humans: FxHashSet<Uuid> = world
+        .players
+        .load()
+        .iter()
+        .map(|p| p.gameprofile.id)
+        .collect();
+    let mut ids = Vec::new();
+    for entity in world.entities.load().iter() {
+        let base = entity.get_entity();
+        if humans.contains(&base.entity_uuid) {
+            continue;
+        }
+        ids.push(base.entity_id);
+        base.remove();
+    }
+    if ids.is_empty() {
+        return;
+    }
+    world.broadcast_packet_all(&CRemoveEntities::new(
+        &ids.iter().map(|&id| VarInt(id)).collect::<Vec<_>>(),
+    ));
 }
 
 async fn write_blocks(world: &Arc<World>, blocks: &[(BlockPos3, BlockStateId)]) {
@@ -839,6 +894,70 @@ mod tests {
         let settings = read_world_gen_settings(&dir).expect("void gen settings");
         assert!(is_void_overworld(&settings));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn decorate_at(chunk_x: i32, chunk_z: i32, x: i32, y: i32, z: i32) -> BlockStateId {
+        let generator = void_generator(Seed(1));
+        let mut chunk = ProtoChunk::new(chunk_x, chunk_z, generator.as_ref());
+        let WorldGenerator::Flat(flat) = generator.as_ref() else {
+            panic!("expected flat");
+        };
+        flat.step_to_biomes(&mut chunk);
+        flat.step_to_noise(&mut chunk);
+        let mut ctx = ChunkDecorationContext::new(&mut chunk, 1);
+        ArenaDecorator.decorate(&mut ctx);
+        chunk.get_block_state(&Vector3::new(x, y, z))
+    }
+
+    #[test]
+    fn switching_maps_clears_old_stamp_to_air() {
+        let mut eastwood = Arena::new(FxHashMap::default(), 0);
+        eastwood.insert_original((10, 70, 10), BwBlock::Wool(TeamColor::Red));
+        eastwood.insert_original((11, 70, 10), BwBlock::EndStone);
+        publish_stamp(&eastwood);
+        let red = Block::from_name("red_wool").unwrap().default_state.id;
+        assert_eq!(decorate_at(0, 0, 10, 70, 10), red);
+
+        let mut chained = Arena::new(FxHashMap::default(), 0);
+        chained.insert_original((40, 71, 40), BwBlock::Wool(TeamColor::Blue));
+        let mut extra: Vec<BlockPos3> = eastwood.live.keys().copied().collect();
+        extra.push((12, 70, 12));
+        let blocks: Vec<_> = chained.live.iter().map(|(p, b)| (*p, *b)).collect();
+        let written = replace_stamp(&blocks, &extra);
+        assert!(
+            written
+                .iter()
+                .any(|(pos, state)| *pos == (10, 70, 10) && *state == Block::AIR.default_state.id),
+            "old eastwood cell must be aired in the replacement stamp"
+        );
+        assert!(
+            written
+                .iter()
+                .any(|(pos, state)| *pos == (12, 70, 12) && *state == Block::AIR.default_state.id),
+            "player-placed leftover must be aired in the replacement stamp"
+        );
+        assert!(
+            written.iter().any(|(pos, _)| *pos == (40, 71, 40)),
+            "new chained cell must be in the replacement stamp"
+        );
+
+        assert_eq!(
+            decorate_at(0, 0, 10, 70, 10),
+            Block::AIR.default_state.id,
+            "decorator must air leftover eastwood blocks"
+        );
+        assert_eq!(decorate_at(0, 0, 11, 70, 10), Block::AIR.default_state.id);
+        assert_eq!(
+            decorate_at(0, 0, 12, 70, 12),
+            Block::AIR.default_state.id,
+            "player-placed leftover must be aired"
+        );
+        let blue = Block::from_name("blue_wool").unwrap().default_state.id;
+        assert_eq!(
+            decorate_at(2, 2, 40, 71, 40),
+            blue,
+            "new map blocks must still stamp"
+        );
     }
 
     #[test]

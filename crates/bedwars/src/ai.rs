@@ -1,5 +1,8 @@
 //! Role-based Bedwars bots that use the same shop, blocks, and combat as humans.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use rustc_hash::FxHashMap;
 
 use crate::arena::{Arena, BlockPos3};
@@ -9,7 +12,7 @@ use crate::game::{BwMatch, UpgradeKind};
 use crate::generators::{FORGE_SPLIT_RADIUS, GenKind};
 use crate::map::Vec3;
 use crate::player::{
-    BotRole, Combatant, PlayerId, SHOP_BUY_CADENCE, SHOP_MAX_TICKS, SHOP_MIN_TICKS,
+    BotRole, Combatant, PlayerId, SHOP_BUY_CADENCE, SHOP_BUY_RANGE, SHOP_MAX_TICKS, SHOP_MIN_TICKS,
     SHOP_STAND_RANGE, UPGRADE_MAX_TICKS, UPGRADE_MIN_TICKS, UPGRADE_STAND_RANGE,
 };
 use crate::shop::BuyResult;
@@ -38,6 +41,13 @@ const LAND_BELOW: f64 = 0.51;
 const LAND_ABOVE: f64 = 0.35;
 const DEFEND_RANGE: f64 = 14.0;
 const IDLE_LIMIT: u32 = 40;
+const PATH_RADIUS: i32 = 20;
+const PATH_NODES: usize = 96;
+const WALK_COST: u32 = 10;
+const STEP_UP_COST: u32 = 80;
+const OWN_BED_MINE_DX: i32 = 5;
+const OWN_BED_MINE_DY: i32 = 3;
+const SHOP_LEAVE_TICKS: u32 = 160;
 
 /// One claimed offensive bridge per destination, per team.
 #[derive(Debug, Clone)]
@@ -153,9 +163,10 @@ fn tick_builder(m: &mut BwMatch, i: usize) {
     let spawn_cell = (spawn.0, spawn.1, spawn.2);
     let mut cells = bed_defense_cells(&m.arena, bed);
     cells.extend(bed_defense_layer2(&m.arena, bed));
-    if let Some(layer) = cells.into_iter().find(|pos| {
-        *pos != spawn_cell && m.arena.get(*pos).is_air() && !would_trap_self(m, i, *pos)
-    }) {
+    if let Some(layer) = cells
+        .into_iter()
+        .find(|pos| *pos != spawn_cell && m.arena.get(*pos).is_air() && !would_trap_anyone(m, *pos))
+    {
         stand_and_place_defense(m, i, team, spawn, layer);
         return;
     }
@@ -587,10 +598,16 @@ fn visit_shop(m: &mut BwMatch, i: usize, kit: ShopKit) -> bool {
     let shop = m.map.team(team).shop;
     let spawn = m.map.team(team).spawn;
     let dist = m.players[i].distance_to_point(shop.x, shop.y, shop.z);
-    let at_shop = dist <= SHOP_STAND_RANGE;
+    let at_shop = dist <= SHOP_BUY_RANGE;
     let wanted = wanted_shop_items(&m.players[i], kit);
     let affordable = next_affordable(&m.players[i], kit);
     let lingering = m.players[i].shop_ticks > 0;
+
+    if m.players[i].shop_cooldown > 0 {
+        m.players[i].shop_cooldown = m.players[i].shop_cooldown.saturating_sub(1);
+        m.players[i].shop_ticks = 0;
+        return false;
+    }
 
     if !at_shop {
         m.players[i].shop_ticks = 0;
@@ -604,7 +621,7 @@ fn visit_shop(m: &mut BwMatch, i: usize, kit: ShopKit) -> bool {
         return true;
     }
 
-    if !lingering && (wanted.is_empty() || affordable.is_none()) {
+    if !lingering && (wanted.is_empty() || affordable.is_none() || !m.players[i].visited_forge) {
         m.players[i].shop_ticks = 0;
         return false;
     }
@@ -630,6 +647,7 @@ fn visit_shop(m: &mut BwMatch, i: usize, kit: ShopKit) -> bool {
         return true;
     }
     m.players[i].shop_ticks = 0;
+    m.players[i].shop_cooldown = SHOP_LEAVE_TICKS;
     false
 }
 
@@ -1193,13 +1211,9 @@ fn torso_overlaps_block(p: &Combatant, pos: BlockPos3) -> bool {
     let bz0 = f64::from(pos.2);
     let overlap_x = p.x + HALF_W > bx0 && p.x - HALF_W < bx0 + 1.0;
     let overlap_z = p.z + HALF_W > bz0 && p.z - HALF_W < bz0 + 1.0;
-    let torso0 = p.y + 1.0;
-    let torso1 = p.y + PLAYER_HEIGHT;
-    overlap_x && overlap_z && torso1 > by0 && torso0 < by0 + 1.0
-}
-
-fn would_trap_self(m: &BwMatch, i: usize, pos: BlockPos3) -> bool {
-    torso_overlaps_block(&m.players[i], pos)
+    let feet = p.y;
+    let head = p.y + PLAYER_HEIGHT;
+    overlap_x && overlap_z && head > by0 && feet < by0 + 1.0
 }
 
 fn would_trap_anyone(m: &BwMatch, pos: BlockPos3) -> bool {
@@ -1220,10 +1234,282 @@ fn xz_step(x: f64, y: f64, z: f64) -> Step {
     }
 }
 
-/// Greedy 3D step: walk floors, jump 1-block ledges, mine player-placed walls,
+fn stand_cell(x: f64, y: f64, z: f64) -> BlockPos3 {
+    (x.floor() as i32, y.round() as i32, z.floor() as i32)
+}
+
+fn cell_center(cell: BlockPos3) -> (f64, f64, f64) {
+    (
+        f64::from(cell.0) + 0.5,
+        f64::from(cell.1),
+        f64::from(cell.2) + 0.5,
+    )
+}
+
+fn cell_manhattan(a: BlockPos3, b: BlockPos3) -> i32 {
+    (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs()
+}
+
+fn clip_goal(start: BlockPos3, dest: BlockPos3, radius: i32) -> BlockPos3 {
+    let dist = cell_manhattan(start, dest);
+    if dist <= radius {
+        return dest;
+    }
+    let scale = f64::from(radius) / f64::from(dist.max(1));
+    (
+        start.0 + ((f64::from(dest.0 - start.0)) * scale).round() as i32,
+        start.1 + ((f64::from(dest.1 - start.1)) * scale).round() as i32,
+        start.2 + ((f64::from(dest.2 - start.2)) * scale).round() as i32,
+    )
+}
+
+fn can_stand(arena: &Arena, x: i32, y: i32, z: i32) -> bool {
+    support_top(arena.get((x, y - 1, z)), y - 1).is_some() && body_clear(arena, x, y - 1, z)
+}
+
+fn near_own_bed(arena: &Arena, pos: BlockPos3, bed: BlockPos3) -> bool {
+    bed_halves(arena, bed).into_iter().any(|half| {
+        (pos.0 - half.0).abs() <= OWN_BED_MINE_DX
+            && (pos.1 - half.1).abs() <= OWN_BED_MINE_DY
+            && (pos.2 - half.2).abs() <= OWN_BED_MINE_DX
+    })
+}
+
+/// Friendly bots never mine own-team wool or any player-placed block around their bed.
+fn may_mine_player_block(
+    arena: &Arena,
+    pos: BlockPos3,
+    miner: Option<(TeamColor, BlockPos3)>,
+) -> bool {
+    if !arena.solid(pos) || !arena.player_placed.contains(&pos) {
+        return false;
+    }
+    let Some((team, bed)) = miner else {
+        return true;
+    };
+    if near_own_bed(arena, pos, bed) {
+        return false;
+    }
+    if let BwBlock::Wool(placed) = arena.get(pos)
+        && placed == team
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct PathNode {
+    f: u32,
+    g: u32,
+    pos: BlockPos3,
+}
+
+impl Ord for PathNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .cmp(&self.f)
+            .then_with(|| other.g.cmp(&self.g))
+            .then_with(|| self.pos.cmp(&other.pos))
+    }
+}
+
+impl PartialOrd for PathNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn path_heur(from: BlockPos3, dest: BlockPos3) -> u32 {
+    let xz = (from.0 - dest.0).unsigned_abs() + (from.2 - dest.2).unsigned_abs();
+    let dy = (from.1 - dest.1).unsigned_abs();
+    xz * WALK_COST + dy * STEP_UP_COST
+}
+
+fn path_neighbors(arena: &Arena, pos: BlockPos3) -> Vec<(BlockPos3, u32)> {
+    let mut out = Vec::with_capacity(4);
+    let (x, y, z) = pos;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let nx = x + dx;
+        let nz = z + dz;
+        if can_stand(arena, nx, y, nz) {
+            out.push(((nx, y, nz), WALK_COST));
+            continue;
+        }
+        if can_stand(arena, nx, y + 1, nz) {
+            out.push(((nx, y + 1, nz), STEP_UP_COST));
+            continue;
+        }
+        for drop in 1..=SAFE_DROP {
+            if can_stand(arena, nx, y - drop, nz) {
+                out.push(((nx, y - drop, nz), WALK_COST + (drop as u32) * 2));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn reconstruct_path(
+    parent: &FxHashMap<BlockPos3, BlockPos3>,
+    start: BlockPos3,
+    goal: BlockPos3,
+) -> Vec<BlockPos3> {
+    let mut cells = vec![goal];
+    let mut cur = goal;
+    let mut guard = 0;
+    while cur != start {
+        let Some(&prev) = parent.get(&cur) else {
+            break;
+        };
+        cur = prev;
+        cells.push(cur);
+        guard += 1;
+        if guard > PATH_NODES {
+            break;
+        }
+    }
+    cells.reverse();
+    cells
+}
+
+/// Bounded 3D A* over standing cells. Same collision/headroom/step-up rules as walking.
+fn find_path(arena: &Arena, start: BlockPos3, dest: BlockPos3) -> Vec<BlockPos3> {
+    if start == dest {
+        return vec![dest];
+    }
+    let goal = clip_goal(start, dest, PATH_RADIUS);
+    if start == goal {
+        return vec![goal];
+    }
+    let mut open = BinaryHeap::new();
+    let mut g_score = FxHashMap::default();
+    let mut parent = FxHashMap::default();
+    g_score.insert(start, 0u32);
+    open.push(PathNode {
+        f: path_heur(start, goal),
+        g: 0,
+        pos: start,
+    });
+    let mut expanded = 0usize;
+    while let Some(PathNode { g: sg, pos, .. }) = open.pop() {
+        if pos == goal {
+            return reconstruct_path(&parent, start, goal);
+        }
+        if g_score.get(&pos).copied() != Some(sg) {
+            continue;
+        }
+        expanded += 1;
+        if expanded > PATH_NODES {
+            break;
+        }
+        for (next, cost) in path_neighbors(arena, pos) {
+            if cell_manhattan(start, next) > PATH_RADIUS + 4 {
+                continue;
+            }
+            let ng = sg.saturating_add(cost);
+            if ng < g_score.get(&next).copied().unwrap_or(u32::MAX) {
+                g_score.insert(next, ng);
+                parent.insert(next, pos);
+                open.push(PathNode {
+                    f: ng.saturating_add(path_heur(next, goal)),
+                    g: ng,
+                    pos: next,
+                });
+            }
+        }
+    }
+    let mut best: Option<(u32, BlockPos3)> = None;
+    for &pos in g_score.keys() {
+        if pos == start {
+            continue;
+        }
+        let h = path_heur(pos, goal);
+        if best.is_none_or(|(bh, _)| h < bh) {
+            best = Some((h, pos));
+        }
+    }
+    if let Some((_, pos)) = best {
+        return reconstruct_path(&parent, start, pos);
+    }
+    Vec::new()
+}
+
+fn next_steer(
+    arena: &Arena,
+    from: (f64, f64, f64),
+    dest: (f64, f64, f64),
+    goal_slot: &mut Option<BlockPos3>,
+    cells: &mut Vec<BlockPos3>,
+    idx: &mut usize,
+    placed_at: &mut usize,
+    force: bool,
+) -> (f64, f64, f64) {
+    let dx = dest.0 - from.0;
+    let dz = dest.2 - from.2;
+    if dx.hypot(dz) < 3.5 {
+        return dest;
+    }
+    let cur = stand_cell(from.0, from.1, from.2);
+    let goal = stand_cell(dest.0, dest.1, dest.2);
+    let placed = arena.player_placed.len();
+    let stale = force || cells.is_empty();
+    if stale {
+        *cells = find_path(arena, cur, goal);
+        let clipped = clip_goal(cur, goal, PATH_RADIUS);
+        if cells
+            .last()
+            .is_none_or(|last| cell_manhattan(*last, clipped) > 2)
+        {
+            cells.clear();
+            cells.push(cur);
+        }
+        *goal_slot = Some(goal);
+        *idx = 0;
+        *placed_at = placed;
+    }
+    while *idx < cells.len() && cells[*idx] == cur {
+        *idx += 1;
+    }
+    if *idx < cells.len() {
+        cell_center(cells[*idx])
+    } else {
+        dest
+    }
+}
+
+fn steer_player(m: &mut BwMatch, i: usize, dest: (f64, f64, f64)) -> (f64, f64, f64) {
+    let from = m.players[i].pos();
+    let dist = (dest.0 - from.0).hypot(dest.2 - from.2);
+    let stalled = m.players[i].idle_ticks > 10;
+    let due = m.tick % 20 == (i as u64) % 20;
+    let has_path = !m.players[i].path_cells.is_empty();
+    if dist < 6.0 && !stalled {
+        return dest;
+    }
+    let repath = stalled || due;
+    if !repath && !has_path {
+        return dest;
+    }
+    let player = &mut m.players[i];
+    next_steer(
+        &m.arena,
+        from,
+        dest,
+        &mut player.path_goal,
+        &mut player.path_cells,
+        &mut player.path_i,
+        &mut player.path_placed,
+        repath,
+    )
+}
+
+/// Greedy 3D step: walk floors, jump 1-block ledges, mine enemy player-placed walls,
 /// strafe around 2+ map walls, or place a bridge over void. Never writes Y;
 /// gravity in `BwMatch::tick_players` owns vertical motion.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 fn choose_step(
     arena: &Arena,
     from: (f64, f64, f64),
@@ -1231,6 +1517,19 @@ fn choose_step(
     speed: f64,
     bridge_speed: f64,
     on_ground: bool,
+) -> Option<Step> {
+    choose_step_for(arena, from, dest, speed, bridge_speed, on_ground, None)
+}
+
+#[must_use]
+fn choose_step_for(
+    arena: &Arena,
+    from: (f64, f64, f64),
+    dest: (f64, f64, f64),
+    speed: f64,
+    bridge_speed: f64,
+    on_ground: bool,
+    miner: Option<(TeamColor, BlockPos3)>,
 ) -> Option<Step> {
     let (x, y, z) = from;
     let min_y = f64::from(arena.void_y + 2);
@@ -1344,7 +1643,7 @@ fn choose_step(
             if require_progress && nd + 0.04 >= dist_xz {
                 continue;
             }
-            if let Some(mine) = player_placed_in_body(arena, bx, cur_y, bz) {
+            if let Some(mine) = player_placed_in_body(arena, bx, cur_y, bz, miner) {
                 return Some(Step {
                     x,
                     y,
@@ -1355,10 +1654,18 @@ fn choose_step(
                     bridge: false,
                 });
             }
-            if let Some(walk) = walkable(arena, nx, y, nz, bx, bz, cur_y)
-                && best.is_none_or(|(d, _)| nd < d)
-            {
-                best = Some((nd, walk));
+            if let Some(walk) = walkable(arena, nx, y, nz, bx, bz, cur_y) {
+                let land = aabb_ground_y(arena, walk.x, y, walk.z)
+                    .or_else(|| aabb_ground_y(arena, walk.x, y + 1.0, walk.z));
+                let rises = walk.jump || land.is_some_and(|top| top > y + 0.45);
+                // Stair doorways occupy the body cell but stay at floor Y.
+                // Skip only a real step-up when dest is not above us.
+                if rises && (dest_stand <= cur_y || !require_progress) {
+                    continue;
+                }
+                if best.is_none_or(|(d, _)| nd < d) {
+                    best = Some((nd, walk));
+                }
             }
             let ahead = (
                 x.round() as i32 + hx.signum() as i32,
@@ -1415,10 +1722,16 @@ fn choose_step(
     }
 }
 
-fn player_placed_in_body(arena: &Arena, bx: i32, cur_y: i32, bz: i32) -> Option<BlockPos3> {
+fn player_placed_in_body(
+    arena: &Arena,
+    bx: i32,
+    cur_y: i32,
+    bz: i32,
+    miner: Option<(TeamColor, BlockPos3)>,
+) -> Option<BlockPos3> {
     for by in [cur_y, cur_y + 1] {
         let pos = (bx, by, bz);
-        if arena.solid(pos) && arena.player_placed.contains(&pos) {
+        if may_mine_player_block(arena, pos, miner) {
             return Some(pos);
         }
     }
@@ -1502,13 +1815,21 @@ fn move_towards_ex(
     }
     let from = m.players[i].pos();
     let on_ground = m.players[i].on_ground;
-    let Some(step) = choose_step(
+    let team = m.players[i].team;
+    let own_bed = m.map.team(team).bed.block();
+    let steer = if on_ground {
+        steer_player(m, i, dest)
+    } else {
+        dest
+    };
+    let Some(step) = choose_step_for(
         &m.arena,
         from,
-        dest,
+        steer,
         speed,
         m.players[i].difficulty.bridge_speed(),
         on_ground,
+        Some((team, own_bed)),
     ) else {
         look_idle(m, i);
         m.players[i].sneaking = false;
@@ -1617,6 +1938,12 @@ fn continue_mining(m: &mut BwMatch, i: usize) -> bool {
     let Some((pos, left)) = m.players[i].mining else {
         return false;
     };
+    let team = m.players[i].team;
+    let own_bed = m.map.team(team).bed.block();
+    if !may_mine_player_block(&m.arena, pos, Some((team, own_bed))) && !m.arena.get(pos).is_bed() {
+        m.players[i].mining = None;
+        return false;
+    }
     m.players[i].look_at(
         f64::from(pos.0) + 0.5,
         f64::from(pos.1) + 0.5,
@@ -1625,7 +1952,6 @@ fn continue_mining(m: &mut BwMatch, i: usize) -> bool {
     m.players[i].swinging = true;
     if left <= 1 {
         m.players[i].mining = None;
-        let team = m.players[i].team;
         let _ = m.arena.try_break(pos, Some(team), false);
     } else {
         m.players[i].mining = Some((pos, left - 1));
@@ -1704,6 +2030,10 @@ mod tests {
     ) -> (f64, f64, f64) {
         let mut vy = 0.0;
         let mut on_ground;
+        let mut goal_slot = None;
+        let mut cells = Vec::new();
+        let mut idx = 0usize;
+        let mut placed_at = 0usize;
         for _ in 0..ticks {
             let settled = apply_vertical(arena, pos.0, pos.1, pos.2, vy);
             pos.1 = settled.0;
@@ -1712,7 +2042,21 @@ mod tests {
             if !on_ground && vy < 0.0 && aabb_ground_y(arena, pos.0, pos.1, pos.2).is_none() {
                 continue;
             }
-            let Some(step) = choose_step(arena, pos, dest, 0.28, 0.085, on_ground) else {
+            let steer = if on_ground {
+                next_steer(
+                    arena,
+                    pos,
+                    dest,
+                    &mut goal_slot,
+                    &mut cells,
+                    &mut idx,
+                    &mut placed_at,
+                    false,
+                )
+            } else {
+                dest
+            };
+            let Some(step) = choose_step(arena, pos, steer, 0.28, 0.085, on_ground) else {
                 continue;
             };
             if let Some(block) = step.place {
@@ -1869,6 +2213,161 @@ mod tests {
             pos.2 < 66.0,
             "should walk toward the bed at z=55.5, ended at {pos:?}"
         );
+    }
+
+    fn map_named(name: &str) -> BwBlock {
+        BwBlock::Map(
+            pumpkin_data::Block::from_name(name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .default_state
+                .id
+                .as_u16(),
+        )
+    }
+
+    /// Indoor spawn room: floor doorway south, decorative stairs in the west corner.
+    fn spawn_room_with_corner_stairs() -> Arena {
+        let mut blocks = FxHashMap::default();
+        for x in -8..=8 {
+            for z in 54..=72 {
+                blocks.insert((x, 40, z), BwBlock::Sandstone);
+            }
+            for y in 41..=43 {
+                blocks.insert((x, y, 72), BwBlock::Sandstone);
+            }
+        }
+        for z in 54..=72 {
+            for y in 41..=43 {
+                blocks.insert((-8, y, z), BwBlock::Sandstone);
+                blocks.insert((8, y, z), BwBlock::Sandstone);
+            }
+        }
+        for x in -8..=8 {
+            if (-2..=2).contains(&x) {
+                continue;
+            }
+            for y in 41..=43 {
+                blocks.insert((x, y, 54), BwBlock::Sandstone);
+            }
+        }
+        let stairs = map_named("dark_oak_stairs");
+        let brick = map_named("stone_bricks");
+        for z in 62..=66 {
+            blocks.insert((-7, 41, z), stairs);
+            blocks.insert((-7, 42, z), brick);
+            blocks.insert((7, 41, z), stairs);
+            blocks.insert((7, 42, z), brick);
+        }
+        Arena::new(blocks, 0)
+    }
+
+    #[test]
+    fn prefers_floor_doorway_over_corner_stairs() {
+        let arena = spawn_room_with_corner_stairs();
+        let start = (0.5, 41.0, 67.5);
+        let dest = (0.5, 41.0, 55.5);
+        let path = find_path(
+            &arena,
+            stand_cell(start.0, start.1, start.2),
+            stand_cell(dest.0, dest.1, dest.2),
+        );
+        assert!(
+            path.iter().all(|cell| cell.1 <= 41),
+            "A* climbed the corner ledge: {path:?}"
+        );
+        assert!(
+            path.iter().any(|cell| cell.2 <= 58),
+            "A* never reached the doorway: {path:?}"
+        );
+        let mut pos = start;
+        let mut vy = 0.0;
+        let mut max_y = start.1;
+        let mut goal_slot = None;
+        let mut cells = Vec::new();
+        let mut idx = 0usize;
+        let mut placed_at = 0usize;
+        for _ in 0..250 {
+            let settled = apply_vertical(&arena, pos.0, pos.1, pos.2, vy);
+            pos.1 = settled.0;
+            vy = settled.1;
+            let on_ground = settled.2;
+            max_y = max_y.max(pos.1);
+            if !on_ground {
+                continue;
+            }
+            let steer = next_steer(
+                &arena,
+                pos,
+                dest,
+                &mut goal_slot,
+                &mut cells,
+                &mut idx,
+                &mut placed_at,
+                false,
+            );
+            let Some(step) = choose_step(&arena, pos, steer, 0.28, 0.085, on_ground) else {
+                continue;
+            };
+            if step.jump && jump_clear(&arena, pos.0, pos.1, pos.2) {
+                vy = JUMP_VY;
+            }
+            if !aabb_blocked(&arena, step.x, pos.1, step.z)
+                && (step.jump || aabb_ground_y(&arena, step.x, pos.1, step.z).is_some())
+            {
+                pos.0 = step.x;
+                pos.2 = step.z;
+            }
+        }
+        assert!(
+            max_y < 41.75,
+            "walked onto the corner stairs/ledge max_y={max_y} end={pos:?} path={path:?}"
+        );
+        assert!(pos.2 < 60.0, "never left through the doorway, end={pos:?}");
+    }
+
+    #[test]
+    fn does_not_mine_own_wool_around_own_bed() {
+        let mut arena = platform(40, 0, 10, 0, 10);
+        let bed = (5, 41, 5);
+        let wool = (5, 41, 4);
+        arena.live.insert(bed, BwBlock::Bed(TeamColor::Red));
+        arena.live.insert(wool, BwBlock::Wool(TeamColor::Red));
+        arena.player_placed.insert(wool);
+        let step = choose_step_for(
+            &arena,
+            (5.2, 41.0, 3.5),
+            (5.2, 41.0, 7.5),
+            0.28,
+            0.085,
+            true,
+            Some((TeamColor::Red, bed)),
+        );
+        assert!(
+            step.is_none_or(|s| s.mine.is_none()),
+            "teammate mined own bed defense {:?}",
+            step.and_then(|s| s.mine)
+        );
+    }
+
+    #[test]
+    fn mines_enemy_wool_in_the_way() {
+        let mut arena = platform(40, 0, 10, 0, 10);
+        let own_bed = (0, 41, 0);
+        let wool = (5, 41, 8);
+        arena.live.insert(own_bed, BwBlock::Bed(TeamColor::Blue));
+        arena.live.insert(wool, BwBlock::Wool(TeamColor::Red));
+        arena.player_placed.insert(wool);
+        let step = choose_step_for(
+            &arena,
+            (5.2, 41.0, 7.5),
+            (5.2, 41.0, 9.5),
+            0.28,
+            0.085,
+            true,
+            Some((TeamColor::Blue, own_bed)),
+        )
+        .expect("should step or mine");
+        assert_eq!(step.mine, Some(wool));
     }
 
     #[test]

@@ -182,6 +182,7 @@ impl BwMatch {
             p.life = LifeState::Alive;
             p.health = crate::player::MAX_HEALTH;
             p.shop_ticks = 0;
+            p.shop_cooldown = 0;
             p.upgrade_ticks = 0;
             p.visited_forge = false;
         }
@@ -1058,6 +1059,7 @@ mod tests {
     use super::*;
     use crate::config::BotDifficulty;
     use crate::map::builtin_map;
+    use std::fmt::Write as _;
 
     fn first_of(m: &BwMatch, team: TeamColor) -> usize {
         m.players.iter().position(|p| p.team == team).unwrap_or(0)
@@ -1269,6 +1271,46 @@ mod tests {
         m.reset_arena();
         assert_eq!(m.arena.get(pos), BwBlock::Air);
         assert!(m.arena.player_placed.is_empty());
+    }
+
+    #[test]
+    fn human_placed_bed_defense_survives_friendly_bots() {
+        let mut m = started();
+        let red = first_of(&m, TeamColor::Red);
+        m.players[red].bot = false;
+        m.players[red].inv.wool = 64;
+        let bed = m.map.team(TeamColor::Red).bed.block();
+        let cells = crate::ai::bed_defense_cells(&m.arena, bed);
+        let mut placed = Vec::new();
+        for pos in cells {
+            if m.arena.get(pos).is_air() && m.place_block(red, pos, BwBlock::Wool(TeamColor::Red)) {
+                placed.push(pos);
+            }
+        }
+        assert!(
+            !placed.is_empty(),
+            "human should place wool around the team bed"
+        );
+        for _ in 0..400 {
+            m.tick_once();
+        }
+        for pos in &placed {
+            assert!(
+                m.arena.player_placed.contains(pos),
+                "friendly bots mined human bed defense at {pos:?}"
+            );
+            assert_eq!(
+                m.arena.get(*pos),
+                BwBlock::Wool(TeamColor::Red),
+                "own-team wool at {pos:?} was overwritten"
+            );
+        }
+        let blue = first_of(&m, TeamColor::Blue);
+        assert_eq!(
+            m.arena
+                .try_break(placed[0], Some(m.players[blue].team), false),
+            BreakResult::Broken(BwBlock::Wool(TeamColor::Red))
+        );
     }
 
     #[test]
@@ -1811,6 +1853,10 @@ mod tests {
         }
 
         let mut left_shop_floor = vec![false; n];
+        let mut left_spawn_room = vec![false; n];
+        let mut reached_exterior = vec![false; n];
+        let mut corner_streak = vec![0u32; n];
+        let mut max_corner = vec![0u32; n];
         let mut max_y_alcove = vec![f64::NEG_INFINITY; n];
         let mut max_y_island = vec![f64::NEG_INFINITY; n];
         let mut max_y_grounded = vec![f64::NEG_INFINITY; n];
@@ -1891,6 +1937,26 @@ mod tests {
                     if shop_xz > 3.5 && bed_xz + 1.0 < shop_to_bed && (p.y - spawn.y).abs() < 0.8 {
                         left_shop_floor[i] = true;
                     }
+                }
+                let spawn_xz = (p.x - spawn.x).hypot(p.z - spawn.z);
+                let bed_xz = (p.x - bed.x).hypot(p.z - bed.z);
+                let to_bed_x = bed.x - spawn.x;
+                let to_bed_z = bed.z - spawn.z;
+                let to_bed_len = to_bed_x.hypot(to_bed_z).max(0.001);
+                let toward_bed =
+                    ((p.x - spawn.x) * to_bed_x + (p.z - spawn.z) * to_bed_z) / to_bed_len;
+                if toward_bed > 6.0 || spawn_xz > 10.0 {
+                    left_spawn_room[i] = true;
+                }
+                if bed_xz < 7.0 || spawn_xz > 12.0 {
+                    reached_exterior[i] = true;
+                }
+                let on_ledge = on_island && p.y >= spawn.y + 0.85 && !in_alcove;
+                if on_ledge {
+                    corner_streak[i] += 1;
+                    max_corner[i] = max_corner[i].max(corner_streak[i]);
+                } else {
+                    corner_streak[i] = 0;
                 }
             }
         }
@@ -2014,6 +2080,89 @@ mod tests {
                 p.blocks_placed,
                 p.blocks_bought
             );
+            if max_corner[i] >= 80 {
+                let mut diag = String::new();
+                for (j, q) in m.players.iter().enumerate() {
+                    let _ = write!(
+                        diag,
+                        "\n  {} {} ({:.1},{:.1},{:.1}) left_room={} exterior={} corner={}",
+                        q.name,
+                        q.team.name(),
+                        q.x,
+                        q.y,
+                        q.z,
+                        left_spawn_room[j],
+                        reached_exterior[j],
+                        max_corner[j]
+                    );
+                }
+                panic!(
+                    "{} stalled on a spawn-room corner/ledge for {} ticks at ({:.1},{:.1},{:.1}) y_spawn={}{diag}",
+                    p.name,
+                    max_corner[i],
+                    p.x,
+                    p.y,
+                    p.z,
+                    m.map.team(p.team).spawn.y
+                );
+            }
+            let shop = m.map.team(p.team).shop;
+            let forge = m.map.team(p.team).forge;
+            let upgrades = m.map.team(p.team).upgrades;
+            let dwelling = (p.x - shop.x).hypot(p.z - shop.z) < 6.5
+                || (p.x - forge.x).hypot(p.z - forge.z) < 4.5
+                || (p.x - upgrades.x).hypot(p.z - upgrades.z) < 6.5;
+            if !dwelling {
+                assert!(
+                    left_spawn_room[i] || reached_exterior[i],
+                    "{} never left the spawn room toward bed/bridge (end {:.1},{:.1},{:.1} team={} role={} shop_buys={} placed={} forge={} idle={})",
+                    p.name,
+                    p.x,
+                    p.y,
+                    p.z,
+                    p.team.name(),
+                    p.role.name(),
+                    p.shop_buys,
+                    p.blocks_placed,
+                    p.visited_forge,
+                    p.idle_ticks
+                );
+            }
+        }
+        for team in TeamColor::ALL {
+            let any = m.players.iter().enumerate().any(|(i, p)| {
+                p.team == team && p.bot && (left_spawn_room[i] || reached_exterior[i])
+            });
+            if !any {
+                let mut diag = String::new();
+                for (i, p) in m.players.iter().enumerate() {
+                    if p.team != team {
+                        continue;
+                    }
+                    let spawn = m.map.team(p.team).spawn;
+                    let shop = m.map.team(p.team).shop;
+                    let bed = m.map.team(p.team).bed;
+                    let _ = write!(
+                        diag,
+                        "\n  {} {} ({:.1},{:.1},{:.1}) spawn_xz={:.1} shop_xz={:.1} bed_xz={:.1} left_room={} exterior={} buys={} placed={} forge={} idle={}",
+                        p.name,
+                        p.role.name(),
+                        p.x,
+                        p.y,
+                        p.z,
+                        (p.x - spawn.x).hypot(p.z - spawn.z),
+                        (p.x - shop.x).hypot(p.z - shop.z),
+                        (p.x - bed.x).hypot(p.z - bed.z),
+                        left_spawn_room[i],
+                        reached_exterior[i],
+                        p.shop_buys,
+                        p.blocks_placed,
+                        p.visited_forge,
+                        p.idle_ticks
+                    );
+                }
+                panic!("{team:?} had no bot leave the spawn room{diag}");
+            }
         }
         assert!(
             shoppers >= 4,

@@ -131,12 +131,19 @@ pub struct Combatant {
     pub spawn_z: f64,
     pub on_ground: bool,
     pub mining: Option<((i32, i32, i32), u32)>,
+    /// Local A* walk cells toward the current move dest.
+    pub path_goal: Option<(i32, i32, i32)>,
+    pub path_cells: Vec<(i32, i32, i32)>,
+    pub path_i: usize,
+    pub path_placed: usize,
     /// Entity id on the live server, if spawned.
     pub entity_id: Option<i32>,
     /// Set when the combatant snaps to island spawn so the live client is teleported once.
     pub pending_live_spawn: bool,
     /// Ticks standing at the Item Shop villager this visit.
     pub shop_ticks: u32,
+    /// Ticks to skip a new Item Shop visit after one finishes.
+    pub shop_cooldown: u32,
     /// Ticks standing at the Team Upgrades villager this visit.
     pub upgrade_ticks: u32,
     /// True once this life has stood in the team forge pit.
@@ -221,9 +228,14 @@ impl Combatant {
             spawn_z: spawn.2,
             on_ground: true,
             mining: None,
+            path_goal: None,
+            path_cells: Vec::new(),
+            path_i: 0,
+            path_placed: 0,
             entity_id: None,
             pending_live_spawn: false,
             shop_ticks: 0,
+            shop_cooldown: 0,
             upgrade_ticks: 0,
             visited_forge: false,
             min_shop_buy_ticks: None,
@@ -280,8 +292,13 @@ impl Combatant {
                 self.vz = 0.0;
                 self.on_ground = true;
                 self.mining = None;
+                self.path_goal = None;
+                self.path_cells.clear();
+                self.path_i = 0;
+                self.path_placed = 0;
                 self.pending_live_spawn = true;
                 self.shop_ticks = 0;
+                self.shop_cooldown = 0;
                 self.upgrade_ticks = 0;
                 self.visited_forge = false;
                 self.idle_ticks = 0;

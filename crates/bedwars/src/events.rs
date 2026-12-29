@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use pumpkin_core::entity::EntityBase;
 use pumpkin_core::entity::player::TitleMode;
 use pumpkin_core::plugin::api::events::Cancellable;
 use pumpkin_core::plugin::api::events::block::block_break::BlockBreakEvent;
@@ -13,10 +14,14 @@ use pumpkin_core::plugin::api::events::entity::entity_death::{EntityDeathEvent, 
 use pumpkin_core::plugin::api::events::entity::entity_exhaustion::EntityExhaustionEvent;
 use pumpkin_core::plugin::api::events::player::inventory_close::InventoryCloseEvent;
 use pumpkin_core::plugin::api::events::player::inventory_interact::InventoryClickEvent;
+use pumpkin_core::plugin::api::events::player::player_bed::PlayerBedEnterEvent;
 use pumpkin_core::plugin::api::events::player::player_interact_entity_event::PlayerInteractEntityEvent;
-use pumpkin_core::plugin::api::events::player::player_interact_event::PlayerInteractEvent;
+use pumpkin_core::plugin::api::events::player::player_interact_event::{
+    InteractAction, PlayerInteractEvent,
+};
 use pumpkin_core::plugin::api::events::player::player_join::PlayerJoinEvent;
 use pumpkin_core::plugin::api::events::player::player_leave::PlayerLeaveEvent;
+use pumpkin_core::plugin::api::events::player::player_spawn_change::PlayerSpawnChangeEvent;
 use pumpkin_core::plugin::api::events::server::ServerTickEndEvent;
 use pumpkin_core::plugin::api::events::server::ServerTickStartEvent;
 use pumpkin_core::plugin::{EventHandler, EventPriority, Payload, PluginFuture, TypedEventHandler};
@@ -182,7 +187,27 @@ pub fn register(server: &Server) {
         server,
         Arc::new(TypedEventHandler {
             handler: Arc::new(UseHandler),
-            priority: EventPriority::Normal,
+            priority: EventPriority::High,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(SpawnChangeHandler),
+            priority: EventPriority::High,
+            blocking: true,
+            source: Some("bedwars".to_owned()),
+            _phantom: std::marker::PhantomData,
+        }),
+    );
+    push(
+        server,
+        Arc::new(TypedEventHandler {
+            handler: Arc::new(BedEnterHandler),
+            priority: EventPriority::High,
             blocking: true,
             source: Some("bedwars".to_owned()),
             _phantom: std::marker::PhantomData,
@@ -523,6 +548,17 @@ impl EventHandler<PlayerInteractEvent> for UseHandler {
         event: &'a mut PlayerInteractEvent,
     ) -> PluginFuture<'a, ()> {
         Box::pin(async move {
+            if event.action == InteractAction::RightClickBlock
+                && is_bed_block(event.block)
+                && runtime::lock().r#match.is_some()
+            {
+                let sneaking = event.player.get_entity().is_sneaking();
+                let main_empty = event.player.inventory.held_item().is_empty();
+                let off_empty = event.player.inventory.off_hand_item().is_empty();
+                if should_cancel_bed_use(sneaking, main_empty, off_empty) {
+                    event.set_cancelled(true);
+                }
+            }
             if !event.action.is_right_click() {
                 return;
             }
@@ -532,6 +568,48 @@ impl EventHandler<PlayerInteractEvent> for UseHandler {
             }
         })
     }
+}
+
+struct SpawnChangeHandler;
+impl EventHandler<PlayerSpawnChangeEvent> for SpawnChangeHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut PlayerSpawnChangeEvent,
+    ) -> PluginFuture<'a, ()> {
+        Box::pin(async move {
+            if !event.forced && runtime::lock().r#match.is_some() {
+                event.set_cancelled(true);
+            }
+        })
+    }
+}
+
+struct BedEnterHandler;
+impl EventHandler<PlayerBedEnterEvent> for BedEnterHandler {
+    fn handle_blocking<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        event: &'a mut PlayerBedEnterEvent,
+    ) -> PluginFuture<'a, ()> {
+        Box::pin(async move {
+            if runtime::lock().r#match.is_some() {
+                event.set_cancelled(true);
+            }
+        })
+    }
+}
+
+/// Vanilla bed and straw bed names all end in `_bed`.
+#[must_use]
+pub fn is_bed_block(block: &Block) -> bool {
+    block.name.ends_with("_bed") || block.name == "bed"
+}
+
+/// Hypixel: never sleep or set spawn. Sneak + an item still places against the bed.
+#[must_use]
+pub fn should_cancel_bed_use(sneaking: bool, main_empty: bool, off_empty: bool) -> bool {
+    !(sneaking && (!main_empty || !off_empty))
 }
 
 pub fn pos3(pos: BlockPos) -> (i32, i32, i32) {
@@ -555,5 +633,27 @@ pub const fn format_upgrade(result: UpgradeBuy) -> &'static str {
         UpgradeBuy::Bought => "Upgrade purchased",
         UpgradeBuy::AlreadyMax => "Already maxed",
         UpgradeBuy::CannotAfford { .. } => "Not enough diamonds",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bed_right_click_does_not_set_respawn() {
+        assert!(is_bed_block(&Block::RED_BED));
+        assert!(is_bed_block(&Block::BLUE_BED));
+        assert!(is_bed_block(&Block::WHITE_BED));
+        assert!(!is_bed_block(&Block::WHITE_WOOL));
+        // Unsneaking, empty hands or holding wool: vanilla would set spawn. Cancel it.
+        assert!(should_cancel_bed_use(false, true, true));
+        assert!(should_cancel_bed_use(false, false, true));
+        assert!(should_cancel_bed_use(true, true, true));
+        // Sneak + a block in either hand: place against the bed, do not use it.
+        assert!(!should_cancel_bed_use(true, false, true));
+        assert!(!should_cancel_bed_use(true, true, false));
+        // Unforced spawn change is the bed/anchor path; island respawn is forced.
+        assert!(should_cancel_bed_use(false, true, true));
     }
 }

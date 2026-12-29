@@ -343,6 +343,12 @@ impl Runtime {
         let maps = self.config.maps_path();
         let (map, arena) = map::resolve_map(name, &maps);
         let map_name = map.name.clone();
+        let mut extra_clear: Vec<BlockPos3> = self.applied.keys().copied().collect();
+        if let Some(old) = self.r#match.as_ref() {
+            extra_clear.extend(old.arena.live.keys().copied());
+            extra_clear.extend(old.arena.original.keys().copied());
+            extra_clear.extend(old.arena.player_placed.iter().copied());
+        }
         let mut next = BwMatch::new(map, arena, self.config.clone());
         if let Some(old) = self.r#match.take() {
             next.players = old.players.into_iter().filter(|p| !p.bot).collect();
@@ -352,15 +358,8 @@ impl Runtime {
             self.clear_live_entities(world);
             live_world::install_void_generator(world);
             live_world::ensure_spawn_footing(&mut next.arena, &next.map);
-            live_world::stamp_into_world(
-                world,
-                &next
-                    .arena
-                    .live
-                    .iter()
-                    .map(|(p, b)| (*p, *b))
-                    .collect::<Vec<_>>(),
-            );
+            let blocks: Vec<_> = next.arena.live.iter().map(|(p, b)| (*p, *b)).collect();
+            live_world::stamp_replacing(world, &blocks, &extra_clear);
             live_world::request_playable_chunks(world, &next.map);
             self.applied.clone_from(&next.arena.live);
             let lobby = live_world::safe_spawn(&next.arena, next.map.lobby);
@@ -368,6 +367,10 @@ impl Runtime {
                 live_world::teleport_player(player, lobby);
                 set_island_respawn(player, lobby);
             }
+        } else {
+            let blocks: Vec<_> = next.arena.live.iter().map(|(p, b)| (*p, *b)).collect();
+            let _ = live_world::replace_stamp(&blocks, &extra_clear);
+            self.applied.clone_from(&next.arena.live);
         }
         self.r#match = Some(next);
         self.finish_cmd(format!("Map set to {map_name}"))
@@ -377,6 +380,7 @@ impl Runtime {
         presence::despawn_bots(world, &mut self.bots);
         npc::despawn_shopkeepers(world, &mut self.npc_anchors);
         crate::hologram::despawn(world, &mut self.holograms);
+        live_world::despawn_non_players(world);
     }
 
     pub fn set_bots(&mut self, fill: BotFillMode, count: u8, diff: BotDifficulty) -> String {
