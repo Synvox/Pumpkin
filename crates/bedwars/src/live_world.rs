@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use pumpkin_core::entity::item::ItemEntity;
 use pumpkin_core::entity::player::Player;
 use pumpkin_core::entity::{Entity, EntityBase};
+use pumpkin_core::net::java::CChunkData;
 use pumpkin_core::world::World;
 use pumpkin_data::data_component_impl::{DyedColorImpl, EquipmentSlot};
 use pumpkin_data::dimension::Dimension;
@@ -40,9 +41,11 @@ use crate::team::TeamColor;
 
 fn stamp_flags() -> BlockFlags {
     BlockFlags::NOTIFY_LISTENERS
+        | BlockFlags::FORCE_STATE
         | BlockFlags::SKIP_DROPS
         | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
         | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+        | BlockFlags::UPDATE_KNOWN_SHAPE
 }
 
 pub const NOON_TICK: i64 = 6000;
@@ -432,11 +435,35 @@ pub fn stamp_replacing(
     blocks: &[(BlockPos3, BwBlock)],
     extra_clear: &[BlockPos3],
 ) {
+    stamp_replacing_with(world, blocks, extra_clear, false);
+}
+
+/// Like [`stamp_replacing`], and drop saved region files so unloaded old-map chunks cannot reload.
+pub fn stamp_replacing_wiping_disk(
+    world: &Arc<World>,
+    blocks: &[(BlockPos3, BwBlock)],
+    extra_clear: &[BlockPos3],
+) {
+    stamp_replacing_with(world, blocks, extra_clear, true);
+}
+
+fn stamp_replacing_with(
+    world: &Arc<World>,
+    blocks: &[(BlockPos3, BwBlock)],
+    extra_clear: &[BlockPos3],
+    wipe_disk: bool,
+) {
+    despawn_non_players(world);
     let owned = replace_stamp(blocks, extra_clear);
+    if wipe_disk {
+        wipe_saved_chunk_files(world);
+    }
+    apply_void_stamp_loaded(world, &owned);
+    despawn_non_players(world);
     let world = world.clone();
     let level = world.level.clone();
     let _ = level.spawn_task(async move {
-        write_blocks(&world, &owned).await;
+        fetch_and_stamp_unloaded(&world, &owned).await;
     });
 }
 
@@ -521,32 +548,118 @@ pub fn despawn_non_players(world: &World) {
     ));
 }
 
-async fn write_blocks(world: &Arc<World>, blocks: &[(BlockPos3, BlockStateId)]) {
+fn solids_by_chunk(
+    blocks: &[(BlockPos3, BlockStateId)],
+) -> FxHashMap<(i32, i32), Vec<(BlockPos3, BlockStateId)>> {
+    let air = Block::AIR.default_state.id;
     let mut by_chunk: FxHashMap<(i32, i32), Vec<(BlockPos3, BlockStateId)>> = FxHashMap::default();
     for (pos, state) in blocks {
+        if *state == air {
+            continue;
+        }
         by_chunk
             .entry((pos.0 >> 4, pos.2 >> 4))
             .or_default()
             .push((*pos, *state));
     }
-    let mut keys: Vec<(i32, i32)> = by_chunk.keys().copied().collect();
-    // Lobby is at origin. Fetch nearest columns first so join and `/bw start`
-    // land on stamped ground instead of waiting on the far side of the map.
+    by_chunk
+}
+
+fn reset_chunk_keys(world: &World, blocks: &[(BlockPos3, BlockStateId)]) -> Vec<(i32, i32)> {
+    let mut keys: FxHashSet<(i32, i32)> = world
+        .level
+        .loaded_chunks
+        .iter()
+        .map(|entry| (entry.key().x, entry.key().y))
+        .collect();
+    for (pos, _) in blocks {
+        keys.insert((pos.0 >> 4, pos.2 >> 4));
+    }
+    let mut keys: Vec<(i32, i32)> = keys.into_iter().collect();
+    keys.sort_unstable_by_key(|(x, z)| x.saturating_mul(*x).saturating_add(z.saturating_mul(*z)));
+    keys
+}
+
+/// Section-level void then batch-stamp. Never walks the column with `set_block_state`.
+pub fn void_stamp_chunk(
+    chunk: &pumpkin_world::chunk::ChunkData,
+    cells: &[(BlockPos3, BlockStateId)],
+) {
+    chunk.fill_air();
+    if cells.is_empty() {
+        return;
+    }
+    chunk.set_blocks_batch(cells.iter().map(|(pos, state)| {
+        (
+            pos.0.rem_euclid(16) as usize,
+            pos.1,
+            pos.2.rem_euclid(16) as usize,
+            *state,
+        )
+    }));
+}
+
+fn rewrite_and_resend_chunk(world: &World, key: (i32, i32), cells: &[(BlockPos3, BlockStateId)]) {
+    let pos = Vector2::new(key.0, key.1);
+    let Some(chunk) = world.level.read_chunk_sync(&pos, |chunk| {
+        void_stamp_chunk(chunk, cells);
+        chunk.clone()
+    }) else {
+        return;
+    };
+    world.block_entities.remove(&pos);
+    world.level.chunks_with_scheduled_ticks.remove(&pos);
+    world.broadcast_to_chunk_except(pos, &[], &CChunkData(chunk.as_ref()));
+}
+
+fn apply_void_stamp_loaded(world: &World, blocks: &[(BlockPos3, BlockStateId)]) {
+    let by_chunk = solids_by_chunk(blocks);
+    for key in reset_chunk_keys(world, blocks) {
+        let cells = by_chunk.get(&key).map_or(&[][..], Vec::as_slice);
+        rewrite_and_resend_chunk(world, key, cells);
+    }
+}
+
+async fn fetch_and_stamp_unloaded(world: &Arc<World>, blocks: &[(BlockPos3, BlockStateId)]) {
+    let loaded: FxHashSet<(i32, i32)> = world
+        .level
+        .loaded_chunks
+        .iter()
+        .map(|entry| (entry.key().x, entry.key().y))
+        .collect();
+    let by_chunk = solids_by_chunk(blocks);
+    let mut keys: Vec<(i32, i32)> = by_chunk
+        .keys()
+        .copied()
+        .filter(|key| !loaded.contains(key))
+        .collect();
     keys.sort_unstable_by_key(|(x, z)| x.saturating_mul(*x).saturating_add(z.saturating_mul(*z)));
     for key in keys {
         world
             .level
             .get_or_fetch_chunk(Vector2::new(key.0, key.1), |_| ())
             .await;
-        let Some(placed) = by_chunk.remove(&key) else {
+        let cells = by_chunk.get(&key).map_or(&[][..], Vec::as_slice);
+        rewrite_and_resend_chunk(world, key, cells);
+    }
+}
+
+fn wipe_saved_chunk_files(world: &World) {
+    let folder = world.level.level_folder.as_ref();
+    for dir in [
+        &folder.region_folder,
+        &folder.entities_folder,
+        &folder.poi_folder,
+    ] {
+        if !dir.exists() {
             continue;
-        };
-        for (pos, state) in placed {
-            world.set_block_state(
-                &BlockPos(Vector3::new(pos.0, pos.1, pos.2)),
-                state,
-                stamp_flags(),
-            );
+        }
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => info!(
+                "Bedwars: cleared {} so old map chunks cannot reload",
+                dir.display()
+            ),
+            Err(err) => warn!("Bedwars: failed to clear {}: {err}", dir.display()),
         }
     }
 }
@@ -907,6 +1020,63 @@ mod tests {
         let mut ctx = ChunkDecorationContext::new(&mut chunk, 1);
         ArenaDecorator.decorate(&mut ctx);
         chunk.get_block_state(&Vector3::new(x, y, z))
+    }
+
+    fn sand() -> BlockStateId {
+        Block::SAND.default_state.id
+    }
+
+    #[test]
+    fn void_stamp_clears_fallen_sand_and_untracked_blocks() {
+        let chunk = pumpkin_world::chunk::ChunkData::empty(0, 0);
+        chunk.set_block_absolute_y(
+            10,
+            70,
+            10,
+            Block::from_name("red_wool").unwrap().default_state.id,
+        );
+        chunk.set_block_absolute_y(10, 40, 10, sand());
+        chunk.set_block_absolute_y(12, 55, 12, Block::STONE.default_state.id);
+        let started = std::time::Instant::now();
+        let blue = Block::from_name("blue_wool").unwrap().default_state.id;
+        void_stamp_chunk(&chunk, &[((4, 71, 4), blue)]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "map switch must void the chunk in one shot, not walk set_block_state"
+        );
+        assert_eq!(
+            chunk.section.get_block_absolute_y(10, 70, 10),
+            Some(Block::AIR.default_state.id),
+            "old stamp wool must be gone"
+        );
+        assert_eq!(
+            chunk.section.get_block_absolute_y(10, 40, 10),
+            Some(Block::AIR.default_state.id),
+            "sand that fell below the stamp must be gone"
+        );
+        assert_eq!(
+            chunk.section.get_block_absolute_y(12, 55, 12),
+            Some(Block::AIR.default_state.id),
+            "untracked leftover in the arena chunk must be gone"
+        );
+        assert_eq!(
+            chunk.section.get_block_absolute_y(4, 71, 4),
+            Some(blue),
+            "new map block must stamp after the void"
+        );
+    }
+
+    #[test]
+    fn void_stamp_writes_new_map_into_the_same_chunk() {
+        let chunk = pumpkin_world::chunk::ChunkData::empty(0, 0);
+        chunk.set_block_absolute_y(4, 70, 4, sand());
+        let blue = Block::from_name("blue_wool").unwrap().default_state.id;
+        void_stamp_chunk(&chunk, &[((4, 71, 4), blue)]);
+        assert_eq!(
+            chunk.section.get_block_absolute_y(4, 70, 4),
+            Some(Block::AIR.default_state.id)
+        );
+        assert_eq!(chunk.section.get_block_absolute_y(4, 71, 4), Some(blue));
     }
 
     #[test]

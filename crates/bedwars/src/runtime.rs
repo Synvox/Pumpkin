@@ -359,7 +359,7 @@ impl Runtime {
             live_world::install_void_generator(world);
             live_world::ensure_spawn_footing(&mut next.arena, &next.map);
             let blocks: Vec<_> = next.arena.live.iter().map(|(p, b)| (*p, *b)).collect();
-            live_world::stamp_replacing(world, &blocks, &extra_clear);
+            live_world::stamp_replacing_wiping_disk(world, &blocks, &extra_clear);
             live_world::request_playable_chunks(world, &next.map);
             self.applied.clone_from(&next.arena.live);
             let lobby = live_world::safe_spawn(&next.arena, next.map.lobby);
