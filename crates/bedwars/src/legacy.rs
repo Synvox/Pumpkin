@@ -148,6 +148,14 @@ pub fn convert_name(id: u16, meta: u8) -> &'static str {
         22 => "lapis_block",
         24 => "sandstone",
         26 => "red_bed",
+        31 => match m {
+            2 => "fern",
+            0 => "dead_bush",
+            _ => "short_grass",
+        },
+        32 => "dead_bush",
+        37 => "dandelion",
+        38 => flower_name(m),
         35 => WOOL_NAMES[m.min(15)],
         41 => "gold_block",
         42 => "iron_block",
@@ -158,13 +166,18 @@ pub fn convert_name(id: u16, meta: u8) -> &'static str {
         47 => "bookshelf",
         48 => "mossy_cobblestone",
         49 => "obsidian",
+        50 => "torch",
         53 => "oak_stairs",
         54 => "chest",
         56 => "diamond_ore",
         57 => "diamond_block",
         58 => "crafting_table",
+        63 => "oak_sign",
         65 => "ladder",
         67 => "cobblestone_stairs",
+        68 => "oak_wall_sign",
+        69 => "lever",
+        77 => "stone_button",
         79 => "ice",
         80 => "snow_block",
         82 => "clay",
@@ -172,6 +185,7 @@ pub fn convert_name(id: u16, meta: u8) -> &'static str {
         87 => "netherrack",
         88 => "soul_sand",
         89 => "glowstone",
+        106 => "vine",
         121 => "end_stone",
         95 => GLASS_NAMES[m.min(15)],
         98 => match m {
@@ -194,11 +208,16 @@ pub fn convert_name(id: u16, meta: u8) -> &'static str {
         },
         129 => "emerald_ore",
         130 => "ender_chest",
+        131 => "tripwire_hook",
+        132 => "tripwire",
         133 => "emerald_block",
         134 => "spruce_stairs",
         135 => "birch_stairs",
         136 => "jungle_stairs",
         139 => "cobblestone_wall",
+        140 => "flower_pot",
+        143 => "oak_button",
+        144 => skull_name(m),
         155 => "quartz_block",
         156 => "quartz_stairs",
         159 => TERRACOTTA_NAMES[m.min(15)],
@@ -232,10 +251,49 @@ pub fn convert_name(id: u16, meta: u8) -> &'static str {
         172 => "terracotta",
         173 => "coal_block",
         174 => "packed_ice",
+        175 => double_plant_name(m),
+        176 => "white_banner",
+        177 => "white_wall_banner",
         179 => "red_sandstone",
         181 => "red_sandstone",
         182 => "red_sandstone_slab",
         _ => "stone",
+    }
+}
+
+const fn flower_name(meta: usize) -> &'static str {
+    match meta {
+        1 => "blue_orchid",
+        2 => "allium",
+        3 => "azure_bluet",
+        4 => "red_tulip",
+        5 => "orange_tulip",
+        6 => "white_tulip",
+        7 => "pink_tulip",
+        8 => "oxeye_daisy",
+        _ => "poppy",
+    }
+}
+
+const fn skull_name(meta: usize) -> &'static str {
+    match meta & 7 {
+        1 => "wither_skeleton_skull",
+        2 => "zombie_head",
+        3 => "player_head",
+        4 => "creeper_head",
+        5 => "dragon_head",
+        _ => "skeleton_skull",
+    }
+}
+
+const fn double_plant_name(meta: usize) -> &'static str {
+    match meta & 7 {
+        1 => "lilac",
+        2 => "tall_grass",
+        3 => "large_fern",
+        4 => "rose_bush",
+        5 => "peony",
+        _ => "sunflower",
     }
 }
 
@@ -424,5 +482,45 @@ mod tests {
         assert_eq!(Block::from_state_id(glass).name, "yellow_stained_glass");
         let end = convert_state(END_STONE_ID, 0);
         assert_eq!(Block::from_state_id(end).name, "end_stone");
+    }
+
+    #[test]
+    fn tripwire_hook_is_not_stone() {
+        assert_eq!(convert_name(131, 0), "tripwire_hook");
+        let state = convert_state(131, 0);
+        assert_ne!(state, Block::STONE.default_state.id);
+        assert_eq!(Block::from_state_id(state).name, "tripwire_hook");
+        let mapped = to_bw_block(131, 0);
+        let BwBlock::Map(id) = mapped else {
+            panic!("legacy 131 must stay a map prop, not a full cube, got {mapped:?}");
+        };
+        let props = BlockStateId::new_or_air(id).to_state();
+        assert!(!props.is_full_cube() && !props.is_suffocating());
+    }
+
+    #[test]
+    fn decorative_1_8_props_are_not_stone() {
+        for (id, meta, name) in [
+            (69, 0, "lever"),
+            (77, 0, "stone_button"),
+            (106, 0, "vine"),
+            (132, 0, "tripwire"),
+            (140, 0, "flower_pot"),
+            (143, 0, "oak_button"),
+            (144, 0, "skeleton_skull"),
+            (176, 0, "white_banner"),
+            (177, 0, "white_wall_banner"),
+            (31, 1, "short_grass"),
+            (32, 0, "dead_bush"),
+            (37, 0, "dandelion"),
+            (175, 0, "sunflower"),
+        ] {
+            assert_eq!(convert_name(id, meta), name, "legacy {id}");
+            assert_ne!(
+                convert_state(id, meta),
+                Block::STONE.default_state.id,
+                "legacy {id} ({name}) must not fall through to stone"
+            );
+        }
     }
 }

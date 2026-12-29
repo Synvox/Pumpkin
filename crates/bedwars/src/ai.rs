@@ -983,6 +983,11 @@ fn occupies_headroom(block: BwBlock) -> bool {
         return false;
     }
     if let Some(name) = map_block_name(block) {
+        // Hooks are not a floor, but they fill the cell. Treating them as thin
+        // lets bots snap onto Eastwood's oak window ledge under a y+2 hook.
+        if name.contains("tripwire") {
+            return true;
+        }
         return !is_thin_prop(name);
     }
     true

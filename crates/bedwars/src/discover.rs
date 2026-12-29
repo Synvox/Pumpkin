@@ -123,13 +123,13 @@ pub fn snap_shared_gens(map: &mut MapConfig, arena: &mut Arena) {
     }
 }
 
-/// Solid floor, passable feet (air, carpet, slab, sign), air at head, not a 1-wide hole.
+/// Solid floor, passable feet and head (air, carpet, tripwire hook, sign), not a 1-wide hole.
 #[must_use]
 pub fn is_standing_pad(arena: &Arena, x: i32, y: i32, z: i32) -> bool {
     if !arena.solid((x, y - 1, z)) {
         return false;
     }
-    if !is_passable_cover(arena.get((x, y, z))) || !arena.get((x, y + 1, z)).is_air() {
+    if !is_passable_cover(arena.get((x, y, z))) || !is_passable_cover(arena.get((x, y + 1, z))) {
         return false;
     }
     if arena.get((x, y - 1, z)).is_bed() {
@@ -601,6 +601,31 @@ mod tests {
                 .id
                 .as_u16(),
         )
+    }
+
+    #[test]
+    fn standing_pad_allows_tripwire_hook_at_head() {
+        let hook = crate::legacy::to_bw_block(131, 0);
+        assert!(
+            matches!(hook, BwBlock::Map(_)),
+            "legacy 131 must not become stone, got {hook:?}"
+        );
+        let mut blocks = FxHashMap::default();
+        blocks.insert((6, 65, 70), BwBlock::Glass(TeamColor::Red));
+        blocks.insert((6, 67, 70), hook);
+        let arena = Arena::new(blocks, 40);
+        assert!(
+            is_standing_pad(&arena, 6, 66, 70),
+            "Eastwood Red upgrades have a tripwire hook at head height"
+        );
+        let mut stone_head = FxHashMap::default();
+        stone_head.insert((6, 65, 70), BwBlock::Sandstone);
+        stone_head.insert((6, 67, 70), BwBlock::Sandstone);
+        let blocked = Arena::new(stone_head, 40);
+        assert!(
+            !is_standing_pad(&blocked, 6, 66, 70),
+            "a full cube at head is still not a standing pad"
+        );
     }
 
     #[test]
