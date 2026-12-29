@@ -30,6 +30,12 @@ pub const JUMP_VY: f64 = 0.42;
 pub const PLAYER_WIDTH: f64 = 0.6;
 pub const PLAYER_HEIGHT: f64 = 1.8;
 const HALF_W: f64 = PLAYER_WIDTH / 2.0;
+/// Carpet collision height (1/16). Never treat carpet as a full-cube ledge.
+const CARPET_HEIGHT: f64 = 0.0625;
+/// Vanilla step-up. A ceiling two blocks up is not a floor.
+const MAX_STEP_UP: f64 = 1.01;
+const LAND_BELOW: f64 = 0.51;
+const LAND_ABOVE: f64 = 0.35;
 const DEFEND_RANGE: f64 = 14.0;
 const IDLE_LIMIT: u32 = 40;
 
@@ -878,9 +884,17 @@ struct Step {
     bridge: bool,
 }
 
+fn is_stair(block: BwBlock) -> bool {
+    map_block_name(block).is_some_and(|name| name.contains("stair"))
+}
+
+fn walkable_body(block: BwBlock) -> bool {
+    !occupies_headroom(block) || is_stair(block)
+}
+
 fn body_clear(arena: &Arena, x: i32, feet_y: i32, z: i32) -> bool {
     let body = feet_y + 1;
-    arena.get((x, body, z)).is_air() && arena.get((x, body + 1, z)).is_air()
+    walkable_body(arena.get((x, body, z))) && walkable_body(arena.get((x, body + 1, z)))
 }
 
 /// True if the 0.6×1.8 player AABB at `(x,y,z)` overlaps any solid block.
@@ -919,13 +933,48 @@ pub fn aabb_blocked(arena: &Arena, x: f64, y: f64, z: f64) -> bool {
     aabb_blocked_from(arena, x, y, z, PLAYER_HEIGHT)
 }
 
+fn map_block_name(block: BwBlock) -> Option<&'static str> {
+    if let BwBlock::Map(id) = block {
+        Some(pumpkin_data::Block::from_state_id(pumpkin_data::BlockStateId::new_or_air(id)).name)
+    } else {
+        None
+    }
+}
+
+fn is_carpet(block: BwBlock) -> bool {
+    map_block_name(block).is_some_and(|name| name.contains("carpet"))
+}
+
+fn is_thin_prop(name: &str) -> bool {
+    name.contains("carpet")
+        || name.contains("torch")
+        || name.contains("flower")
+        || name.contains("button")
+        || name.contains("pressure")
+        || name.contains("sign")
+        || name.contains("banner")
+        || name.contains("chain")
+        || name.contains("rail")
+        || name.contains("tripwire")
+        || name.contains("redstone_wire")
+}
+
+/// True if this cell blocks a 1.8-tall jump (slabs, stairs, full cubes). Carpet does not.
+fn occupies_headroom(block: BwBlock) -> bool {
+    if block.is_air() {
+        return false;
+    }
+    if let Some(name) = map_block_name(block) {
+        return !is_thin_prop(name);
+    }
+    true
+}
+
 fn collision_solid(block: BwBlock) -> bool {
     if block.is_air() {
         return false;
     }
-    if let BwBlock::Map(id) = block {
-        let name =
-            pumpkin_data::Block::from_state_id(pumpkin_data::BlockStateId::new_or_air(id)).name;
+    if let Some(name) = map_block_name(block) {
         let skip = name.contains("stair")
             || name.contains("slab")
             || name.contains("carpet")
@@ -949,7 +998,55 @@ fn collision_solid(block: BwBlock) -> bool {
     true
 }
 
-/// Highest solid top under the 0.6-wide feet AABB, if any.
+/// Standable surface top. Carpet is 1/16; ceilings two blocks up are ignored by callers.
+fn support_top(block: BwBlock, by: i32) -> Option<f64> {
+    if block.is_air() {
+        return None;
+    }
+    if is_carpet(block) {
+        return Some(f64::from(by) + CARPET_HEIGHT);
+    }
+    if let Some(name) = map_block_name(block) {
+        if is_thin_prop(name) {
+            return None;
+        }
+        // Stairs are walk-through for the AABB; stand on the block below.
+        if name.contains("stair") {
+            return None;
+        }
+    }
+    Some(f64::from(by + 1))
+}
+
+fn aabb_occupies_from(arena: &Arena, x: f64, y: f64, z: f64, height: f64) -> bool {
+    let min_x = (x - HALF_W).floor() as i32;
+    let max_x = (x + HALF_W - 1e-6).floor() as i32;
+    let min_y = y.floor() as i32;
+    let max_y = (y + height - 1e-6).floor() as i32;
+    let min_z = (z - HALF_W).floor() as i32;
+    let max_z = (z + HALF_W - 1e-6).floor() as i32;
+    for bx in min_x..=max_x {
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                if occupies_headroom(arena.get((bx, by, bz))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn head_blocked(arena: &Arena, x: f64, y: f64, z: f64) -> bool {
+    aabb_occupies_from(arena, x, y + 1.0, z, PLAYER_HEIGHT - 1.0)
+}
+
+/// Headroom for a 1-block jump from `(x,y,z)`. Ignores walk-through stairs at the feet.
+fn jump_clear(arena: &Arena, x: f64, y: f64, z: f64) -> bool {
+    !head_blocked(arena, x, y + 1.0, z) && !aabb_blocked(arena, x, y + 1.0, z)
+}
+
+/// Highest standable top under the 0.6-wide feet AABB, ignoring ceilings above a 1-block step.
 #[must_use]
 pub fn aabb_ground_y(arena: &Arena, x: f64, y: f64, z: f64) -> Option<f64> {
     let min_x = (x - HALF_W).floor() as i32;
@@ -957,12 +1054,14 @@ pub fn aabb_ground_y(arena: &Arena, x: f64, y: f64, z: f64) -> Option<f64> {
     let min_z = (z - HALF_W).floor() as i32;
     let max_z = (z + HALF_W - 1e-6).floor() as i32;
     let feet = (y - 0.001).floor() as i32;
+    let max_top = y + MAX_STEP_UP;
     let mut top: Option<f64> = None;
     for bx in min_x..=max_x {
         for bz in min_z..=max_z {
             for by in (feet.saturating_sub(2)..=feet.saturating_add(1)).rev() {
-                if arena.solid((bx, by, bz)) {
-                    let t = f64::from(by + 1);
+                if let Some(t) = support_top(arena.get((bx, by, bz)), by)
+                    && t <= max_top
+                {
                     top = Some(top.map_or(t, |u| u.max(t)));
                     break;
                 }
@@ -970,6 +1069,41 @@ pub fn aabb_ground_y(arena: &Arena, x: f64, y: f64, z: f64) -> Option<f64> {
         }
     }
     top
+}
+
+/// One physics tick of vertical motion. `vy` is a single jump impulse while grounded;
+/// a ceiling zeros upward speed without teleporting onto the roof.
+#[must_use]
+pub fn apply_vertical(arena: &Arena, x: f64, mut y: f64, z: f64, mut vy: f64) -> (f64, f64, bool) {
+    let next_y = y + vy;
+    if vy > 0.0 && head_blocked(arena, x, next_y, z) {
+        vy = 0.0;
+    } else {
+        y = next_y;
+    }
+    vy = ((vy - GRAVITY) * DRAG_Y).clamp(-3.92, 8.0);
+    settle_on_ground(arena, x, y, z, vy)
+}
+
+fn settle_on_ground(arena: &Arena, x: f64, y: f64, z: f64, vy: f64) -> (f64, f64, bool) {
+    if vy <= 0.0
+        && let Some(top) = aabb_ground_y(arena, x, y, z)
+        && y <= top + LAND_ABOVE
+        && y + LAND_BELOW >= top
+    {
+        return (top, 0.0, true);
+    }
+    if vy <= 0.0
+        && aabb_overlaps_solid(arena, x, y, z)
+        && let Some(top) = aabb_ground_y(arena, x, y + 1.0, z)
+        && top > y
+        && top <= y + MAX_STEP_UP
+        && !head_blocked(arena, x, top, z)
+        && !aabb_blocked(arena, x, top, z)
+    {
+        return (top, 0.0, true);
+    }
+    (y, vy, false)
 }
 
 /// Layer-1 Hypixel bed shell: the 8 blocks covering both halves' exposed faces + tops.
@@ -1126,7 +1260,7 @@ fn choose_step(
     if dist_xz < 0.35 {
         if dest.1 > y + PILLAR_UP {
             let pillar = (bx0, cur_y, bz0);
-            if arena.get(pillar).is_air() {
+            if arena.get(pillar).is_air() && jump_clear(arena, x, y, z) {
                 return Some(Step {
                     x,
                     y,
@@ -1137,7 +1271,10 @@ fn choose_step(
                     bridge: false,
                 });
             }
-            if arena.solid(pillar) && body_clear(arena, bx0, cur_y, bz0) {
+            if arena.solid(pillar)
+                && body_clear(arena, bx0, cur_y, bz0)
+                && jump_clear(arena, x, y, z)
+            {
                 return Some(Step {
                     x,
                     y,
@@ -1154,7 +1291,10 @@ fn choose_step(
 
     if dest_stand > cur_y + 1 {
         let pillar = (bx0, cur_y, bz0);
-        if arena.get(pillar).is_air() && body_clear(arena, bx0, cur_y, bz0) {
+        if arena.get(pillar).is_air()
+            && body_clear(arena, bx0, cur_y, bz0)
+            && jump_clear(arena, x, y, z)
+        {
             return Some(Step {
                 x,
                 y,
@@ -1165,7 +1305,7 @@ fn choose_step(
                 bridge: false,
             });
         }
-        if arena.solid(pillar) && body_clear(arena, bx0, cur_y, bz0) {
+        if arena.solid(pillar) && body_clear(arena, bx0, cur_y, bz0) && jump_clear(arena, x, y, z) {
             return Some(Step {
                 x,
                 y,
@@ -1287,11 +1427,15 @@ fn player_placed_in_body(arena: &Arena, bx: i32, cur_y: i32, bz: i32) -> Option<
 
 fn walkable(arena: &Arena, nx: f64, y: f64, nz: f64, bx: i32, bz: i32, cur_y: i32) -> Option<Step> {
     let feet_y = cur_y - 1;
-    if arena.solid((bx, feet_y, bz)) && body_clear(arena, bx, feet_y, bz) {
+    if support_top(arena.get((bx, feet_y, bz)), feet_y).is_some()
+        && body_clear(arena, bx, feet_y, bz)
+    {
         if !aabb_blocked(arena, nx, y, nz) && aabb_ground_y(arena, nx, y, nz).is_some() {
             return Some(xz_step(nx, y, nz));
         }
-        if !aabb_blocked(arena, nx, y + 1.0, nz) && aabb_ground_y(arena, nx, y + 1.0, nz).is_some()
+        if jump_clear(arena, nx, y, nz)
+            && !aabb_blocked(arena, nx, y + 1.0, nz)
+            && aabb_ground_y(arena, nx, y + 1.0, nz).is_some()
         {
             return Some(Step {
                 x: nx,
@@ -1305,7 +1449,10 @@ fn walkable(arena: &Arena, nx: f64, y: f64, nz: f64, bx: i32, bz: i32, cur_y: i3
         }
         return None;
     }
-    if arena.solid((bx, feet_y + 1, bz)) && body_clear(arena, bx, feet_y + 1, bz) {
+    if occupies_headroom(arena.get((bx, feet_y + 1, bz)))
+        && body_clear(arena, bx, feet_y + 1, bz)
+        && jump_clear(arena, nx, y, nz)
+    {
         return Some(Step {
             x: nx,
             y,
@@ -1318,7 +1465,7 @@ fn walkable(arena: &Arena, nx: f64, y: f64, nz: f64, bx: i32, bz: i32, cur_y: i3
     }
     for drop in 1..=SAFE_DROP {
         let fy = feet_y - drop;
-        if arena.solid((bx, fy, bz)) && body_clear(arena, bx, fy, bz) {
+        if support_top(arena.get((bx, fy, bz)), fy).is_some() && body_clear(arena, bx, fy, bz) {
             if aabb_blocked(arena, nx, y, nz) {
                 return None;
             }
@@ -1415,7 +1562,7 @@ fn move_towards_ex(
         }
         m.players[i].face_walk(travel_dx, travel_dz);
     }
-    if step.jump && m.players[i].on_ground {
+    if step.jump && m.players[i].on_ground && jump_clear(&m.arena, from.0, from.1, from.2) {
         m.players[i].vy = JUMP_VY;
         m.players[i].on_ground = false;
     }
@@ -1558,19 +1705,10 @@ mod tests {
         let mut vy = 0.0;
         let mut on_ground;
         for _ in 0..ticks {
-            pos.1 += vy;
-            vy = ((vy - GRAVITY) * DRAG_Y).clamp(-3.92, 8.0);
-            if let Some(top) = aabb_ground_y(arena, pos.0, pos.1, pos.2) {
-                if vy <= 0.0 && pos.1 <= top + 0.35 {
-                    pos.1 = top;
-                    vy = 0.0;
-                    on_ground = true;
-                } else {
-                    on_ground = false;
-                }
-            } else {
-                on_ground = false;
-            }
+            let settled = apply_vertical(arena, pos.0, pos.1, pos.2, vy);
+            pos.1 = settled.0;
+            vy = settled.1;
+            on_ground = settled.2;
             if !on_ground && vy < 0.0 && aabb_ground_y(arena, pos.0, pos.1, pos.2).is_none() {
                 continue;
             }
@@ -1581,11 +1719,13 @@ mod tests {
                 arena.set_player_block(block, BwBlock::Wool(TeamColor::Red));
                 continue;
             }
-            if step.jump && on_ground {
+            if step.jump && on_ground && jump_clear(arena, pos.0, pos.1, pos.2) {
                 vy = JUMP_VY;
             }
             if !aabb_blocked(arena, step.x, pos.1, step.z)
-                && (step.jump || aabb_ground_y(arena, step.x, pos.1, step.z).is_some())
+                && (step.jump
+                    || !on_ground
+                    || aabb_ground_y(arena, step.x, pos.1, step.z).is_some())
             {
                 pos.0 = step.x;
                 pos.2 = step.z;
@@ -1638,6 +1778,96 @@ mod tests {
             pos.0 > 3.8,
             "should move onto the higher blocks, x={}",
             pos.0
+        );
+    }
+
+    fn red_carpet() -> BwBlock {
+        BwBlock::Map(
+            pumpkin_data::Block::from_name("red_carpet")
+                .expect("red_carpet")
+                .default_state
+                .id
+                .as_u16(),
+        )
+    }
+
+    /// Eastwood-like shop alcove: floor 65, carpet at 66, roof at 68, open toward -Z.
+    fn shop_alcove() -> Arena {
+        let mut blocks = FxHashMap::default();
+        let carpet = red_carpet();
+        for x in -8..=8 {
+            for z in 54..=72 {
+                blocks.insert((x, 65, z), BwBlock::Sandstone);
+            }
+            for z in 68..=72 {
+                blocks.insert((x, 66, z), carpet);
+                blocks.insert((x, 68, z), BwBlock::Sandstone);
+            }
+            for y in 66..=67 {
+                blocks.insert((x, y, 72), BwBlock::Sandstone);
+            }
+        }
+        for z in 68..=72 {
+            for y in 66..=67 {
+                blocks.insert((-8, y, z), BwBlock::Sandstone);
+                blocks.insert((8, y, z), BwBlock::Sandstone);
+            }
+        }
+        Arena::new(blocks, 0)
+    }
+
+    #[test]
+    fn carpet_under_alcove_roof_does_not_snap_onto_roof() {
+        let arena = shop_alcove();
+        let shop = (-5.5, 66.0, 70.5);
+        let (y, vy, on_ground) = apply_vertical(&arena, shop.0, shop.1, shop.2, 0.0);
+        assert!(on_ground, "must stay grounded in the shop");
+        assert!(
+            y < 66.2,
+            "carpet is 1/16, not a full cube; y={y} would be the roof path"
+        );
+        assert!(vy.abs() < 1e-6);
+
+        let mut y = 66.0;
+        let mut vy = JUMP_VY;
+        let mut max_y = y;
+        for _ in 0..20 {
+            let step = apply_vertical(&arena, shop.0, y, shop.2, vy);
+            y = step.0;
+            vy = step.1;
+            max_y = max_y.max(y);
+        }
+        assert!(
+            max_y < 67.0,
+            "jump/ceiling must not mount the roof, max_y={max_y}"
+        );
+        assert!(y < 66.2, "must land back on the alcove floor, y={y}");
+    }
+
+    #[test]
+    fn walks_out_of_roofed_shop_without_jumping() {
+        let mut arena = shop_alcove();
+        let shop = (-5.5, 66.0, 70.5);
+        let bed = (0.5, 66.0, 55.5);
+        let step = choose_step(&arena, shop, bed, 0.25, 0.085, true).expect("path out of shop");
+        assert!(
+            !step.jump,
+            "carpet is not a 1-block ledge, got jump step {step:?}"
+        );
+        assert!(
+            (step.y - 66.0).abs() < 0.01,
+            "Y is gravity-owned, got y={}",
+            step.y
+        );
+        let pos = follow(&mut arena, shop, bed, 200);
+        assert!(
+            pos.1 < 67.0,
+            "must leave the shop at floor level, not on the roof y={}",
+            pos.1
+        );
+        assert!(
+            pos.2 < 66.0,
+            "should walk toward the bed at z=55.5, ended at {pos:?}"
         );
     }
 
@@ -1754,8 +1984,25 @@ mod tests {
             return;
         }
         let (map, mut arena) = crate::map::resolve_map("dreamgrove", dir);
-        let dest = (map.blue.bed.x, map.blue.bed.y + 1.0, map.blue.bed.z);
-        let start = map.red.spawn.xyz();
+        let stand = |team: TeamColor| {
+            arena
+                .live
+                .iter()
+                .find(|(_, block)| block.bed_team() == Some(team))
+                .map(|(pos, _)| {
+                    (
+                        f64::from(pos.0) + 0.5,
+                        f64::from(pos.1) + 1.0,
+                        f64::from(pos.2) + 0.5,
+                    )
+                })
+        };
+        let start = stand(TeamColor::Red).unwrap_or(map.red.spawn.xyz());
+        let dest = stand(TeamColor::Blue).unwrap_or((
+            map.blue.bed.x,
+            map.blue.bed.y + 1.0,
+            map.blue.bed.z,
+        ));
         let start_d = (start.0 - dest.0).hypot(start.2 - dest.2);
         let pos = follow(&mut arena, start, dest, 12_000);
         let end_d = (pos.0 - dest.0).hypot(pos.2 - dest.2);

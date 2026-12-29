@@ -399,14 +399,16 @@ impl BwMatch {
             }
             if self.players[i].bot {
                 self.players[i].x += self.players[i].vx;
-                self.players[i].y += self.players[i].vy;
                 self.players[i].z += self.players[i].vz;
                 self.players[i].vx *= 0.6;
                 self.players[i].vz *= 0.6;
-                self.players[i].vy = ((self.players[i].vy - crate::ai::GRAVITY)
-                    * crate::ai::DRAG_Y)
-                    .clamp(-3.92, 8.0);
-                self.stand_on_ground(i);
+                let p = &self.players[i];
+                let (y, vy, on_ground) =
+                    crate::ai::apply_vertical(&self.arena, p.x, p.y, p.z, p.vy);
+                let p = &mut self.players[i];
+                p.y = y;
+                p.vy = vy;
+                p.on_ground = on_ground;
             }
             let at_base = self.near_own_base(i);
             let heal = self.teams[self.players[i].team.id() as usize]
@@ -419,29 +421,6 @@ impl BwMatch {
             }
             self.players[i].tick_effects();
         }
-    }
-
-    fn stand_on_ground(&mut self, idx: usize) {
-        let p = &mut self.players[idx];
-        if let Some(top) = crate::ai::aabb_ground_y(&self.arena, p.x, p.y, p.z)
-            && p.vy <= 0.0
-            && p.y <= top + 0.35
-        {
-            p.y = top;
-            p.vy = 0.0;
-            p.on_ground = true;
-            return;
-        }
-        if p.vy <= 0.0
-            && crate::ai::aabb_overlaps_solid(&self.arena, p.x, p.y, p.z)
-            && let Some(top) = crate::ai::aabb_ground_y(&self.arena, p.x, p.y + 1.0, p.z)
-        {
-            p.y = top;
-            p.vy = 0.0;
-            p.on_ground = true;
-            return;
-        }
-        p.on_ground = false;
     }
 
     fn near_own_base(&self, idx: usize) -> bool {
@@ -1755,6 +1734,300 @@ mod tests {
         assert!(
             m.players.iter().any(|p| p.bot && p.iron_picked > 0),
             "bots must pick up forge iron"
+        );
+    }
+
+    fn block_label(block: BwBlock) -> String {
+        if let BwBlock::Map(id) = block {
+            pumpkin_data::Block::from_state_id(pumpkin_data::BlockStateId::new_or_air(id))
+                .name
+                .to_string()
+        } else {
+            format!("{block:?}")
+        }
+    }
+
+    fn column_dump(arena: &crate::arena::Arena, x: f64, y: f64, z: f64) -> String {
+        let bx = x.floor() as i32;
+        let by = y.round() as i32;
+        let bz = z.floor() as i32;
+        let mut parts = Vec::new();
+        for dy in -1..=4 {
+            let yy = by + dy;
+            parts.push(format!("y{yy}={}", block_label(arena.get((bx, yy, bz)))));
+        }
+        format!("({bx},{bz}) {}", parts.join(" "))
+    }
+
+    #[test]
+    fn eastwood_bots_leave_shop_at_floor_without_roof_float() {
+        const TICKS: u32 = 2_400;
+        const ISLAND: f64 = 16.0;
+        const ALCOVE: f64 = 5.5;
+        const ALCOVE_ABOVE: f64 = 2.45;
+        const ISLAND_ABOVE: f64 = 3.05;
+        const MAX_JUMP_UP: u32 = 10;
+        let dir = std::path::Path::new("/tmp/bedwars-maps/eastwood");
+        assert!(
+            dir.join("region").is_dir(),
+            "needs the fetched Eastwood Anvil world at {}/region",
+            dir.display()
+        );
+        let map = crate::map::MapConfig::bundled("eastwood").expect("bundled eastwood");
+        assert!(
+            map.annotated,
+            "Studio playtest uses annotated Eastwood pads"
+        );
+        assert_eq!(
+            (map.red.shop.x, map.red.shop.y, map.red.shop.z),
+            (-5.5, 66.0, 70.5)
+        );
+        assert_eq!(
+            (map.red.spawn.x, map.red.spawn.y, map.red.spawn.z),
+            (0.5, 66.0, 67.5)
+        );
+        let mut arena = crate::anvil::try_load_arena(dir, &map).expect("eastwood anvil");
+        arena.void_y = map.void_y;
+        assert!(
+            arena.live.len() > 1_000,
+            "must load the real Eastwood stamp, cells={}",
+            arena.live.len()
+        );
+        let mut cfg = BedwarsConfig::default();
+        cfg.bot_fill = BotFillMode::Fill;
+        cfg.bot_difficulty = BotDifficulty::Hard;
+        let mut m = BwMatch::new(map, arena, cfg);
+        m.start();
+        let n = m.players.len();
+        assert_eq!(n, 16, "Fill must seat 16 bots");
+        for p in &m.players {
+            let spawn = m.map.team(p.team).spawn;
+            assert_eq!(
+                (p.x, p.y, p.z),
+                (spawn.x, spawn.y, spawn.z),
+                "{} must spawn on team.spawn",
+                p.name
+            );
+        }
+
+        let mut left_shop_floor = vec![false; n];
+        let mut max_y_alcove = vec![f64::NEG_INFINITY; n];
+        let mut max_y_island = vec![f64::NEG_INFINITY; n];
+        let mut max_y_grounded = vec![f64::NEG_INFINITY; n];
+        let mut lev_streak = vec![0u32; n];
+        let mut max_lev = vec![0u32; n];
+        eprintln!(
+            "eastwood red shop {}",
+            column_dump(
+                &m.arena,
+                m.map.red.shop.x,
+                m.map.red.shop.y,
+                m.map.red.shop.z
+            )
+        );
+
+        for tick in 0..TICKS {
+            m.tick_once();
+            for (i, p) in m.players.iter().enumerate() {
+                if !p.bot || !p.is_alive() {
+                    continue;
+                }
+                let spawn = m.map.team(p.team).spawn;
+                let shop = m.map.team(p.team).shop;
+                let upgrades = m.map.team(p.team).upgrades;
+                let bed = m.map.team(p.team).bed;
+                let on_island = (p.x - spawn.x).hypot(p.z - spawn.z) < ISLAND;
+                let in_alcove = (p.x - shop.x).hypot(p.z - shop.z) < ALCOVE
+                    || (p.x - upgrades.x).hypot(p.z - upgrades.z) < ALCOVE;
+                if on_island {
+                    max_y_island[i] = max_y_island[i].max(p.y);
+                    if p.on_ground {
+                        max_y_grounded[i] = max_y_grounded[i].max(p.y);
+                        assert!(
+                            p.y <= spawn.y + ISLAND_ABOVE,
+                            "tick {tick} {} standing on the base roof at ({:.2},{:.2},{:.2}) spawn_y={} {}",
+                            p.name,
+                            p.x,
+                            p.y,
+                            p.z,
+                            spawn.y,
+                            column_dump(&m.arena, p.x, p.y, p.z)
+                        );
+                    }
+                }
+                if in_alcove {
+                    max_y_alcove[i] = max_y_alcove[i].max(p.y);
+                    assert!(
+                        p.y <= spawn.y + ALCOVE_ABOVE,
+                        "tick {tick} {} floated in the shop/upgrades alcove at ({:.2},{:.2},{:.2}) spawn_y={} {}",
+                        p.name,
+                        p.x,
+                        p.y,
+                        p.z,
+                        spawn.y,
+                        column_dump(&m.arena, p.x, p.y, p.z)
+                    );
+                }
+                if p.vy > 0.05 {
+                    lev_streak[i] += 1;
+                    max_lev[i] = max_lev[i].max(lev_streak[i]);
+                    assert!(
+                        lev_streak[i] <= MAX_JUMP_UP,
+                        "tick {tick} {} levitated {} ticks vy={:.3} at ({:.2},{:.2},{:.2})",
+                        p.name,
+                        lev_streak[i],
+                        p.vy,
+                        p.x,
+                        p.y,
+                        p.z
+                    );
+                } else {
+                    lev_streak[i] = 0;
+                }
+                if p.shop_buys > 0 {
+                    let shop_xz = (p.x - shop.x).hypot(p.z - shop.z);
+                    let bed_xz = (p.x - bed.x).hypot(p.z - bed.z);
+                    let shop_to_bed = (shop.x - bed.x).hypot(shop.z - bed.z);
+                    if shop_xz > 3.5 && bed_xz + 1.0 < shop_to_bed && (p.y - spawn.y).abs() < 0.8 {
+                        left_shop_floor[i] = true;
+                    }
+                }
+            }
+        }
+
+        let mut shoppers = 0u32;
+        let mut teams_defended = 0u32;
+        for team in TeamColor::ALL {
+            let bed = m.map.team(team).bed.block();
+            let shells = crate::ai::bed_defense_cells(&m.arena, bed);
+            let covered = shells
+                .iter()
+                .filter(|pos| m.arena.player_placed.contains(*pos))
+                .count();
+            if covered >= 1 {
+                teams_defended += 1;
+            }
+        }
+        let bed_side_placed = m
+            .arena
+            .player_placed
+            .iter()
+            .filter(|pos| {
+                TeamColor::ALL.iter().any(|team| {
+                    let bed = m.map.team(*team).bed.block();
+                    (pos.0 - bed.0).abs() <= 4
+                        && (pos.1 - bed.1).abs() <= 2
+                        && (pos.2 - bed.2).abs() <= 4
+                })
+            })
+            .count();
+        eprintln!(
+            "eastwood 16 bots placed={} bed_side={bed_side_placed} player_placed={}",
+            m.players.iter().map(|p| p.blocks_placed).sum::<u32>(),
+            m.arena.player_placed.len()
+        );
+        let outward = m
+            .arena
+            .player_placed
+            .iter()
+            .filter(|pos| {
+                TeamColor::ALL.iter().any(|team| {
+                    let spawn = m.map.team(*team).spawn;
+                    let dx = f64::from(pos.0) + 0.5 - spawn.x;
+                    let dz = f64::from(pos.2) + 0.5 - spawn.z;
+                    dx.hypot(dz) > 10.0
+                })
+            })
+            .count();
+
+        for (i, p) in m.players.iter().enumerate() {
+            if !p.bot {
+                continue;
+            }
+            assert!(
+                p.visited_forge,
+                "{} never reached team.forge (end {:.1},{:.1},{:.1})",
+                p.name, p.x, p.y, p.z
+            );
+            assert!(
+                max_lev[i] <= MAX_JUMP_UP,
+                "{} upward streak {} (a jump is ~6 ticks)",
+                p.name,
+                max_lev[i]
+            );
+            if max_y_grounded[i].is_finite() {
+                assert!(
+                    max_y_grounded[i] <= m.map.team(p.team).spawn.y + ISLAND_ABOVE,
+                    "{} standing y {:.2} spawn_y {}",
+                    p.name,
+                    max_y_grounded[i],
+                    m.map.team(p.team).spawn.y
+                );
+            }
+            if max_y_alcove[i].is_finite() {
+                assert!(
+                    max_y_alcove[i] <= m.map.team(p.team).spawn.y + ALCOVE_ABOVE,
+                    "{} max alcove y {:.2} spawn_y {}",
+                    p.name,
+                    max_y_alcove[i],
+                    m.map.team(p.team).spawn.y
+                );
+            }
+            if p.shop_buys > 0 {
+                shoppers += 1;
+                assert!(
+                    p.shop_buys_without_forge == 0,
+                    "{} bought before the forge",
+                    p.name
+                );
+                assert!(
+                    p.min_shop_buy_ticks.unwrap_or(0) >= 50,
+                    "{} shop linger {}",
+                    p.name,
+                    p.min_shop_buy_ticks.unwrap_or(0)
+                );
+                assert!(
+                    p.max_shop_buy_dist <= 3.5,
+                    "{} shop dist {}",
+                    p.name,
+                    p.max_shop_buy_dist
+                );
+                assert!(
+                    left_shop_floor[i],
+                    "{} bought then never left the shop at floor level (end {:.1},{:.1},{:.1} max_y {:.1})",
+                    p.name, p.x, p.y, p.z, max_y_island[i]
+                );
+            }
+            assert!(
+                p.iron_spent + u32::from(p.inv.iron) + p.iron_lost <= p.iron_picked,
+                "{} iron ledger spent={} have={} lost={} picked={}",
+                p.name,
+                p.iron_spent,
+                p.inv.iron,
+                p.iron_lost,
+                p.iron_picked
+            );
+            assert!(
+                p.blocks_placed <= p.blocks_bought,
+                "{} placed {} bought {}",
+                p.name,
+                p.blocks_placed,
+                p.blocks_bought
+            );
+        }
+        assert!(
+            shoppers >= 4,
+            "each team should shop on real Eastwood, shoppers={shoppers}"
+        );
+        assert!(
+            teams_defended >= 1 || bed_side_placed >= 4,
+            "bots must place bed defense after leaving the shop, teams={teams_defended} bed_side={bed_side_placed} placed={}",
+            m.arena.player_placed.len()
+        );
+        assert!(
+            outward > 0,
+            "bots must bridge off the island after shopping, outward={outward} placed={}",
+            m.arena.player_placed.len()
         );
     }
 
