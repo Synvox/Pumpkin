@@ -112,6 +112,14 @@ impl<'a, T: std::hash::Hash + Eq> ChunkTickScheduler<&'a T> {
         }
     }
 
+    /// Drop every queued tick. Used when a chunk is voided in one shot.
+    pub fn clear(&self) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     pub fn has_ticks(&self) -> bool {
         self.inner
             .lock()

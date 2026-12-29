@@ -1,0 +1,96 @@
+name = "Eastwood"
+author = "Hypixel"
+void_y = 40
+fast_iron = true
+annotated = true
+
+[lobby]
+x = 0.5
+y = 118.0
+z = 0.5
+
+[build_min]
+x = -120.0
+y = 50.0
+z = -120.0
+
+[build_max]
+x = 120.0
+y = 120.0
+z = 120.0
+
+[red]
+spawn = { x = 0.5, y = 66.0, z = 67.5 }
+bed = { x = 0.5, y = 66.0, z = 55.5 }
+forge = { x = 0.5, y = 66.0, z = 70.5 }
+shop = { x = -5.5, y = 66.0, z = 70.5 }
+shop_yaw = -116.565
+upgrades = { x = 6.5, y = 66.0, z = 70.5 }
+upgrades_yaw = 116.565
+
+[blue]
+spawn = { x = 0.5, y = 66.0, z = -66.5 }
+bed = { x = 0.5, y = 66.0, z = -54.5 }
+forge = { x = 0.5, y = 66.0, z = -69.5 }
+shop = { x = 6.5, y = 66.0, z = -69.5 }
+shop_yaw = 63.435
+upgrades = { x = -5.5, y = 66.0, z = -69.5 }
+upgrades_yaw = -63.435
+
+[green]
+spawn = { x = 67.5, y = 66.0, z = 0.5 }
+bed = { x = 56.5, y = 66.0, z = 0.5 }
+forge = { x = 70.5, y = 66.0, z = 0.5 }
+shop = { x = 70.5, y = 66.0, z = 6.5 }
+shop_yaw = 153.435
+upgrades = { x = 70.5, y = 66.0, z = -5.5 }
+upgrades_yaw = 26.565
+
+[yellow]
+spawn = { x = -66.5, y = 66.0, z = 0.5 }
+bed = { x = -54.5, y = 66.0, z = 0.5 }
+forge = { x = -69.5, y = 66.0, z = 0.5 }
+shop = { x = -69.5, y = 66.0, z = -5.5 }
+shop_yaw = -26.565
+upgrades = { x = -69.5, y = 66.0, z = 6.5 }
+upgrades_yaw = -153.435
+
+[[diamonds]]
+x = 40.5
+y = 65.0
+z = 40.5
+
+[[diamonds]]
+x = -39.5
+y = 65.0
+z = 40.5
+
+[[diamonds]]
+x = 40.5
+y = 65.0
+z = -39.5
+
+[[diamonds]]
+x = -39.5
+y = 65.0
+z = -39.5
+
+[[emeralds]]
+x = 10.5
+y = 65.0
+z = 10.5
+
+[[emeralds]]
+x = -9.5
+y = 65.0
+z = -9.5
+
+[[emeralds]]
+x = 4.5
+y = 77.0
+z = 4.5
+
+[[emeralds]]
+x = -3.5
+y = 77.0
+z = -3.5

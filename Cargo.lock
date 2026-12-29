@@ -2980,6 +2980,7 @@ name = "pumpkin"
 version = "0.2.2+26.3-26.63"
 dependencies = [
  "console-subscriber",
+ "pumpkin-bedwars",
  "pumpkin-config",
  "pumpkin-core",
  "pumpkin-data",
@@ -3021,6 +3022,35 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "pumpkin-bedwars"
+version = "0.2.2+26.3-26.63"
+dependencies = [
+ "bytes",
+ "flate2",
+ "pumpkin-config",
+ "pumpkin-core",
+ "pumpkin-data",
+ "pumpkin-inventory",
+ "pumpkin-nbt",
+ "pumpkin-protocol",
+ "pumpkin-util",
+ "pumpkin-world",
+ "rand 0.10.3",
+ "reqwest",
+ "rustc-hash",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

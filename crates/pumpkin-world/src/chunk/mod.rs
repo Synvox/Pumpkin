@@ -13,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use thiserror::Error;
 
 pub mod format;
@@ -653,6 +654,48 @@ impl ChunkData {
         std::sync::Arc::new(Self::empty(x, z))
     }
 
+    /// Homogeneous air in every subchunk. No per-block writes or neighbour updates.
+    pub fn fill_air(&self) {
+        let count = self.section.count;
+        {
+            let mut sections = self
+                .section
+                .block_sections
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for palette in sections.iter_mut() {
+                *palette = BlockPalette::default();
+            }
+        }
+        *self
+            .section
+            .random_tick_sections
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.section
+            .randomly_ticking_mask
+            .store(0, Ordering::Relaxed);
+        *self
+            .heightmap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ChunkHeightmaps::default();
+        self.block_ticks.clear();
+        self.fluid_ticks.clear();
+        self.pending_block_entities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *self
+            .light_engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ChunkLight {
+            sky_light: (0..count).map(|_| LightContainer::new_empty(15)).collect(),
+            block_light: (0..count).map(|_| LightContainer::new_empty(0)).collect(),
+        };
+        self.light_populated.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
     /// Returns the replaced block state ID
     pub fn set_block_absolute_y(
         &self,
@@ -1098,6 +1141,34 @@ mod tests {
         assert!(ChunkHeightmapType::MotionBlockingNoLeaves.is_opaque(stone));
         assert!(!ChunkHeightmapType::MotionBlockingNoLeaves.is_opaque(leaves)); // Excludes leaves
         assert!(ChunkHeightmapType::MotionBlockingNoLeaves.is_opaque(water)); // Water is liquid
+    }
+
+    #[test]
+    fn fill_air_clears_every_section_without_per_block_iteration() {
+        let chunk = super::ChunkData::empty(0, 0);
+        let sand = Block::SAND.default_state.id;
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_block_absolute_y(x, 70, z, sand);
+                chunk.set_block_absolute_y(x, 40, z, sand);
+            }
+        }
+        let started = std::time::Instant::now();
+        chunk.fill_air();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "fill_air must be a section reset, not a block walk"
+        );
+        assert_eq!(
+            chunk.section.get_block_absolute_y(8, 70, 8),
+            Some(Block::AIR.default_state.id)
+        );
+        assert_eq!(
+            chunk.section.get_block_absolute_y(8, 40, 8),
+            Some(Block::AIR.default_state.id)
+        );
+        assert!(!chunk.block_ticks.has_ticks());
+        assert!(chunk.dirty.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

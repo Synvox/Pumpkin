@@ -28,6 +28,7 @@ members = [
     "tools/pumpkin-fuzzer",
     "tools/pumpkin-tester",
     "crates/kingdoms",
+    "crates/bedwars",
 ]
 
 # [workspace.lints.rust]
@@ -230,6 +231,7 @@ pumpkin-wasm-host-v0_1 = { path = "crates/pumpkin-wasm-host-v0_1", default-featu
 pumpkin-wasm-host-v0_2 = { path = "crates/pumpkin-wasm-host-v0_2", default-features = false }
 pumpkin-world = { path = "crates/pumpkin-world", default-features = false }
 pumpkin-kingdoms = { path = "crates/kingdoms", default-features = false }
+pumpkin-bedwars = { path = "crates/bedwars", default-features = false }
 quote = { version = "1.0", default-features = false, features = ["proc-macro"] }
 rand = { version = "0.10.3", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }

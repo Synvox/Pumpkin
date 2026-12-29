@@ -70,7 +70,8 @@ async fn main() {
 
     let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
-    let config = PumpkinConfig::load(&exec_dir);
+    let mut config = PumpkinConfig::load(&exec_dir);
+    let bedwars = pumpkin_bedwars::prepare_server_config(std::env::args(), &mut config);
 
     if has_init_settings_arg(std::env::args().skip(1)) {
         exit(0);
@@ -184,7 +185,11 @@ async fn main() {
         exit(1);
     });
     let plugin_wait_time = pumpkin_server.init_plugins().await;
-    pumpkin_kingdoms::install(&pumpkin_server.server);
+    if bedwars {
+        pumpkin_bedwars::install(&pumpkin_server.server);
+    } else {
+        pumpkin_kingdoms::install(&pumpkin_server.server);
+    }
 
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);
 
